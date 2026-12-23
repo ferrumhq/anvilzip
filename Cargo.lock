@@ -39,6 +39,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fastzip-formats"
+version = "0.1.0"
+dependencies = [
+ "fastzip-guard",
+ "fastzip-types",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
 name = "fastzip-guard"
 version = "0.1.0"
 dependencies = [

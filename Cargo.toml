@@ -4,17 +4,19 @@ members = [
     "crates/fastzip-types",
     "crates/fastzip-guard",
     "crates/fastzip-entropy",
+    "crates/fastzip-formats",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/ferrumhq/fastzip"
 authors = ["FerrumHQ Contributors"]
 
 [workspace.dependencies]
+fastzip-guard = { path = "crates/fastzip-guard" }
 fastzip-types = { path = "crates/fastzip-types" }
 serde = { version = "1.0.230", features = ["derive"] }
 tempfile = "3.27.0"
