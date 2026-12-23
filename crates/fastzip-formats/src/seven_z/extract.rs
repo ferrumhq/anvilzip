@@ -3,11 +3,13 @@ use std::io::{self, Read, Seek};
 use std::path::Path;
 
 use fastzip_guard::{ExtractionPolicy, GuardContext};
-use fastzip_types::{EntryKind, EntryMetadata, FastZipError, Result, SafeRelativePath};
+use fastzip_types::{EntryKind, EntryMetadata, FastZipError, QuotaKind, Result, SafeRelativePath};
 use sevenz_rust2::{Archive, BlockDecoder, Password};
 
-use crate::common::{ExtractReport, copy_to_guarded};
-use crate::seven_z::{collect_metadata, default_threads, entry_metadata, map_7z_error};
+use crate::common::{ExtractReport, copy_to_guarded, skip_reader_with_quota};
+use crate::seven_z::{
+    block_packed_size, collect_metadata, default_threads, entry_metadata, map_7z_error,
+};
 
 const MAX_SYMLINK_TARGET_BYTES: u64 = 4096;
 
@@ -217,6 +219,11 @@ pub fn extract_one_from_reader_with_password<R: Read + Seek>(
     let start = archive.stream_map.block_first_file_index[block_index];
     let mut file_idx = start;
     let mut callback_err: Option<FastZipError> = None;
+    let policy = guard.policy().clone();
+    let base_total_bytes = guard.total_bytes_written();
+    let max_total_remaining = policy.max_total_bytes.saturating_sub(base_total_bytes);
+    let block_compressed = block_packed_size(&archive, block_index).max(1);
+    let mut skipped_bytes = 0u64;
 
     let decoder = BlockDecoder::new(default_threads(), block_index, &archive, &pw, &mut reader);
     let decode_res = decoder.for_each_entries(&mut |entry, entry_reader| {
@@ -224,13 +231,35 @@ pub fn extract_one_from_reader_with_password<R: Read + Seek>(
         file_idx += 1;
 
         if current < target_idx {
-            if entry.has_stream {
-                io::copy(entry_reader, &mut io::sink())?;
+            if entry.has_stream
+                && let Err(err) = skip_reader_with_quota(
+                    entry_reader,
+                    &policy,
+                    base_total_bytes,
+                    max_total_remaining,
+                    &mut skipped_bytes,
+                    || block_compressed,
+                )
+            {
+                callback_err = Some(err);
+                return Ok(false);
             }
             return Ok(true);
         }
 
         if current == target_idx {
+            if matches!(target_meta.kind, EntryKind::File)
+                && skipped_bytes.saturating_add(target_meta.uncompressed_size) > max_total_remaining
+            {
+                callback_err = Some(FastZipError::QuotaExceeded {
+                    kind: QuotaKind::TotalBytes,
+                    limit: policy.max_total_bytes,
+                    observed: base_total_bytes
+                        .saturating_add(skipped_bytes)
+                        .saturating_add(target_meta.uncompressed_size),
+                });
+                return Ok(false);
+            }
             if let Err(err) = extract_streamed_entry(&target_meta, entry_reader, guard, &mut report)
             {
                 callback_err = Some(err);

@@ -7,9 +7,13 @@ use ::zip::{CompressionMethod as ZipMethod, ZipArchive, ZipWriter};
 use fastzip_entropy::{DEFAULT_SAMPLE_SIZE, EntropyClassifier};
 use fastzip_types::{FastZipError, Result};
 
-use crate::common::{InputEntry, PackReport, collect_directory, read_prefix};
+use crate::common::{
+    InputEntry, PackReport, collect_directory, read_modified_unix_secs, read_prefix,
+};
+use crate::zip::datetime::unix_secs_to_zip_datetime;
 use crate::zip::{ZipCompression, ZipPackOptions, map_zip_error};
 
+const MAX_PARALLEL_BATCH_FILES: usize = 2048;
 const MAX_PARALLEL_BATCH_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_IN_MEMORY_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -17,12 +21,20 @@ struct PlannedZipFile<'a> {
     entry: &'a InputEntry,
     file_len: u64,
     method: ZipMethod,
+    modified_time: Option<::zip::DateTime>,
     #[cfg(unix)]
     unix_mode: u32,
 }
 
-struct CompressedResult {
+#[derive(Default)]
+struct ParallelBatch<'a> {
+    items: Vec<PlannedZipFile<'a>>,
+    bytes: u64,
+}
+
+struct CompressedChunk {
     buf: Vec<u8>,
+    files_compressed: u64,
     uncompressed_bytes: u64,
 }
 
@@ -49,51 +61,37 @@ fn pack_entries_with_memory_limit<W: Write + Seek>(
     let mut zip = ZipWriter::new(writer);
     let mut report = PackReport::default();
     let threads = options.threads.max(1);
-
-    if threads <= 1 {
-        for entry in entries {
-            if entry.is_dir {
-                add_directory_entry(&mut zip, entry, &mut report)?;
-            } else {
-                pack_single_file(&mut zip, entry, options, &classifier, &mut report)?;
-            }
-        }
-        zip.finish().map_err(map_zip_error)?;
-        return Ok(report);
-    }
-
-    let mut batch: Vec<PlannedZipFile<'_>> = Vec::new();
-    let mut batch_bytes: u64 = 0;
+    let mut batch = ParallelBatch::default();
 
     for entry in entries {
         if entry.is_dir {
-            flush_parallel_batch(&mut zip, &mut batch, options, threads, &mut report)?;
-            batch_bytes = 0;
+            batch.flush(&mut zip, options, threads, &mut report)?;
             add_directory_entry(&mut zip, entry, &mut report)?;
             continue;
         }
 
         let planned = plan_file(entry, options, &classifier)?;
-        // Stream stored entries and oversized files directly to avoid temp-disk double writes.
-        if planned.method == ZipMethod::Stored || planned.file_len > max_in_memory_file_bytes {
-            flush_parallel_batch(&mut zip, &mut batch, options, threads, &mut report)?;
-            batch_bytes = 0;
+        // Stream single-threaded, stored, and oversized files directly to avoid extra copies.
+        if threads <= 1
+            || planned.method == ZipMethod::Stored
+            || planned.file_len > max_in_memory_file_bytes
+        {
+            batch.flush(&mut zip, options, threads, &mut report)?;
             stream_file_direct(&mut zip, &planned, options, &mut report)?;
             continue;
         }
 
-        if !batch.is_empty()
-            && (batch.len() >= threads * 2
-                || batch_bytes.saturating_add(planned.file_len) > MAX_PARALLEL_BATCH_BYTES)
+        if !batch.items.is_empty()
+            && (batch.items.len() >= MAX_PARALLEL_BATCH_FILES
+                || batch.bytes.saturating_add(planned.file_len) > MAX_PARALLEL_BATCH_BYTES)
         {
-            flush_parallel_batch(&mut zip, &mut batch, options, threads, &mut report)?;
-            batch_bytes = 0;
+            batch.flush(&mut zip, options, threads, &mut report)?;
         }
-        batch_bytes = batch_bytes.saturating_add(planned.file_len);
-        batch.push(planned);
+        batch.bytes = batch.bytes.saturating_add(planned.file_len);
+        batch.items.push(planned);
     }
 
-    flush_parallel_batch(&mut zip, &mut batch, options, threads, &mut report)?;
+    batch.flush(&mut zip, options, threads, &mut report)?;
     zip.finish().map_err(map_zip_error)?;
     Ok(report)
 }
@@ -119,31 +117,42 @@ fn add_directory_entry<W: Write + Seek>(
     report: &mut PackReport,
 ) -> Result<()> {
     let dir_name = format!("{}/", entry.archive_path.as_str());
-    let opts = SimpleFileOptions::default().compression_method(ZipMethod::Stored);
+    let mut opts = SimpleFileOptions::default().compression_method(ZipMethod::Stored);
+    match std::fs::metadata(&entry.source_path) {
+        Ok(meta) => {
+            if let Some(secs) = read_modified_unix_secs(&meta, &entry.source_path) {
+                opts = opts.last_modified_time(unix_secs_to_zip_datetime(secs));
+            }
+        }
+        Err(err) => tracing::warn!(
+            path = %entry.source_path.display(),
+            error = %err,
+            "failed to read directory metadata for zip mtime"
+        ),
+    }
     zip.add_directory(dir_name, opts).map_err(map_zip_error)?;
     report.entries_packed += 1;
     Ok(())
 }
 
-fn build_file_options(
-    method: ZipMethod,
-    file_len: u64,
-    options: &ZipPackOptions,
-    #[cfg(unix)] unix_mode: u32,
-) -> SimpleFileOptions {
+fn build_file_options(planned: &PlannedZipFile<'_>, options: &ZipPackOptions) -> SimpleFileOptions {
     let mut file_opts = SimpleFileOptions::default()
-        .compression_method(method)
-        .large_file(file_len >= u64::from(u32::MAX));
+        .compression_method(planned.method)
+        .large_file(planned.file_len >= u64::from(u32::MAX));
 
-    if method != ZipMethod::Stored
+    if planned.method != ZipMethod::Stored
         && let Some(level) = options.compression_level
     {
         file_opts = file_opts.compression_level(Some(level));
     }
 
+    if let Some(dt) = planned.modified_time {
+        file_opts = file_opts.last_modified_time(dt);
+    }
+
     #[cfg(unix)]
     {
-        file_opts = file_opts.unix_permissions(unix_mode);
+        file_opts = file_opts.unix_permissions(planned.unix_mode);
     }
 
     file_opts
@@ -173,8 +182,17 @@ fn plan_file<'a>(
             let n = read_prefix(&mut file, &mut heap_buf)?;
             &heap_buf[..n]
         };
-        select_method(options.compression, classifier, prefix)
+        if classifier.classify_bytes(prefix).should_store() {
+            ZipMethod::Stored
+        } else if matches!(options.compression, ZipCompression::Zstd) {
+            ZipMethod::Zstd
+        } else {
+            ZipMethod::Deflated
+        }
     };
+
+    let modified_time =
+        read_modified_unix_secs(&meta, &entry.source_path).map(unix_secs_to_zip_datetime);
 
     #[cfg(unix)]
     let unix_mode = {
@@ -186,9 +204,24 @@ fn plan_file<'a>(
         entry,
         file_len,
         method,
+        modified_time,
         #[cfg(unix)]
         unix_mode,
     })
+}
+
+fn write_planned_file<W: Write + Seek>(
+    zip: &mut ZipWriter<W>,
+    planned: &PlannedZipFile<'_>,
+    options: &ZipPackOptions,
+) -> Result<u64> {
+    let mut file = File::open(&planned.entry.source_path)?;
+    zip.start_file(
+        planned.entry.archive_path.as_str(),
+        build_file_options(planned, options),
+    )
+    .map_err(map_zip_error)?;
+    Ok(io::copy(&mut file, zip)?)
 }
 
 fn stream_file_direct<W: Write + Seek>(
@@ -197,18 +230,7 @@ fn stream_file_direct<W: Write + Seek>(
     options: &ZipPackOptions,
     report: &mut PackReport,
 ) -> Result<()> {
-    let mut file = File::open(&planned.entry.source_path)?;
-    let file_opts = build_file_options(
-        planned.method,
-        planned.file_len,
-        options,
-        #[cfg(unix)]
-        planned.unix_mode,
-    );
-    zip.start_file(planned.entry.archive_path.as_str(), file_opts)
-        .map_err(map_zip_error)?;
-    let written = io::copy(&mut file, zip)?;
-
+    let written = write_planned_file(zip, planned, options)?;
     report.entries_packed += 1;
     report.uncompressed_bytes = report.uncompressed_bytes.saturating_add(written);
     if planned.method == ZipMethod::Stored {
@@ -219,65 +241,32 @@ fn stream_file_direct<W: Write + Seek>(
     Ok(())
 }
 
-fn pack_single_file<W: Write + Seek>(
-    zip: &mut ZipWriter<W>,
-    entry: &InputEntry,
-    options: &ZipPackOptions,
-    classifier: &EntropyClassifier,
-    report: &mut PackReport,
-) -> Result<()> {
-    let planned = plan_file(entry, options, classifier)?;
-    stream_file_direct(zip, &planned, options, report)
-}
-
-fn select_method(
-    policy: ZipCompression,
-    classifier: &EntropyClassifier,
-    prefix: &[u8],
-) -> ZipMethod {
-    match policy {
-        ZipCompression::Store => ZipMethod::Stored,
-        ZipCompression::Deflate => ZipMethod::Deflated,
-        ZipCompression::Auto => {
-            if classifier.classify_bytes(prefix).should_store() {
-                ZipMethod::Stored
-            } else {
-                ZipMethod::Deflated
-            }
+impl ParallelBatch<'_> {
+    fn flush<W: Write + Seek>(
+        &mut self,
+        zip: &mut ZipWriter<W>,
+        options: &ZipPackOptions,
+        threads: usize,
+        report: &mut PackReport,
+    ) -> Result<()> {
+        self.bytes = 0;
+        if self.items.is_empty() {
+            return Ok(());
         }
-        ZipCompression::Zstd => {
-            if classifier.classify_bytes(prefix).should_store() {
-                ZipMethod::Stored
-            } else {
-                ZipMethod::Zstd
-            }
+        if self.items.len() == 1 {
+            let res = stream_file_direct(zip, &self.items[0], options, report);
+            self.items.clear();
+            return res;
         }
-    }
-}
 
-fn flush_parallel_batch<W: Write + Seek>(
-    zip: &mut ZipWriter<W>,
-    batch: &mut Vec<PlannedZipFile<'_>>,
-    options: &ZipPackOptions,
-    threads: usize,
-    report: &mut PackReport,
-) -> Result<()> {
-    if batch.is_empty() {
-        return Ok(());
-    }
-    if batch.len() == 1 {
-        let single = &batch[0];
-        let res = stream_file_direct(zip, single, options, report);
-        batch.clear();
-        return res;
-    }
+        let items = std::mem::take(&mut self.items);
+        let worker_count = threads.min(items.len());
+        let chunk_size = items.len().div_ceil(worker_count);
 
-    let items = std::mem::take(batch);
-    for wave in items.chunks(threads) {
-        let results: Vec<Result<CompressedResult>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = wave
-                .iter()
-                .map(|planned| scope.spawn(move || compress_planned_file(planned, options)))
+        let results: Vec<Result<CompressedChunk>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = items
+                .chunks(chunk_size)
+                .map(|chunk| scope.spawn(move || compress_planned_chunk(chunk, options)))
                 .collect();
             handles
                 .into_iter()
@@ -295,43 +284,42 @@ fn flush_parallel_batch<W: Write + Seek>(
             let compressed = result?;
             let archive = ZipArchive::new(Cursor::new(compressed.buf)).map_err(map_zip_error)?;
             zip.merge_archive(archive).map_err(map_zip_error)?;
-            report.entries_packed += 1;
-            report.files_compressed += 1;
+            report.entries_packed = report
+                .entries_packed
+                .saturating_add(compressed.files_compressed);
+            report.files_compressed = report
+                .files_compressed
+                .saturating_add(compressed.files_compressed);
             report.uncompressed_bytes = report
                 .uncompressed_bytes
                 .saturating_add(compressed.uncompressed_bytes);
         }
+        Ok(())
     }
-
-    Ok(())
 }
 
-fn compress_planned_file(
-    planned: &PlannedZipFile<'_>,
+fn compress_planned_chunk(
+    chunk: &[PlannedZipFile<'_>],
     options: &ZipPackOptions,
-) -> Result<CompressedResult> {
-    let mut file = File::open(&planned.entry.source_path)?;
-    let file_opts = build_file_options(
-        planned.method,
-        planned.file_len,
-        options,
-        #[cfg(unix)]
-        planned.unix_mode,
-    );
-
-    let cap = usize::try_from(planned.file_len)
-        .unwrap_or(0)
-        .min(1024 * 1024);
+) -> Result<CompressedChunk> {
+    let total_len = chunk
+        .iter()
+        .fold(0u64, |acc, p| acc.saturating_add(p.file_len));
+    let cap = usize::try_from(total_len).unwrap_or(0).min(4 * 1024 * 1024);
     let mut cursor = Cursor::new(Vec::with_capacity(cap));
     let mut part_zip = ZipWriter::new(&mut cursor);
-    part_zip
-        .start_file(planned.entry.archive_path.as_str(), file_opts)
-        .map_err(map_zip_error)?;
-    let written = io::copy(&mut file, &mut part_zip)?;
+    let mut uncompressed_bytes = 0u64;
+
+    for planned in chunk {
+        let written = write_planned_file(&mut part_zip, planned, options)?;
+        uncompressed_bytes = uncompressed_bytes.saturating_add(written);
+    }
+
     part_zip.finish().map_err(map_zip_error)?;
-    Ok(CompressedResult {
+    Ok(CompressedChunk {
         buf: cursor.into_inner(),
-        uncompressed_bytes: written,
+        files_compressed: chunk.len() as u64,
+        uncompressed_bytes,
     })
 }
 

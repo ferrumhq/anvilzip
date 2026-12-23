@@ -187,7 +187,7 @@ pub(super) fn entry_metadata(archive: &Archive, idx: usize) -> Result<EntryMetad
     })
 }
 
-fn block_packed_size(archive: &Archive, block_index: usize) -> u64 {
+pub(super) fn block_packed_size(archive: &Archive, block_index: usize) -> u64 {
     let starts = archive.stream_map.block_first_pack_stream_index();
     let pack_sizes = archive.pack_sizes();
     let Some(&start) = starts.get(block_index) else {

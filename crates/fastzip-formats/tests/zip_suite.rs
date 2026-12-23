@@ -463,3 +463,103 @@ fn reads_exact_utc_modified_unix_secs_from_zip_entries() {
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].modified_unix_secs, Some(1_709_210_096));
 }
+
+#[test]
+fn pack_preserves_real_file_and_directory_mtime() {
+    use std::time::UNIX_EPOCH;
+
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(src.join("nested")).unwrap();
+    fs::write(
+        src.join("nested/doc.txt"),
+        "mtime roundtrip payload\n".repeat(128),
+    )
+    .unwrap();
+    fs::write(src.join("raw.bin"), pseudo_random(16 * 1024)).unwrap();
+
+    let expected_secs = |rel: &str| {
+        i64::try_from(
+            fs::metadata(src.join(rel))
+                .unwrap()
+                .modified()
+                .unwrap()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .unwrap()
+    };
+    let exp_dir = expected_secs("nested");
+    let exp_doc = expected_secs("nested/doc.txt");
+    let exp_raw = expected_secs("raw.bin");
+
+    let archive = dir.path().join("mtime.zip");
+    let opts = ZipPackOptions {
+        threads: 4,
+        ..ZipPackOptions::compatible()
+    };
+    pack_directory(&src, &archive, &opts).unwrap();
+
+    let entries = list_file(&archive).unwrap();
+    for (name, expected) in [
+        ("nested", exp_dir),
+        ("nested/doc.txt", exp_doc),
+        ("raw.bin", exp_raw),
+    ] {
+        let mtime = entries
+            .iter()
+            .find(|e| e.path.as_str() == name)
+            .expect("entry missing")
+            .modified_unix_secs
+            .expect("missing mtime");
+        assert!(
+            mtime > 315_532_800,
+            "expected real mtime for {name}, got {mtime}"
+        );
+        assert!(
+            (mtime - expected).abs() <= 2,
+            "mtime mismatch for {name}: got {mtime}, expected ~{expected}"
+        );
+    }
+}
+
+#[test]
+fn parallel_batch_packs_250_small_files_in_order_and_extracts_intact() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+
+    let mut expected = Vec::with_capacity(250);
+    for i in 0..250usize {
+        let name = format!("f_{i:03}.txt");
+        let payload =
+            format!("file-{i:03}: {}\n", "fastzip-parallel-batch ".repeat(24)).into_bytes();
+        fs::write(src.join(&name), &payload).unwrap();
+        expected.push((name, payload));
+    }
+
+    let archive = dir.path().join("batch_250.zip");
+    let opts = ZipPackOptions {
+        threads: 4,
+        ..ZipPackOptions::compatible()
+    };
+    let report = pack_directory(&src, &archive, &opts).unwrap();
+    assert_eq!(report.entries_packed, 250);
+    assert_eq!(report.files_compressed, 250);
+    assert_eq!(report.files_stored, 0);
+
+    let listed = list_file(&archive).unwrap();
+    assert_eq!(listed.len(), 250);
+    for (entry, (exp_name, _)) in listed.iter().zip(&expected) {
+        assert_eq!(entry.path.as_str(), exp_name);
+        assert_eq!(entry.method, CompressionMethod::Deflate);
+    }
+
+    let dest = dir.path().join("out");
+    let ext = extract_file(&archive, &dest, ExtractionPolicy::default()).unwrap();
+    assert_eq!(ext.files_extracted, 250);
+    for (name, payload) in &expected {
+        assert_eq!(fs::read(dest.join(name)).unwrap(), *payload);
+    }
+}

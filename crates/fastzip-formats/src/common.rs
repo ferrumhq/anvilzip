@@ -3,8 +3,8 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use fastzip_guard::{GuardedFile, extract_fastzip_error};
-use fastzip_types::{FastZipError, Result, SafeRelativePath};
+use fastzip_guard::{ExtractionPolicy, GuardedFile, extract_fastzip_error};
+use fastzip_types::{FastZipError, QuotaKind, Result, SafeRelativePath};
 use tracing::warn;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -131,6 +131,62 @@ fn walk_dir(dir: &Path, prefix: Option<&str>, out: &mut Vec<InputEntry>) -> Resu
 pub fn copy_to_guarded<R: Read>(reader: &mut R, mut guarded: GuardedFile<'_>) -> Result<u64> {
     io::copy(reader, &mut guarded).map_err(extract_fastzip_error)?;
     guarded.finish()
+}
+
+pub(crate) fn check_decompressed_quota(
+    policy: &ExtractionPolicy,
+    base_total_bytes: u64,
+    max_total_remaining: u64,
+    decompressed: u64,
+    compressed: u64,
+) -> Result<()> {
+    if decompressed > max_total_remaining {
+        return Err(FastZipError::QuotaExceeded {
+            kind: QuotaKind::TotalBytes,
+            limit: policy.max_total_bytes,
+            observed: base_total_bytes.saturating_add(decompressed),
+        });
+    }
+    if let Some(max_ratio) = policy.max_compression_ratio
+        && decompressed >= policy.ratio_check_min_bytes
+    {
+        let ratio = decompressed / compressed.max(1);
+        if ratio > max_ratio {
+            return Err(FastZipError::QuotaExceeded {
+                kind: QuotaKind::CompressionRatio,
+                limit: max_ratio,
+                observed: ratio,
+            });
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn skip_reader_with_quota<R: Read + ?Sized>(
+    reader: &mut R,
+    policy: &ExtractionPolicy,
+    base_total_bytes: u64,
+    max_total_remaining: u64,
+    decompressed: &mut u64,
+    compressed_bytes: impl Fn() -> u64,
+) -> Result<()> {
+    let mut scratch = [0u8; 16 * 1024];
+    loop {
+        let n = match reader.read(&mut scratch) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(FastZipError::Io(err)),
+        };
+        *decompressed = decompressed.saturating_add(n as u64);
+        check_decompressed_quota(
+            policy,
+            base_total_bytes,
+            max_total_remaining,
+            *decompressed,
+            compressed_bytes(),
+        )?;
+    }
 }
 
 /// Reads at most `buf.len()` bytes from `reader`, retrying on `Interrupted`.

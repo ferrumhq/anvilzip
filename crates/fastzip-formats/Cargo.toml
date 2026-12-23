@@ -1,6 +1,6 @@
 [package]
 name = "fastzip-formats"
-description = "Archive format engines (.zip, seekable .tar.zst, .7z) integrated with fastzip-guard and fastzip-entropy"
+description = "Archive format engines (.zip, seekable .tar.zst, .7z, .tar.gz, .tar.xz, and optional read-only .rar) integrated with fastzip-guard and fastzip-entropy"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
