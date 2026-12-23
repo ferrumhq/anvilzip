@@ -5,6 +5,7 @@ members = [
     "crates/fastzip-guard",
     "crates/fastzip-entropy",
     "crates/fastzip-formats",
+    "crates/fastzip-sandbox",
 ]
 
 [workspace.package]
@@ -17,16 +18,21 @@ authors = ["FerrumHQ Contributors"]
 
 [workspace.dependencies]
 fastzip-entropy = { path = "crates/fastzip-entropy" }
+fastzip-formats = { path = "crates/fastzip-formats" }
 fastzip-guard = { path = "crates/fastzip-guard" }
 fastzip-types = { path = "crates/fastzip-types" }
 flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
+libc = "0.2.192"
 lzma-rust2 = { version = "0.27.0", default-features = false, features = ["std", "optimization", "xz"] }
 serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 sevenz-rust2 = { version = "0.30.0", default-features = false, features = ["aes256", "compress", "deflate", "ppmd"] }
 tar = { version = "0.4.47", default-features = false }
 tempfile = "3.27.0"
 thiserror = "2.0.23"
 tracing = "0.1.45"
+windows-sys = "0.101.0"
+zeroize = "1.9.2"
 zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs", "zstd"] }
 zstd = "0.14.6"
 

@@ -1,0 +1,218 @@
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::process::Child;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use fastzip_types::{FastZipError, Result, SafeRelativePath};
+use tracing::warn;
+use zeroize::{Zeroize, Zeroizing};
+
+const WIPE_CHUNK_SIZE: usize = 64 * 1024;
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Private temporary directory for viewing sensitive files from encrypted archives.
+///
+/// Created with owner-only permissions on Unix (`0o700`) and automatically removed on drop.
+#[derive(Debug)]
+pub struct SecureTempDir {
+    path: PathBuf,
+}
+
+impl SecureTempDir {
+    /// Creates a unique private directory inside the OS temporary directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FastZipError::Io`] if the directory cannot be created.
+    pub fn new() -> Result<Self> {
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+
+        for _ in 0..32 {
+            let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = base.join(format!("fastzip-sec-{pid}-{nanos:x}-{seq}"));
+            match create_private_dir(&candidate) {
+                Ok(()) => return Ok(Self { path: candidate }),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(FastZipError::Io(err)),
+            }
+        }
+
+        Err(FastZipError::Io(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "failed to allocate unique secure temp directory",
+        )))
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Creates a [`SecureTempFile`] at a validated relative path inside this directory
+    /// and writes `contents` to it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FastZipError::Io`] if parent directories or the file cannot be written.
+    pub fn write_file(&self, name: &SafeRelativePath, contents: &[u8]) -> Result<SecureTempFile> {
+        let dest = name.join_onto(&self.path);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+
+        let mut file = create_private_file(&dest)?;
+        file.write_all(contents)?;
+        file.sync_all()?;
+        drop(file);
+
+        Ok(SecureTempFile {
+            path: dest,
+            shredded: false,
+        })
+    }
+}
+
+impl Drop for SecureTempDir {
+    fn drop(&mut self) {
+        if let Err(err) = fs::remove_dir_all(&self.path)
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            warn!(
+                path = %self.path.display(),
+                error = %err,
+                "failed to remove secure temp directory"
+            );
+        }
+    }
+}
+
+/// Tracked temporary file whose on-disk contents are overwritten with zeroes (`zeroize`)
+/// and removed immediately when [`SecureTempFile::shred_and_remove`] or `Drop` runs.
+#[derive(Debug)]
+pub struct SecureTempFile {
+    path: PathBuf,
+    shredded: bool,
+}
+
+impl SecureTempFile {
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Waits for an external viewer `child` process to exit, then unconditionally
+    /// overwrites the temporary file with zeroes and deletes it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FastZipError::Io`] if waiting on `child` or shredding the file fails.
+    pub fn watch_and_shred(mut self, mut child: Child) -> Result<std::process::ExitStatus> {
+        let status_res = child.wait();
+        let shred_res = self.shred_inner();
+        let status = status_res?;
+        shred_res?;
+        Ok(status)
+    }
+
+    /// Overwrites every byte of the file on disk with zeroes, flushes, truncates, and removes it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FastZipError::Io`] if overwriting or removing the file fails.
+    pub fn shred_and_remove(mut self) -> Result<()> {
+        self.shred_inner()
+    }
+
+    fn shred_inner(&mut self) -> Result<()> {
+        if self.shredded {
+            return Ok(());
+        }
+        self.shredded = true;
+        zeroize_and_remove_file(&self.path)
+    }
+}
+
+impl Drop for SecureTempFile {
+    fn drop(&mut self) {
+        if !self.shredded
+            && let Err(err) = self.shred_inner()
+        {
+            warn!(
+                path = %self.path.display(),
+                error = %err,
+                "failed to zeroize and remove secure temp file on drop"
+            );
+        }
+    }
+}
+
+/// Overwrites all bytes of `path` with zeroes, syncs, truncates to zero, and deletes `path`.
+///
+/// # Errors
+///
+/// Returns [`FastZipError::Io`] if opening, overwriting, or deleting `path` fails.
+pub fn zeroize_and_remove_file(path: &Path) -> Result<()> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(FastZipError::Io(err)),
+    };
+
+    if meta.is_file() {
+        let len = meta.len();
+        if len > 0 {
+            let mut file = OpenOptions::new().write(true).open(path)?;
+            file.seek(SeekFrom::Start(0))?;
+
+            let mut zeros = Zeroizing::new(vec![0u8; WIPE_CHUNK_SIZE]);
+            zeros.as_mut_slice().zeroize();
+
+            let mut remaining = len;
+            while remaining > 0 {
+                let chunk = usize::try_from(remaining)
+                    .unwrap_or(WIPE_CHUNK_SIZE)
+                    .min(WIPE_CHUNK_SIZE);
+                file.write_all(&zeros[..chunk])?;
+                remaining -= chunk as u64;
+            }
+            file.sync_all()?;
+            file.set_len(0)?;
+            file.sync_all()?;
+        }
+    }
+
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(FastZipError::Io(err)),
+    }
+}
+
+fn create_private_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir(path)
+    }
+}
+
+fn create_private_file(path: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
