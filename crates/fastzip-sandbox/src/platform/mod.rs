@@ -29,6 +29,18 @@ impl SpawnedWorker {
         drop(self.stdout);
         self.inner.wait()
     }
+
+    /// Forcefully terminates the sandboxed worker process and waits for it to exit,
+    /// closing IPC pipes beforehand so a blocked worker cannot deadlock the broker.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`fastzip_types::FastZipError::Io`] if waiting on the process fails.
+    pub fn terminate_and_wait(self) -> Result<i32> {
+        drop(self.stdin);
+        drop(self.stdout);
+        self.inner.terminate_and_wait()
+    }
 }
 
 /// Spawns `executable` with `args` under OS-level process isolation configured by `policy`.
@@ -95,6 +107,10 @@ struct PlatformWorker;
 #[cfg(not(any(windows, target_os = "linux")))]
 impl PlatformWorker {
     fn wait(self) -> Result<i32> {
+        Ok(0)
+    }
+
+    fn terminate_and_wait(self) -> Result<i32> {
         Ok(0)
     }
 }

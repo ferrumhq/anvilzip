@@ -13,13 +13,15 @@ use std::rc::Rc;
 
 use fastzip_types::{FastZipError, Result};
 use tracing::warn;
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, HANDLE, INVALID_HANDLE_VALUE,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_READONLY, MOVEFILE_REPLACE_EXISTING, MoveFileExW, SetFileAttributesW,
 };
 use windows_sys::Win32::System::JobObjects::IsProcessInJob;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetExitCodeProcess, INFINITE, WaitForSingleObject,
+    GetCurrentProcess, GetExitCodeProcess, INFINITE, TerminateProcess, WaitForSingleObject,
 };
 
 use self::acl::TempAclGrant;
@@ -91,6 +93,19 @@ impl WindowsWorkerHandle {
             return Err(FastZipError::Io(io::Error::last_os_error()));
         }
         Ok(i32::from_ne_bytes(exit_code.to_ne_bytes()))
+    }
+
+    pub fn terminate_and_wait(self) -> Result<i32> {
+        // SAFETY: `self.process` is a valid Win32 process handle owned by `self`.
+        let terminated = unsafe { TerminateProcess(self.process.raw(), 1) };
+        if terminated == 0 {
+            let err = io::Error::last_os_error();
+            // `TerminateProcess` returns `ERROR_ACCESS_DENIED` if the worker already exited.
+            if err.raw_os_error() != Some(i32::try_from(ERROR_ACCESS_DENIED).unwrap_or(5)) {
+                warn!(error = %err, "TerminateProcess failed on sandbox worker");
+            }
+        }
+        self.wait()
     }
 }
 

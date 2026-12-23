@@ -283,30 +283,29 @@ impl Broker {
         envelope.inherited_handles = std::mem::take(&mut worker.inherited_handles);
 
         if let Err(err) = write_frame(&mut worker.stdin, envelope) {
-            if let Err(wait_err) = worker.wait() {
-                warn!(error = %wait_err, "failed to reap worker after IPC write failure");
+            if let Err(wait_err) = worker.terminate_and_wait() {
+                warn!(error = %wait_err, "failed to terminate worker after IPC write failure");
             }
             return Err(err);
         }
 
         let response_res = read_response(&mut worker.stdout);
-        let exit_res = worker.wait();
 
         match response_res {
             Ok(WorkerOutcome::WorkerError { kind, message }) => {
-                if let Err(wait_err) = exit_res {
+                if let Err(wait_err) = worker.wait() {
                     warn!(error = %wait_err, "failed to reap worker after error response");
                 }
                 Err(WorkerResponse::into_fastzip_error(kind, message))
             }
             Ok(WorkerOutcome::ProtocolError(err)) => {
-                if let Err(wait_err) = exit_res {
-                    warn!(error = %wait_err, "failed to reap worker after IPC protocol error");
+                if let Err(wait_err) = worker.terminate_and_wait() {
+                    warn!(error = %wait_err, "failed to terminate worker after IPC protocol error");
                 }
                 Err(err)
             }
             Ok(WorkerOutcome::Ok(value)) => {
-                let exit_code = exit_res?;
+                let exit_code = worker.wait()?;
                 if exit_code != 0 {
                     return Err(FastZipError::Io(io::Error::other(format!(
                         "sandbox worker exited with status {exit_code}"
@@ -314,13 +313,13 @@ impl Broker {
                 }
                 Ok(value)
             }
-            Err(read_err) => match exit_res {
+            Err(read_err) => match worker.terminate_and_wait() {
                 Ok(exit_code) if exit_code != 0 => Err(FastZipError::Io(io::Error::other(
                     format!("sandbox worker terminated abnormally (exit {exit_code}): {read_err}"),
                 ))),
                 Ok(_) => Err(read_err),
                 Err(wait_err) => {
-                    warn!(error = %wait_err, "failed to reap worker after IPC read failure");
+                    warn!(error = %wait_err, "failed to terminate worker after IPC read failure");
                     Err(read_err)
                 }
             },

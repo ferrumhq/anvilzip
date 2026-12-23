@@ -416,3 +416,42 @@ fn broker_worker_decrypts_aes_zip_and_rejects_bad_or_missing_password() {
     );
     assert!(!out_one.join("other.txt").exists());
 }
+
+#[test]
+fn broker_terminates_worker_without_hanging_on_protocol_error() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = TempDir::new().unwrap();
+    let archive = dir.path().join("many_entries.zip");
+    {
+        let file = File::create(&archive).unwrap();
+        let mut zw = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        // Enough entries to span many IPC chunks and exceed OS stdout pipe buffers.
+        for i in 0..8_000usize {
+            zw.start_file(format!("bucket_{:03}/entry_{i:05}.txt", i / 100), opts)
+                .unwrap();
+        }
+        zw.finish().unwrap();
+    }
+
+    let worker_bin = PathBuf::from(env!("CARGO_BIN_EXE_fastzip-worker"));
+    let strict_broker = Broker::new(SandboxConfig {
+        max_list_entries: 100,
+        ..SandboxConfig::with_worker_binary(worker_bin)
+    });
+
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let res = strict_broker.list(&archive, ArchiveFormat::Zip, None);
+        tx.send(res).unwrap();
+    });
+
+    let result = rx.recv_timeout(Duration::from_secs(15)).unwrap();
+    let err = result.unwrap_err();
+    assert!(
+        matches!(err, FastZipError::CorruptArchive { .. }),
+        "expected CorruptArchive on max_list_entries protocol error, got {err:?}"
+    );
+}
