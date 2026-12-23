@@ -17,6 +17,7 @@ FastZip is an open-source, security-first archiver written in Rust, focused on f
 
 - `crates/fastzip-types` — Shared error types, archive metadata types, and `SafeRelativePath` validation.
 - `crates/fastzip-guard` — Extraction security guards: symlink/hardlink blocking, root-escape checks, streaming zip-bomb quotas, and Windows Mark-of-the-Web (`Zone.Identifier`) propagation.
+- `crates/fastzip-entropy` — Fast 16 KiB magic-byte and Shannon entropy classifier for adaptive `Store` vs `Compress` routing.
 
 ## Development Checks
 
