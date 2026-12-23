@@ -427,3 +427,187 @@ fn allow_degraded_sandbox_flag_accepted_by_list_unpack_and_extract_one() {
     );
     assert!(out_all.join("bin/random.bin").is_file());
 }
+
+fn pack_conflict_fixtures(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    let src_v1 = dir.join("src_v1");
+    fs::create_dir_all(src_v1.join("sub")).unwrap();
+    fs::write(src_v1.join("sub/shared.txt"), b"v1-original").unwrap();
+    fs::write(src_v1.join("only_v1.txt"), b"keep-v1").unwrap();
+
+    let src_v2 = dir.join("src_v2");
+    fs::create_dir_all(src_v2.join("sub")).unwrap();
+    fs::write(src_v2.join("sub/shared.txt"), b"v2-updated").unwrap();
+    fs::write(src_v2.join("only_v2.txt"), b"from-v2").unwrap();
+
+    let zip_v1 = dir.join("v1.zip");
+    let zip_v2 = dir.join("v2.zip");
+    assert_ok(
+        &anvilzip(&[
+            "pack",
+            zip_v1.to_str().unwrap(),
+            src_v1.to_str().unwrap(),
+            "--quiet",
+        ]),
+        "pack v1",
+    );
+    assert_ok(
+        &anvilzip(&[
+            "pack",
+            zip_v2.to_str().unwrap(),
+            src_v2.to_str().unwrap(),
+            "--quiet",
+        ]),
+        "pack v2",
+    );
+    (zip_v1, zip_v2)
+}
+
+#[test]
+fn unpack_conflict_policy_flags_fail_skip_and_overwrite() {
+    let dir = TempDir::new().unwrap();
+    let (zip_v1, zip_v2) = pack_conflict_fixtures(dir.path());
+    let dest = dir.path().join("dest");
+    let dest_s = dest.to_str().unwrap();
+    let zip_v2_s = zip_v2.to_str().unwrap();
+
+    assert_ok(
+        &anvilzip(&["unpack", zip_v1.to_str().unwrap(), "-o", dest_s, "--quiet"]),
+        "initial unpack v1",
+    );
+
+    // Default policy (fail) aborts without modifying existing files or committing partial files.
+    let fail_out = anvilzip(&["unpack", zip_v2_s, "-o", dest_s, "--quiet"]);
+    assert!(!fail_out.status.success());
+    let fail_stderr = String::from_utf8_lossy(&fail_out.stderr);
+    assert!(
+        fail_stderr.contains("already exists"),
+        "expected FileAlreadyExists message, got: {fail_stderr}"
+    );
+    assert_eq!(
+        fs::read(dest.join("sub/shared.txt")).unwrap(),
+        b"v1-original"
+    );
+    assert!(!dest.join("only_v2.txt").exists());
+
+    // --on-conflict skip preserves existing files and extracts new ones.
+    assert_ok(
+        &anvilzip(&[
+            "unpack",
+            zip_v2_s,
+            "-o",
+            dest_s,
+            "--on-conflict",
+            "skip",
+            "--quiet",
+        ]),
+        "unpack --on-conflict skip",
+    );
+    assert_eq!(
+        fs::read(dest.join("sub/shared.txt")).unwrap(),
+        b"v1-original"
+    );
+    assert_eq!(fs::read(dest.join("only_v2.txt")).unwrap(), b"from-v2");
+
+    // --overwrite and --on-conflict overwrite replace existing files.
+    assert_ok(
+        &anvilzip(&["unpack", zip_v2_s, "-o", dest_s, "--overwrite", "--quiet"]),
+        "unpack --overwrite",
+    );
+    assert_eq!(
+        fs::read(dest.join("sub/shared.txt")).unwrap(),
+        b"v2-updated"
+    );
+
+    fs::write(dest.join("sub/shared.txt"), b"custom").unwrap();
+    assert_ok(
+        &anvilzip(&[
+            "unpack",
+            zip_v2_s,
+            "-o",
+            dest_s,
+            "--on-conflict",
+            "overwrite",
+            "--quiet",
+        ]),
+        "unpack --on-conflict overwrite",
+    );
+    assert_eq!(
+        fs::read(dest.join("sub/shared.txt")).unwrap(),
+        b"v2-updated"
+    );
+
+    // --overwrite conflicts with --on-conflict.
+    let bad_combo = anvilzip(&[
+        "unpack",
+        zip_v2_s,
+        "-o",
+        dest_s,
+        "--overwrite",
+        "--on-conflict",
+        "skip",
+    ]);
+    assert!(!bad_combo.status.success());
+}
+
+#[test]
+fn extract_one_conflict_policy_flags() {
+    let dir = TempDir::new().unwrap();
+    let (zip_v1, zip_v2) = pack_conflict_fixtures(dir.path());
+    let dest = dir.path().join("dest");
+    let dest_s = dest.to_str().unwrap();
+    let zip_v2_s = zip_v2.to_str().unwrap();
+
+    assert_ok(
+        &anvilzip(&["unpack", zip_v1.to_str().unwrap(), "-o", dest_s, "--quiet"]),
+        "initial unpack v1",
+    );
+
+    let one_fail = anvilzip(&[
+        "extract-one",
+        zip_v2_s,
+        "sub/shared.txt",
+        "-o",
+        dest_s,
+        "--quiet",
+    ]);
+    assert!(!one_fail.status.success());
+    assert_eq!(
+        fs::read(dest.join("sub/shared.txt")).unwrap(),
+        b"v1-original"
+    );
+
+    assert_ok(
+        &anvilzip(&[
+            "extract-one",
+            zip_v2_s,
+            "sub/shared.txt",
+            "-o",
+            dest_s,
+            "--on-conflict",
+            "skip",
+            "--quiet",
+        ]),
+        "extract-one --on-conflict skip",
+    );
+    assert_eq!(
+        fs::read(dest.join("sub/shared.txt")).unwrap(),
+        b"v1-original"
+    );
+
+    assert_ok(
+        &anvilzip(&[
+            "extract-one",
+            zip_v2_s,
+            "sub/shared.txt",
+            "-o",
+            dest_s,
+            "--overwrite",
+            "--quiet",
+        ]),
+        "extract-one --overwrite",
+    );
+    assert_eq!(
+        fs::read(dest.join("sub/shared.txt")).unwrap(),
+        b"v2-updated"
+    );
+}

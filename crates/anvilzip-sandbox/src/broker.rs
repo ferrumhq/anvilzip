@@ -302,7 +302,7 @@ impl Broker {
 
         // Worker has already exited and its temporary ACL grant has been revoked;
         // commit validated staging entries into `canonical_dest`.
-        staging.commit_to(&canonical_dest)?;
+        staging.commit_to(&canonical_dest, policy.conflict_policy)?;
         Ok(result)
     }
 

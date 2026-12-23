@@ -1,10 +1,10 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use anvilzip_guard::ExtractionPolicy;
+use anvilzip_guard::{ConflictPolicy, ExtractionPolicy};
 use anvilzip_sandbox::{Broker, SandboxConfig};
 use anvilzip_types::{AnvilZipError, ArchiveFormat, Result};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
 const MIB: u64 = 1024 * 1024;
 
@@ -67,6 +67,24 @@ pub struct PackArgs {
     pub quiet: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+pub enum ConflictArg {
+    #[default]
+    Fail,
+    Skip,
+    Overwrite,
+}
+
+impl From<ConflictArg> for ConflictPolicy {
+    fn from(arg: ConflictArg) -> Self {
+        match arg {
+            ConflictArg::Fail => Self::Fail,
+            ConflictArg::Skip => Self::Skip,
+            ConflictArg::Overwrite => Self::Overwrite,
+        }
+    }
+}
+
 #[derive(Debug, Args)]
 pub struct ExtractPolicyArgs {
     /// Maximum uncompressed size per entry in MiB
@@ -84,6 +102,12 @@ pub struct ExtractPolicyArgs {
     /// Disable Windows Mark-of-the-Web (Zone.Identifier) propagation
     #[arg(long)]
     pub no_motw: bool,
+    /// Behavior when a destination file already exists
+    #[arg(long, value_enum, default_value_t = ConflictArg::Fail)]
+    pub on_conflict: ConflictArg,
+    /// Overwrite existing files (shorthand for --on-conflict overwrite)
+    #[arg(long, conflicts_with = "on_conflict")]
+    pub overwrite: bool,
     /// Sandbox worker memory ceiling in MiB
     #[arg(long, value_name = "MIB")]
     pub memory_limit_mib: Option<u64>,
@@ -117,6 +141,11 @@ impl ExtractPolicyArgs {
         if self.no_motw {
             policy.propagate_motw = false;
         }
+        policy.conflict_policy = if self.overwrite {
+            ConflictPolicy::Overwrite
+        } else {
+            self.on_conflict.into()
+        };
         Ok(policy)
     }
 

@@ -70,6 +70,9 @@ pub enum WorkerErrorKind {
         root: PathBuf,
         path: PathBuf,
     },
+    FileAlreadyExists {
+        path: PathBuf,
+    },
     MotwPropagationFailed {
         path: PathBuf,
         #[serde(default)]
@@ -115,6 +118,9 @@ impl WorkerErrorKind {
                 root: root.clone(),
                 path: path.clone(),
             },
+            AnvilZipError::FileAlreadyExists { path } => {
+                Self::FileAlreadyExists { path: path.clone() }
+            }
             AnvilZipError::MotwPropagationFailed { path, source } => Self::MotwPropagationFailed {
                 path: path.clone(),
                 io_kind: IpcIoErrorKind::from(source.kind()),
@@ -153,6 +159,7 @@ impl WorkerErrorKind {
                 observed,
             },
             Self::RootEscape { root, path } => AnvilZipError::RootEscape { root, path },
+            Self::FileAlreadyExists { path } => AnvilZipError::FileAlreadyExists { path },
             Self::MotwPropagationFailed {
                 path,
                 io_kind,
