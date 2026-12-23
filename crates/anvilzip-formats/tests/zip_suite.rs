@@ -237,8 +237,8 @@ fn aborts_zip_bomb_and_removes_partial_output() {
 
     let dir = TempDir::new().unwrap();
     let policy = ExtractionPolicy {
-        max_entry_bytes: 16 * 1024 * 1024,
-        max_total_bytes: 16 * 1024 * 1024,
+        max_entry_bytes: Some(16 * 1024 * 1024),
+        max_total_bytes: Some(16 * 1024 * 1024),
         max_compression_ratio: Some(100),
         ratio_check_min_bytes: 64 * 1024,
         ..ExtractionPolicy::default()

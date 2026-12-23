@@ -4,41 +4,61 @@ use anvilzip_types::{AnvilZipError, QuotaKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QuotaConfig {
-    pub max_entry_bytes: u64,
-    pub max_total_remaining: u64,
+    pub max_entry_bytes: Option<u64>,
+    pub max_total_remaining: Option<u64>,
     pub compressed_bytes_hint: Option<u64>,
     pub max_compression_ratio: Option<u64>,
     pub ratio_check_min_bytes: u64,
+    pub archive_bytes: Option<u64>,
+    pub prior_total_bytes: u64,
+    pub global_ratio_min_bytes: u64,
 }
 
 impl QuotaConfig {
     fn check(&self, observed: u64) -> Result<(), AnvilZipError> {
-        if observed > self.max_entry_bytes {
+        if let Some(limit) = self.max_entry_bytes
+            && observed > limit
+        {
             return Err(AnvilZipError::QuotaExceeded {
                 kind: QuotaKind::EntryBytes,
-                limit: self.max_entry_bytes,
+                limit,
                 observed,
             });
         }
-        if observed > self.max_total_remaining {
+        if let Some(remaining) = self.max_total_remaining
+            && observed > remaining
+        {
             return Err(AnvilZipError::QuotaExceeded {
                 kind: QuotaKind::TotalBytes,
-                limit: self.max_total_remaining,
+                limit: remaining,
                 observed,
             });
         }
-        if let (Some(max_ratio), Some(compressed)) =
-            (self.max_compression_ratio, self.compressed_bytes_hint)
-            && observed >= self.ratio_check_min_bytes
-        {
-            let denom = compressed.max(1);
-            let ratio = observed / denom;
-            if ratio > max_ratio {
-                return Err(AnvilZipError::QuotaExceeded {
-                    kind: QuotaKind::CompressionRatio,
-                    limit: max_ratio,
-                    observed: ratio,
-                });
+        if let Some(max_ratio) = self.max_compression_ratio {
+            if let Some(compressed) = self.compressed_bytes_hint
+                && observed >= self.ratio_check_min_bytes
+            {
+                let ratio = observed / compressed.max(1);
+                if ratio > max_ratio {
+                    return Err(AnvilZipError::QuotaExceeded {
+                        kind: QuotaKind::CompressionRatio,
+                        limit: max_ratio,
+                        observed: ratio,
+                    });
+                }
+            }
+            if let Some(archive_bytes) = self.archive_bytes {
+                let cumulative = self.prior_total_bytes.saturating_add(observed);
+                if cumulative >= self.global_ratio_min_bytes {
+                    let ratio = cumulative / archive_bytes.max(1);
+                    if ratio > max_ratio {
+                        return Err(AnvilZipError::QuotaExceeded {
+                            kind: QuotaKind::CompressionRatio,
+                            limit: max_ratio,
+                            observed: ratio,
+                        });
+                    }
+                }
             }
         }
         Ok(())

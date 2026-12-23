@@ -3,7 +3,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use anvilzip_formats::ExtractReport;
-use anvilzip_guard::{ExtractionPolicy, read_motw};
+use anvilzip_guard::{DiskReservePolicy, ExtractionPolicy, compute_adaptive_reserve, read_motw};
 use anvilzip_types::{ArchiveFormat, EntryMetadata, Result, SafeRelativePath};
 use tracing::warn;
 
@@ -13,7 +13,7 @@ use crate::ipc::{
     ExtractSummary, ExtractionPolicyDto, MAX_IPC_LIST_ENTRIES, SandboxPolicy,
     SandboxSelfTestReport, WorkerEnvelope, WorkerRequest, WorkerResponse, read_frame, write_frame,
 };
-use crate::platform::spawn_sandboxed_worker;
+use crate::platform::{query_volume_space, spawn_sandboxed_worker};
 
 mod staging;
 mod stream;
@@ -271,6 +271,7 @@ impl Broker {
 
         let staging = StagingDir::create_in(&canonical_dest)?;
         let staging_path = staging.path().to_path_buf();
+        let min_free_bytes = resolve_min_free_bytes(policy.disk_reserve, &canonical_dest);
         let report_progress = on_progress.is_some();
 
         let mut envelope = WorkerEnvelope {
@@ -290,6 +291,7 @@ impl Broker {
                 password,
                 target,
                 source_motw_raw,
+                min_free_bytes,
                 report_progress,
             },
         };
@@ -422,5 +424,26 @@ impl Broker {
         drop(cancel_guard);
         let was_cancelled = cancel.is_some_and(CancelHandle::is_cancelled);
         finalize_worker_outcome(worker, response_res, was_cancelled)
+    }
+}
+
+fn resolve_min_free_bytes(reserve: DiskReservePolicy, dest_dir: &Path) -> Option<u64> {
+    match reserve {
+        DiskReservePolicy::Disabled | DiskReservePolicy::FixedBytes(0) => None,
+        DiskReservePolicy::FixedBytes(bytes) => Some(bytes),
+        DiskReservePolicy::Auto => match query_volume_space(dest_dir) {
+            Ok(space) => {
+                let reserve_bytes = compute_adaptive_reserve(space.total_bytes);
+                (reserve_bytes > 0).then_some(reserve_bytes)
+            }
+            Err(err) => {
+                warn!(
+                    path = %dest_dir.display(),
+                    error = %err,
+                    "failed to query volume size for adaptive disk reserve; skipping check"
+                );
+                None
+            }
+        },
     }
 }

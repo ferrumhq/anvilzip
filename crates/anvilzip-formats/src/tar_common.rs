@@ -77,9 +77,12 @@ pub(crate) fn extract_one_from_tar_stream<R: Read>(
     let mut archive = tar::Archive::new(stream);
     let mut report = ExtractReport::default();
     let policy = guard.policy().clone();
+    let archive_bytes = guard.archive_bytes();
     let base_entries_seen = guard.entries_seen();
     let base_total_bytes = guard.total_bytes_written();
-    let max_total_remaining = policy.max_total_bytes.saturating_sub(base_total_bytes);
+    let max_total_remaining = policy
+        .max_total_bytes
+        .map(|limit| limit.saturating_sub(base_total_bytes));
     let mut entries_scanned = 0u64;
     let mut skipped_bytes = 0u64;
 
@@ -87,10 +90,12 @@ pub(crate) fn extract_one_from_tar_stream<R: Read>(
         let mut entry = entry_res?;
         entries_scanned = entries_scanned.saturating_add(1);
         let observed_entries = base_entries_seen.saturating_add(entries_scanned);
-        if observed_entries > policy.max_entries {
+        if let Some(max_entries) = policy.max_entries
+            && observed_entries > max_entries
+        {
             return Err(AnvilZipError::QuotaExceeded {
                 kind: QuotaKind::EntryCount,
-                limit: policy.max_entries,
+                limit: max_entries,
                 observed: observed_entries,
             });
         }
@@ -99,11 +104,13 @@ pub(crate) fn extract_one_from_tar_stream<R: Read>(
         let meta = tar_entry_metadata(&entry, compressed_hint, method)?;
         if &meta.path == target {
             if matches!(meta.kind, EntryKind::File)
-                && skipped_bytes.saturating_add(meta.uncompressed_size) > max_total_remaining
+                && let (Some(limit), Some(remaining)) =
+                    (policy.max_total_bytes, max_total_remaining)
+                && skipped_bytes.saturating_add(meta.uncompressed_size) > remaining
             {
                 return Err(AnvilZipError::QuotaExceeded {
                     kind: QuotaKind::TotalBytes,
-                    limit: policy.max_total_bytes,
+                    limit,
                     observed: base_total_bytes
                         .saturating_add(skipped_bytes)
                         .saturating_add(meta.uncompressed_size),
@@ -116,6 +123,7 @@ pub(crate) fn extract_one_from_tar_stream<R: Read>(
         skip_reader_with_quota(
             &mut entry,
             &policy,
+            archive_bytes,
             base_total_bytes,
             max_total_remaining,
             &mut skipped_bytes,

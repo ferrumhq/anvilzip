@@ -611,3 +611,101 @@ fn extract_one_conflict_policy_flags() {
         b"v2-updated"
     );
 }
+
+#[test]
+fn unpack_strict_and_zero_disable_quota_flags() {
+    let dir = TempDir::new().unwrap();
+    let ratio_zip = dir.path().join("ratio80x.zip");
+    {
+        // 2 MiB file: 24 KiB pseudo-random prefix + remaining zeroes -> ~80x ratio.
+        // Passes default (200x), rejected by --strict (50x), allowed by --strict --max-ratio 100.
+        let mut payload = vec![0u8; 2 * 1024 * 1024];
+        let mut state: u64 = 0xDEAD_BEEF_CAFE_BABEu64;
+        for byte in payload.iter_mut().take(24 * 1024) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *byte = (state >> 56) as u8;
+        }
+        let mut zw = ZipWriter::new(File::create(&ratio_zip).unwrap());
+        let opts = SimpleFileOptions::default().compression_method(ZipMethod::Deflated);
+        zw.start_file("data.bin", opts).unwrap();
+        zw.write_all(&payload).unwrap();
+        zw.finish().unwrap();
+    }
+    let ratio_zip_s = ratio_zip.to_str().unwrap();
+
+    let default_out = dir.path().join("default_ok");
+    assert_ok(
+        &anvilzip(&[
+            "unpack",
+            ratio_zip_s,
+            "-o",
+            default_out.to_str().unwrap(),
+            "--quiet",
+        ]),
+        "default unpack allows ~80x ratio",
+    );
+    assert!(default_out.join("data.bin").is_file());
+
+    let strict_out = dir.path().join("strict_fail");
+    let strict_res = anvilzip(&[
+        "unpack",
+        ratio_zip_s,
+        "-o",
+        strict_out.to_str().unwrap(),
+        "--strict",
+        "--quiet",
+    ]);
+    assert!(!strict_res.status.success());
+    let strict_stderr = String::from_utf8_lossy(&strict_res.stderr);
+    assert!(
+        strict_stderr.contains("CompressionRatio"),
+        "expected CompressionRatio under --strict, got: {strict_stderr}"
+    );
+    assert!(!strict_out.join("data.bin").exists());
+
+    // Explicit flags override --strict, and 0 disables individual limits.
+    let override_out = dir.path().join("strict_override");
+    assert_ok(
+        &anvilzip(&[
+            "unpack",
+            ratio_zip_s,
+            "-o",
+            override_out.to_str().unwrap(),
+            "--strict",
+            "--max-ratio",
+            "120",
+            "--max-entries",
+            "0",
+            "--max-entry-mib",
+            "0",
+            "--max-total-mib",
+            "0",
+            "--min-free-mib",
+            "0",
+            "--quiet",
+        ]),
+        "unpack --strict with explicit overrides and zero-disabled limits",
+    );
+    assert!(override_out.join("data.bin").is_file());
+
+    // Huge --min-free-mib fails with DiskSpaceReserve.
+    let reserve_out = dir.path().join("reserve_fail");
+    let reserve_res = anvilzip(&[
+        "unpack",
+        ratio_zip_s,
+        "-o",
+        reserve_out.to_str().unwrap(),
+        "--min-free-mib",
+        "1000000000",
+        "--quiet",
+    ]);
+    assert!(!reserve_res.status.success());
+    let reserve_stderr = String::from_utf8_lossy(&reserve_res.stderr);
+    assert!(
+        reserve_stderr.contains("DiskSpaceReserve"),
+        "expected DiskSpaceReserve error, got: {reserve_stderr}"
+    );
+    assert!(!reserve_out.join("data.bin").exists());
+}

@@ -1,8 +1,8 @@
 use std::io::{Cursor, Read, Write};
 
 use anvilzip_guard::{
-    ConflictPolicy, ExtractionPolicy, GuardContext, QuotaConfig, QuotaReader,
-    extract_anvilzip_error, is_dangerous_extension,
+    ConflictPolicy, DiskReservePolicy, ExtractionPolicy, GuardContext, QuotaConfig, QuotaReader,
+    compute_adaptive_reserve, extract_anvilzip_error, is_dangerous_extension,
 };
 use anvilzip_types::{
     AnvilZipError, CompressionMethod, EntryKind, EntryMetadata, QuotaKind, SafeRelativePath,
@@ -70,8 +70,8 @@ fn blocks_symlink_and_hardlink_entries_by_default() {
 fn enforces_streaming_entry_quota_and_cleans_up_partial_file() {
     let dir = TempDir::new().unwrap();
     let policy = ExtractionPolicy {
-        max_entry_bytes: 128,
-        max_total_bytes: 1024,
+        max_entry_bytes: Some(128),
+        max_total_bytes: Some(1024),
         ..ExtractionPolicy::default()
     };
     let mut ctx = GuardContext::new(dir.path(), policy).unwrap();
@@ -104,9 +104,9 @@ fn enforces_streaming_entry_quota_and_cleans_up_partial_file() {
 fn enforces_total_bytes_and_entry_count_quotas() {
     let dir = TempDir::new().unwrap();
     let policy = ExtractionPolicy {
-        max_entry_bytes: 512,
-        max_total_bytes: 200,
-        max_entries: 2,
+        max_entry_bytes: Some(512),
+        max_total_bytes: Some(200),
+        max_entries: Some(2),
         ..ExtractionPolicy::default()
     };
     let mut ctx = GuardContext::new(dir.path(), policy).unwrap();
@@ -145,11 +145,14 @@ fn quota_reader_aborts_high_compression_ratio_zip_bomb() {
     let mut reader = QuotaReader::new(
         Cursor::new(payload),
         QuotaConfig {
-            max_entry_bytes: 1024 * 1024,
-            max_total_remaining: 1024 * 1024,
+            max_entry_bytes: Some(1024 * 1024),
+            max_total_remaining: Some(1024 * 1024),
             compressed_bytes_hint: Some(32),
             max_compression_ratio: Some(200),
             ratio_check_min_bytes: 4096,
+            archive_bytes: None,
+            prior_total_bytes: 0,
+            global_ratio_min_bytes: 16 * 1024 * 1024,
         },
     );
 
@@ -266,8 +269,8 @@ fn conflict_policy_fail_skip_and_overwrite_on_guard_context() {
     // and still enforces streaming zip-bomb quotas against the sink writer.
     let skip_root = dir.path().join("skip");
     let skip_policy = ExtractionPolicy {
-        max_entry_bytes: 32,
-        max_total_bytes: 48,
+        max_entry_bytes: Some(32),
+        max_total_bytes: Some(48),
         conflict_policy: ConflictPolicy::Skip,
         ..ExtractionPolicy::default()
     };
@@ -320,4 +323,157 @@ fn conflict_policy_fail_skip_and_overwrite_on_guard_context() {
         std::fs::read(ow_root.join("docs/note.txt")).unwrap(),
         b"new"
     );
+}
+
+#[test]
+fn compute_adaptive_reserve_scales_across_volume_sizes() {
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const TIB: u64 = 1024 * GIB;
+
+    assert_eq!(compute_adaptive_reserve(0), 0);
+    // Small volume (512 MiB): capped at 10% instead of 256 MiB floor.
+    assert_eq!(compute_adaptive_reserve(512 * MIB), (512 * MIB) / 10);
+    // Boundary (2560 MiB = 2.5 GiB): 10% equals 256 MiB floor.
+    assert_eq!(compute_adaptive_reserve(2560 * MIB), 256 * MIB);
+    // Flash drive (4 GiB): 1% is 40.96 MiB -> clamped up to 256 MiB.
+    assert_eq!(compute_adaptive_reserve(4 * GIB), 256 * MIB);
+    // SSD (256 GiB): 1% is ~2.56 GiB, inside [256 MiB, 4 GiB].
+    assert_eq!(compute_adaptive_reserve(256 * GIB), (256 * GIB) / 100);
+    // SSD (1 TiB): 1% is ~10.24 GiB -> clamped down to 4 GiB.
+    assert_eq!(compute_adaptive_reserve(TIB), 4 * GIB);
+    // HDD (4 TiB): clamped down to 4 GiB.
+    assert_eq!(compute_adaptive_reserve(4 * TIB), 4 * GIB);
+}
+
+#[test]
+fn default_policy_allows_large_entry_headers_without_artificial_ceilings() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let dir = TempDir::new().unwrap();
+    let policy = ExtractionPolicy::default();
+    assert_eq!(policy.max_entry_bytes, None);
+    assert_eq!(policy.max_total_bytes, None);
+    assert_eq!(policy.max_entries, Some(1_000_000));
+    assert_eq!(policy.max_compression_ratio, Some(200));
+    assert_eq!(policy.disk_reserve, DiskReservePolicy::Auto);
+
+    let mut ctx = GuardContext::new(dir.path(), policy).unwrap();
+    let large_entry = file_entry("images/disk.iso", 10 * GIB, 8 * GIB).unwrap();
+    assert!(ctx.validate_entry(&large_entry).is_ok());
+
+    let huge_entry = file_entry("backups/archive.tar", 80 * GIB, 70 * GIB).unwrap();
+    assert!(ctx.validate_entry(&huge_entry).is_ok());
+
+    // Strict preset still rejects oversized headers.
+    let mut strict_ctx = GuardContext::new(dir.path(), ExtractionPolicy::strict()).unwrap();
+    assert!(matches!(
+        strict_ctx.validate_entry(&large_entry),
+        Err(AnvilZipError::QuotaExceeded {
+            kind: QuotaKind::EntryBytes,
+            limit,
+            ..
+        }) if limit == 128 * 1024 * 1024
+    ));
+}
+
+#[test]
+fn guard_context_enforces_global_ratio_across_many_small_entries() {
+    let dir = TempDir::new().unwrap();
+    let mut ctx = GuardContext::new(dir.path(), ExtractionPolicy::default())
+        .unwrap()
+        .with_archive_size(Some(16 * 1024));
+
+    let chunk = vec![0u8; 512 * 1024];
+    let mut hit_ratio = false;
+    for i in 0..40 {
+        let entry = file_entry(&format!("part_{i:02}.bin"), 512 * 1024, 512).unwrap();
+        let mut f = ctx.create_file(&entry).unwrap();
+        if let Err(err) = f.write_all(&chunk) {
+            assert!(matches!(
+                extract_anvilzip_error(err),
+                AnvilZipError::QuotaExceeded {
+                    kind: QuotaKind::CompressionRatio,
+                    limit: 200,
+                    ..
+                }
+            ));
+            hit_ratio = true;
+            break;
+        }
+        f.finish().unwrap();
+    }
+    assert!(
+        hit_ratio,
+        "expected global ratio limit to trip around 16 MiB"
+    );
+}
+
+#[test]
+fn guard_context_free_space_check_initial_and_periodic() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    let dir = TempDir::new().unwrap();
+    let available = Arc::new(AtomicU64::new(1024));
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    let avail_clone = Arc::clone(&available);
+    let calls_clone = Arc::clone(&calls);
+    let mut ctx = GuardContext::new(dir.path(), ExtractionPolicy::default())
+        .unwrap()
+        .with_free_space_check(4096, move || {
+            calls_clone.fetch_add(1, Ordering::Relaxed);
+            Ok(avail_clone.load(Ordering::Relaxed))
+        });
+
+    let entry = file_entry("a.bin", 16, 16).unwrap();
+    assert!(matches!(
+        ctx.create_file(&entry),
+        Err(AnvilZipError::QuotaExceeded {
+            kind: QuotaKind::DiskSpaceReserve,
+            limit: 4096,
+            observed: 1024,
+        })
+    ));
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+    // Periodic check triggers after 16 MiB written when available space drops below reserve.
+    let stream_free = Arc::new(AtomicU64::new(100 * 1024 * 1024));
+    let probe_hits = Arc::new(AtomicUsize::new(0));
+    let probe_free = Arc::clone(&stream_free);
+    let probe_counter = Arc::clone(&probe_hits);
+    let mut ctx2 = GuardContext::new(&dir.path().join("periodic"), ExtractionPolicy::default())
+        .unwrap()
+        .with_free_space_check(10 * 1024 * 1024, move || {
+            probe_counter.fetch_add(1, Ordering::Relaxed);
+            Ok(probe_free.load(Ordering::Relaxed))
+        });
+
+    let big_entry = file_entry("stream.bin", 20 * 1024 * 1024, 20 * 1024 * 1024).unwrap();
+    let mut file = ctx2.create_file(&big_entry).unwrap();
+    let path = file.path().to_path_buf();
+    assert_eq!(probe_hits.load(Ordering::Relaxed), 1);
+
+    // Drop available space below reserve before the 16 MiB periodic stride fires.
+    stream_free.store(2 * 1024 * 1024, Ordering::Relaxed);
+    let block = vec![0x5Au8; 1024 * 1024];
+    let mut failed = false;
+    for _ in 0..17 {
+        if let Err(err) = file.write_all(&block) {
+            assert!(matches!(
+                extract_anvilzip_error(err),
+                AnvilZipError::QuotaExceeded {
+                    kind: QuotaKind::DiskSpaceReserve,
+                    limit,
+                    observed,
+                } if limit == 10 * 1024 * 1024 && observed == 2 * 1024 * 1024
+            ));
+            failed = true;
+            break;
+        }
+    }
+    assert!(failed, "expected periodic free-space check to abort write");
+    assert_eq!(probe_hits.load(Ordering::Relaxed), 2);
+    drop(file);
+    assert!(!path.exists());
 }

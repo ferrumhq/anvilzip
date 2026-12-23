@@ -1,7 +1,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use anvilzip_guard::{ConflictPolicy, ExtractionPolicy};
+use anvilzip_guard::{ConflictPolicy, DiskReservePolicy, ExtractionPolicy};
 use anvilzip_sandbox::{Broker, SandboxConfig};
 use anvilzip_types::{AnvilZipError, ArchiveFormat, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -86,19 +86,26 @@ impl From<ConflictArg> for ConflictPolicy {
 }
 
 #[derive(Debug, Args)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ExtractPolicyArgs {
-    /// Maximum uncompressed size per entry in MiB
+    /// Use strict extraction quotas (128 MiB/entry, 512 MiB total, 10,000 entries, 50x ratio)
+    #[arg(long)]
+    pub strict: bool,
+    /// Maximum uncompressed size per entry in MiB (0 disables limit)
     #[arg(long, value_name = "MIB")]
     pub max_entry_mib: Option<u64>,
-    /// Maximum total uncompressed size in MiB
+    /// Maximum total uncompressed size in MiB (0 disables limit)
     #[arg(long, value_name = "MIB")]
     pub max_total_mib: Option<u64>,
-    /// Maximum number of entries allowed during extraction
+    /// Maximum number of entries allowed during extraction (0 disables limit)
     #[arg(long)]
     pub max_entries: Option<u64>,
     /// Maximum decompression ratio allowed (0 disables ratio check)
     #[arg(long)]
     pub max_ratio: Option<u64>,
+    /// Minimum free disk space to keep on the target volume in MiB (0 disables check; default is adaptive)
+    #[arg(long, value_name = "MIB")]
+    pub min_free_mib: Option<u64>,
     /// Disable Windows Mark-of-the-Web (Zone.Identifier) propagation
     #[arg(long)]
     pub no_motw: bool,
@@ -118,24 +125,27 @@ pub struct ExtractPolicyArgs {
 
 impl ExtractPolicyArgs {
     pub fn to_policy(&self) -> Result<ExtractionPolicy> {
-        let mut policy = ExtractionPolicy::default();
+        let mut policy = if self.strict {
+            ExtractionPolicy::strict()
+        } else {
+            ExtractionPolicy::default()
+        };
         if let Some(mib) = self.max_entry_mib {
-            policy.max_entry_bytes = mib_to_bytes(mib, "--max-entry-mib")?;
+            policy.max_entry_bytes = optional_mib_to_bytes(mib, "--max-entry-mib")?;
         }
         if let Some(mib) = self.max_total_mib {
-            policy.max_total_bytes = mib_to_bytes(mib, "--max-total-mib")?;
+            policy.max_total_bytes = optional_mib_to_bytes(mib, "--max-total-mib")?;
         }
         if let Some(max_entries) = self.max_entries {
-            if max_entries == 0 {
-                return Err(invalid_input("--max-entries must be >= 1"));
-            }
-            policy.max_entries = max_entries;
+            policy.max_entries = (max_entries > 0).then_some(max_entries);
         }
         if let Some(max_ratio) = self.max_ratio {
-            policy.max_compression_ratio = if max_ratio == 0 {
-                None
-            } else {
-                Some(max_ratio)
+            policy.max_compression_ratio = (max_ratio > 0).then_some(max_ratio);
+        }
+        if let Some(min_free_mib) = self.min_free_mib {
+            policy.disk_reserve = match optional_mib_to_bytes(min_free_mib, "--min-free-mib")? {
+                Some(bytes) => DiskReservePolicy::FixedBytes(bytes),
+                None => DiskReservePolicy::Disabled,
             };
         }
         if self.no_motw {
@@ -238,6 +248,13 @@ pub fn mib_to_bytes(mib: u64, flag: &str) -> Result<u64> {
     }
     mib.checked_mul(MIB)
         .ok_or_else(|| invalid_input(&format!("{flag} overflows byte limit")))
+}
+
+fn optional_mib_to_bytes(mib: u64, flag: &str) -> Result<Option<u64>> {
+    if mib == 0 {
+        return Ok(None);
+    }
+    mib_to_bytes(mib, flag).map(Some)
 }
 
 pub fn invalid_input(msg: &str) -> AnvilZipError {

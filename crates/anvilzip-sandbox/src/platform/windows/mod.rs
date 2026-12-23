@@ -17,7 +17,8 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_READONLY, MOVEFILE_REPLACE_EXISTING, MoveFileExW, SetFileAttributesW,
+    FILE_ATTRIBUTE_READONLY, GetDiskFreeSpaceExW, MOVEFILE_REPLACE_EXISTING, MoveFileExW,
+    SetFileAttributesW,
 };
 use windows_sys::Win32::System::JobObjects::IsProcessInJob;
 use windows_sys::Win32::System::Threading::{
@@ -207,4 +208,29 @@ pub fn clear_readonly_attribute(path: &std::path::Path, current_attrs: u32) -> i
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Queries total and caller-available free space on the volume containing `path`.
+pub fn query_volume_space(path: &std::path::Path) -> io::Result<crate::platform::VolumeSpace> {
+    let wide = to_wide_null(path.as_os_str());
+    let mut available_bytes: u64 = 0;
+    let mut total_bytes: u64 = 0;
+    let mut total_free_bytes: u64 = 0;
+    // SAFETY: `wide` is a NUL-terminated UTF-16 path valid for the duration of the call,
+    // and all three out-pointers reference initialized local `u64` variables.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &raw mut available_bytes,
+            &raw mut total_bytes,
+            &raw mut total_free_bytes,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(crate::platform::VolumeSpace {
+        total_bytes,
+        available_bytes,
+    })
 }

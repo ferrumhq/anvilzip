@@ -231,8 +231,8 @@ fn tar_gz_and_tar_xz_block_traversal_symlinks_hardlinks_and_zip_bombs() {
     let bomb_payload = vec![0u8; 4 * 1024 * 1024];
     let bomb_tar = build_tar_bytes(&[("bomb.bin", &bomb_payload)]).unwrap();
     let policy = ExtractionPolicy {
-        max_entry_bytes: 16 * 1024 * 1024,
-        max_total_bytes: 16 * 1024 * 1024,
+        max_entry_bytes: Some(16 * 1024 * 1024),
+        max_total_bytes: Some(16 * 1024 * 1024),
         max_compression_ratio: Some(100),
         ratio_check_min_bytes: 64 * 1024,
         ..ExtractionPolicy::default()
@@ -275,8 +275,8 @@ fn extract_one_tar_streams_enforce_skip_bytes_ratio_and_entry_quotas() {
     let xz_bomb = encode_xz(&bomb_tar).unwrap();
 
     let ratio_policy = ExtractionPolicy {
-        max_entry_bytes: 16 * 1024 * 1024,
-        max_total_bytes: 16 * 1024 * 1024,
+        max_entry_bytes: Some(16 * 1024 * 1024),
+        max_total_bytes: Some(16 * 1024 * 1024),
         max_compression_ratio: Some(100),
         ratio_check_min_bytes: 64 * 1024,
         ..ExtractionPolicy::default()
@@ -301,8 +301,8 @@ fn extract_one_tar_streams_enforce_skip_bytes_ratio_and_entry_quotas() {
     ));
 
     let total_policy = ExtractionPolicy {
-        max_entry_bytes: 16 * 1024 * 1024,
-        max_total_bytes: 128 * 1024,
+        max_entry_bytes: Some(16 * 1024 * 1024),
+        max_total_bytes: Some(128 * 1024),
         max_compression_ratio: None,
         ..ExtractionPolicy::default()
     };
@@ -326,7 +326,7 @@ fn extract_one_tar_streams_enforce_skip_bytes_ratio_and_entry_quotas() {
     .unwrap();
     let many_gz = encode_gz(&many_tar).unwrap();
     let count_policy = ExtractionPolicy {
-        max_entries: 3,
+        max_entries: Some(3),
         ..ExtractionPolicy::default()
     };
     let mut g_count = GuardContext::new(&dir.path().join("gz_c"), count_policy).unwrap();

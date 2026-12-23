@@ -202,3 +202,36 @@ fn set_no_new_privs() -> Result<()> {
     }
     Ok(())
 }
+
+/// Queries total and unprivileged-available free space on the filesystem containing `path`.
+pub fn query_volume_space(path: &Path) -> io::Result<crate::platform::VolumeSpace> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "volume path contains interior NUL byte",
+        )
+    })?;
+    // SAFETY: `libc::statvfs` is a C POD struct zero-initialized before `libc::statvfs` populates it.
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c_path` is NUL-terminated and `stat` is a valid out-pointer.
+    if unsafe { libc::statvfs(c_path.as_ptr(), &raw mut stat) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    #[allow(clippy::unnecessary_cast)]
+    let block_size = if stat.f_frsize > 0 {
+        stat.f_frsize as u64
+    } else {
+        stat.f_bsize as u64
+    };
+    #[allow(clippy::unnecessary_cast)]
+    let total_bytes = (stat.f_blocks as u64).saturating_mul(block_size);
+    #[allow(clippy::unnecessary_cast)]
+    let available_bytes = (stat.f_bavail as u64).saturating_mul(block_size);
+    Ok(crate::platform::VolumeSpace {
+        total_bytes,
+        available_bytes,
+    })
+}

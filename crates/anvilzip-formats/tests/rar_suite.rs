@@ -141,8 +141,8 @@ fn rar_enforces_guard_quotas_and_cleans_partial_file() {
     let dir = TempDir::new().unwrap();
     let out = dir.path().join("out_quota");
     let policy = ExtractionPolicy {
-        max_entry_bytes: 4096,
-        max_total_bytes: 4096,
+        max_entry_bytes: Some(4096),
+        max_total_bytes: Some(4096),
         ..ExtractionPolicy::default()
     };
     let mut guard = GuardContext::new(&out, policy).unwrap();

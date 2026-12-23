@@ -4,11 +4,42 @@ pub(crate) mod linux;
 pub(crate) mod windows;
 
 use std::fs::File;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use anvilzip_types::Result;
 
 use crate::ipc::{SandboxPolicy, SandboxStatus};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VolumeSpace {
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+}
+
+/// Queries total and caller-available free space on the volume containing `path`.
+///
+/// # Errors
+///
+/// Returns [`io::Error`] if the OS volume query fails or `path` is inaccessible.
+pub fn query_volume_space(path: &Path) -> io::Result<VolumeSpace> {
+    #[cfg(windows)]
+    {
+        windows::query_volume_space(path)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::query_volume_space(path)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        drop(path);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "volume space query is supported on Windows and Linux",
+        ))
+    }
+}
 
 pub struct SpawnedWorker {
     pub stdin: File,

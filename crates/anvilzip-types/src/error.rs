@@ -14,6 +14,18 @@ pub enum QuotaKind {
     TotalBytes,
     EntryCount,
     CompressionRatio,
+    DiskSpaceReserve,
+}
+
+fn format_quota_exceeded(kind: QuotaKind, limit: u64, observed: u64) -> String {
+    match kind {
+        QuotaKind::DiskSpaceReserve => format!(
+            "insufficient free disk space ({kind:?}): available {observed} bytes is below reserve {limit} bytes"
+        ),
+        _ => format!(
+            "extraction quota exceeded ({kind:?}): observed {observed} exceeds limit {limit}"
+        ),
+    }
 }
 
 #[derive(Debug, Error)]
@@ -27,7 +39,7 @@ pub enum AnvilZipError {
     #[error("blocked hardlink entry `{path}` targeting `{target}`")]
     HardlinkBlocked { path: String, target: String },
 
-    #[error("extraction quota exceeded ({kind:?}): observed {observed} exceeds limit {limit}")]
+    #[error("{}", format_quota_exceeded(*.kind, *.limit, *.observed))]
     QuotaExceeded {
         kind: QuotaKind,
         limit: u64,
