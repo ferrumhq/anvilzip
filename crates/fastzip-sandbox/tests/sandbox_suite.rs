@@ -246,11 +246,21 @@ fn broker_worker_self_test_enforces_os_isolation() {
         report.child_process_blocked,
         "sandbox worker must not be able to spawn child processes: {report:?}"
     );
+    assert!(
+        report.network_socket_blocked,
+        "sandbox worker must not be able to open network sockets: {report:?}"
+    );
+    assert_eq!(
+        report.forbidden_read_blocked,
+        Some(true),
+        "sandbox worker must not be able to read forbidden path outside sandbox: {report:?}"
+    );
 
     #[cfg(windows)]
     {
         assert_eq!(report.status.platform, "windows");
         assert!(report.status.job_object_active);
+        assert!(report.status.app_container_active);
         assert!(report.status.restricted_token_active);
         assert!(report.status.low_integrity_active);
     }
@@ -263,17 +273,43 @@ fn broker_worker_self_test_enforces_os_isolation() {
             "expected seccomp-bpf to be active on Linux: {report:?}"
         );
         assert!(
-            report.network_socket_blocked,
-            "expected seccomp to block network sockets on Linux: {report:?}"
+            report.status.landlock_active,
+            "expected Landlock to be active on Linux: {report:?}"
         );
-        if report.status.landlock_active {
-            assert_eq!(
-                report.forbidden_read_blocked,
-                Some(true),
-                "expected Landlock to block reading forbidden path: {report:?}"
-            );
-        }
     }
+}
+
+#[test]
+fn broker_worker_extract_mode_blocks_sibling_directory_access() {
+    let dir = TempDir::new().unwrap();
+    let dest_root = dir.path().join("extract_target");
+    let sibling_dir = dir.path().join("sibling_private");
+    fs::create_dir_all(&dest_root).unwrap();
+    fs::create_dir_all(&sibling_dir).unwrap();
+    let sibling_secret = sibling_dir.join("private.txt");
+    fs::write(&sibling_secret, b"must-stay-unreachable-during-extract").unwrap();
+
+    let report = test_broker()
+        .self_test_extract_isolation(&dest_root, &sibling_secret)
+        .unwrap();
+    assert_eq!(
+        report.allowed_write_succeeded,
+        Some(true),
+        "worker must be able to write inside allowed dest_root: {report:?}"
+    );
+    assert!(
+        report.child_process_blocked,
+        "extract worker must not spawn child processes: {report:?}"
+    );
+    assert!(
+        report.network_socket_blocked,
+        "extract worker must not open network sockets: {report:?}"
+    );
+    assert_eq!(
+        report.forbidden_read_blocked,
+        Some(true),
+        "extract worker must not read sibling folder outside dest_root: {report:?}"
+    );
 }
 
 #[test]

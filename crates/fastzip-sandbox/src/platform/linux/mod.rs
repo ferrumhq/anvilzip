@@ -1,0 +1,158 @@
+mod landlock;
+mod seccomp;
+
+use std::fs::File;
+use std::io;
+use std::os::fd::OwnedFd;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+
+use fastzip_types::{FastZipError, Result};
+use tracing::warn;
+
+use crate::ipc::{SandboxPolicy, SandboxStatus};
+use crate::platform::SpawnedWorker;
+
+/// Virtual address space headroom for ELF mappings, thread stacks, and glibc arenas
+/// so multithreaded decoders work within `RLIMIT_AS` without false OOM failures.
+const LINUX_VAS_HEADROOM_BYTES: u64 = 512 * 1024 * 1024;
+
+pub struct LinuxWorkerHandle {
+    child: Option<Child>,
+}
+
+impl LinuxWorkerHandle {
+    pub fn wait(mut self) -> Result<i32> {
+        let Some(mut child) = self.child.take() else {
+            return Ok(0);
+        };
+        let status = child.wait()?;
+        Ok(status.code().unwrap_or(-1))
+    }
+}
+
+impl Drop for LinuxWorkerHandle {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            if let Err(err) = child.kill()
+                && err.kind() != io::ErrorKind::InvalidInput
+            {
+                warn!(error = %err, "failed to terminate abandoned sandbox worker");
+            }
+            if let Err(err) = child.wait() {
+                warn!(error = %err, "failed to reap abandoned sandbox worker");
+            }
+        }
+    }
+}
+
+pub fn spawn_sandboxed_worker(
+    executable: &Path,
+    args: &[String],
+    _policy: &SandboxPolicy,
+) -> Result<SpawnedWorker> {
+    let mut child = Command::new(executable)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+
+    let child_stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| FastZipError::Io(io::Error::other("missing worker stdin pipe")))?;
+    let child_stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| FastZipError::Io(io::Error::other("missing worker stdout pipe")))?;
+
+    let stdin = File::from(OwnedFd::from(child_stdin));
+    let stdout = File::from(OwnedFd::from(child_stdout));
+
+    Ok(SpawnedWorker {
+        stdin,
+        stdout,
+        inherited_handles: Vec::new(),
+        status: SandboxStatus {
+            platform: "linux".to_owned(),
+            job_object_active: false,
+            app_container_active: false,
+            restricted_token_active: false,
+            low_integrity_active: false,
+            landlock_active: false,
+            seccomp_active: false,
+        },
+        inner: LinuxWorkerHandle { child: Some(child) },
+    })
+}
+
+pub fn apply_worker_sandbox(policy: &SandboxPolicy) -> Result<SandboxStatus> {
+    disable_core_dumps()?;
+    apply_address_space_limit(policy.memory_limit_bytes)?;
+    set_no_new_privs()?;
+    let landlock_active = landlock::apply_landlock(policy)?;
+    let seccomp_active = seccomp::apply_seccomp(policy)?;
+
+    Ok(SandboxStatus {
+        platform: "linux".to_owned(),
+        job_object_active: false,
+        app_container_active: false,
+        restricted_token_active: false,
+        low_integrity_active: false,
+        landlock_active,
+        seccomp_active,
+    })
+}
+
+fn disable_core_dumps() -> Result<()> {
+    let limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid initialized `libc::rlimit` struct for `RLIMIT_CORE`.
+    let rc = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &raw const limit) };
+    if rc != 0 {
+        return Err(FastZipError::Io(io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+fn apply_address_space_limit(memory_limit_bytes: u64) -> Result<()> {
+    if memory_limit_bytes == 0 {
+        return Ok(());
+    }
+    let mut current = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `current` is a valid out-pointer for `getrlimit(RLIMIT_AS)`.
+    if unsafe { libc::getrlimit(libc::RLIMIT_AS, &raw mut current) } != 0 {
+        return Err(FastZipError::Io(io::Error::last_os_error()));
+    }
+
+    let desired = memory_limit_bytes.saturating_add(LINUX_VAS_HEADROOM_BYTES);
+    let capped = if current.rlim_max == libc::RLIM_INFINITY {
+        desired
+    } else {
+        desired.min(current.rlim_max)
+    };
+    let limit = libc::rlimit {
+        rlim_cur: capped,
+        rlim_max: capped,
+    };
+    // SAFETY: `limit` is initialized and never raises `rlim_max` above its existing hard cap.
+    if unsafe { libc::setrlimit(libc::RLIMIT_AS, &raw const limit) } != 0 {
+        return Err(FastZipError::Io(io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+fn set_no_new_privs() -> Result<()> {
+    // SAFETY: `PR_SET_NO_NEW_PRIVS` takes integer arguments (1, 0, 0, 0) with no pointers.
+    let rc = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+    if rc != 0 {
+        return Err(FastZipError::Io(io::Error::last_os_error()));
+    }
+    Ok(())
+}

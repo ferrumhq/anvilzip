@@ -1,0 +1,127 @@
+pub mod acl;
+pub mod appcontainer;
+pub mod job;
+pub mod spawn;
+
+use std::ffi::OsStr;
+use std::fs::File;
+use std::io;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::FromRawHandle;
+use std::ptr::null_mut;
+
+use fastzip_types::{FastZipError, Result};
+use tracing::warn;
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::System::JobObjects::IsProcessInJob;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetExitCodeProcess, INFINITE, WaitForSingleObject,
+};
+
+use self::acl::TempAclGrant;
+use self::appcontainer::{query_current_token_low_integrity, query_is_app_container};
+pub use self::spawn::spawn_sandboxed_worker;
+use crate::ipc::{SandboxPolicy, SandboxStatus};
+
+/// RAII wrapper around a Win32 kernel `HANDLE` that always closes on drop.
+pub struct OwnedHandle(HANDLE);
+
+impl OwnedHandle {
+    pub fn new(handle: HANDLE) -> io::Result<Self> {
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(Self(handle))
+        }
+    }
+
+    pub const fn raw(&self) -> HANDLE {
+        self.0
+    }
+
+    pub fn into_raw(self) -> HANDLE {
+        let raw = self.0;
+        std::mem::forget(self);
+        raw
+    }
+}
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            // SAFETY: `self.0` is a valid, exclusively owned Win32 handle not yet closed.
+            let ok = unsafe { CloseHandle(self.0) };
+            if ok == 0 {
+                warn!(
+                    error = %io::Error::last_os_error(),
+                    "CloseHandle failed on sandbox handle"
+                );
+            }
+        }
+    }
+}
+
+/// Keeps the worker process, Job Object, and temporary directory ACL grants alive until wait/drop.
+/// Field order ensures the process and Job Object are closed before revoking temporary ACLs.
+pub struct WindowsWorkerHandle {
+    pub(crate) process: OwnedHandle,
+    pub(crate) _job: OwnedHandle,
+    pub(crate) _acl_grants: Vec<TempAclGrant>,
+}
+
+impl WindowsWorkerHandle {
+    pub fn wait(self) -> Result<i32> {
+        // SAFETY: `self.process` is a valid Win32 process handle owned by `self`.
+        let wait_res = unsafe { WaitForSingleObject(self.process.raw(), INFINITE) };
+        if wait_res != 0 {
+            return Err(FastZipError::Io(io::Error::last_os_error()));
+        }
+        let mut exit_code: u32 = 0;
+        // SAFETY: `exit_code` is a valid out-pointer and `self.process` is valid.
+        let ok = unsafe { GetExitCodeProcess(self.process.raw(), &raw mut exit_code) };
+        if ok == 0 {
+            return Err(FastZipError::Io(io::Error::last_os_error()));
+        }
+        Ok(i32::from_ne_bytes(exit_code.to_ne_bytes()))
+    }
+}
+
+pub fn apply_worker_sandbox(_policy: &SandboxPolicy) -> SandboxStatus {
+    let mut in_job: i32 = 0;
+    // SAFETY: `GetCurrentProcess` returns a pseudo-handle; `in_job` is a valid out-pointer.
+    let job_ok = unsafe { IsProcessInJob(GetCurrentProcess(), null_mut(), &raw mut in_job) };
+    let job_object_active = job_ok != 0 && in_job != 0;
+
+    let app_container_active = query_is_app_container();
+    let low_integrity_active = query_current_token_low_integrity();
+
+    SandboxStatus {
+        platform: "windows".to_owned(),
+        job_object_active,
+        app_container_active,
+        restricted_token_active: app_container_active,
+        low_integrity_active,
+        landlock_active: false,
+        seccomp_active: false,
+    }
+}
+
+/// Converts an inherited read-only Win32 file handle value passed over IPC into a [`File`].
+pub fn file_from_inherited_handle(raw: u64) -> Result<File> {
+    let handle = usize::try_from(raw)
+        .map_err(|_| FastZipError::Io(io::Error::new(io::ErrorKind::InvalidInput, "bad handle")))?
+        as HANDLE;
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return Err(FastZipError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid inherited archive handle",
+        )));
+    }
+    // SAFETY: `handle` was explicitly inherited into this worker via `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`
+    // and is claimed exactly once per request.
+    Ok(unsafe { File::from_raw_handle(handle) })
+}
+
+pub fn to_wide_null(value: &OsStr) -> Vec<u16> {
+    value.encode_wide().chain(std::iter::once(0)).collect()
+}

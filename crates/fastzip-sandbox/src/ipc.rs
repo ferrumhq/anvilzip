@@ -95,6 +95,7 @@ impl From<ExtractSummary> for ExtractReport {
 pub struct SandboxStatus {
     pub platform: String,
     pub job_object_active: bool,
+    pub app_container_active: bool,
     pub restricted_token_active: bool,
     pub low_integrity_active: bool,
     pub landlock_active: bool,
@@ -107,11 +108,14 @@ pub struct SandboxSelfTestReport {
     pub child_process_blocked: bool,
     pub network_socket_blocked: bool,
     pub forbidden_read_blocked: Option<bool>,
+    pub allowed_write_succeeded: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerEnvelope {
     pub sandbox: SandboxPolicy,
+    #[serde(default)]
+    pub inherited_handles: Vec<(PathBuf, u64)>,
     pub request: WorkerRequest,
 }
 
@@ -133,6 +137,8 @@ pub enum WorkerRequest {
     },
     SelfTest {
         forbidden_path: Option<PathBuf>,
+        #[serde(default)]
+        allowed_write_dir: Option<PathBuf>,
     },
 }
 

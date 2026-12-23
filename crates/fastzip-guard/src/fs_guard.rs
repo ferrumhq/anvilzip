@@ -4,12 +4,24 @@ use std::path::{Path, PathBuf};
 
 use fastzip_types::{FastZipError, Result, SafeRelativePath};
 
+#[cfg(windows)]
+fn is_windows_reparse_point(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+#[cfg(not(windows))]
+fn is_windows_reparse_point(_meta: &fs::Metadata) -> bool {
+    false
+}
+
 fn ensure_contained_and_no_link(candidate: &Path, canonical_root: &Path) -> Result<()> {
     match fs::symlink_metadata(candidate) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(FastZipError::Io(err)),
         Ok(meta) => {
-            if meta.file_type().is_symlink() {
+            if meta.file_type().is_symlink() || is_windows_reparse_point(&meta) {
                 return Err(FastZipError::RootEscape {
                     root: canonical_root.to_path_buf(),
                     path: candidate.to_path_buf(),
@@ -18,14 +30,21 @@ fn ensure_contained_and_no_link(candidate: &Path, canonical_root: &Path) -> Resu
         }
     }
 
-    // Canonicalization also resolves NTFS directory junctions that `is_symlink()`
-    // may not classify as symlinks on all Windows configurations.
-    let canonical = fs::canonicalize(candidate)?;
-    if !canonical.starts_with(canonical_root) {
-        return Err(FastZipError::RootEscape {
-            root: canonical_root.to_path_buf(),
-            path: candidate.to_path_buf(),
-        });
+    match fs::canonicalize(candidate) {
+        Ok(canonical) => {
+            if !canonical.starts_with(canonical_root) {
+                return Err(FastZipError::RootEscape {
+                    root: canonical_root.to_path_buf(),
+                    path: candidate.to_path_buf(),
+                });
+            }
+        }
+        // Inside Windows AppContainer, `GetFinalPathNameByHandleW` returns `PermissionDenied`
+        // when ancestor directories above `canonical_root` are inaccessible. Reparse points and
+        // symlinks were already rejected on every path component above via `symlink_metadata`.
+        #[cfg(windows)]
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {}
+        Err(err) => return Err(FastZipError::Io(err)),
     }
     Ok(())
 }
