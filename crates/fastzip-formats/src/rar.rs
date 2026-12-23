@@ -1,0 +1,350 @@
+//! Read-only RAR archive inspection and extraction (`unrar-rs` backend).
+
+// UnRAR source code may be used in any software to handle
+// RAR archives without limitations free of charge, but cannot be
+// used to develop RAR (WinRAR) compatible archiver and to
+// re-create RAR compression algorithm, which is proprietary.
+// Distribution of modified UnRAR source code in separate form
+// or as a part of other software is permitted, provided that
+// full text of this paragraph, starting from "UnRAR source code"
+// words, is included in license, or in documentation if license
+// is not available, and in source code comments of resulting package.
+
+use std::fs::File;
+use std::io::{self, Read, Seek};
+use std::path::Path;
+use std::time::UNIX_EPOCH;
+
+use fastzip_guard::{ExtractionPolicy, GuardContext, extract_fastzip_error};
+use fastzip_types::{
+    CompressionMethod, EntryKind, EntryMetadata, FastZipError, QuotaKind, Result, SafeRelativePath,
+};
+use unrar_rs::{HostOs, LimitKind, MemberInfo, RarArchive, RarError};
+
+use crate::common::ExtractReport;
+
+/// Lists all entries in a `.rar` archive from header metadata without decompressing payloads.
+///
+/// # Errors
+///
+/// Returns [`FastZipError::InvalidPath`] if any entry has an unsafe path, or RAR/I/O errors.
+pub fn list_reader<R: Read + Seek + Send + 'static>(reader: R) -> Result<Vec<EntryMetadata>> {
+    list_reader_with_password(reader, None)
+}
+
+/// Lists all entries in an optionally encrypted `.rar` archive from header metadata.
+///
+/// # Errors
+///
+/// Returns [`FastZipError::InvalidPath`] if any entry has an unsafe path, or RAR/I/O errors.
+pub fn list_reader_with_password<R: Read + Seek + Send + 'static>(
+    reader: R,
+    password: Option<&str>,
+) -> Result<Vec<EntryMetadata>> {
+    let archive = open_archive(reader, password)?;
+    archive
+        .entries()
+        .map(|member| member_to_metadata(&member))
+        .collect()
+}
+
+/// Lists all entries in a `.rar` file on disk.
+///
+/// # Errors
+///
+/// Returns validation, RAR parsing, or filesystem I/O errors.
+pub fn list_file(archive_path: &Path) -> Result<Vec<EntryMetadata>> {
+    list_file_with_password(archive_path, None)
+}
+
+/// Lists all entries in an optionally encrypted `.rar` file on disk.
+///
+/// # Errors
+///
+/// Returns validation, RAR parsing, or filesystem I/O errors.
+pub fn list_file_with_password(
+    archive_path: &Path,
+    password: Option<&str>,
+) -> Result<Vec<EntryMetadata>> {
+    let file = File::open(archive_path)?;
+    list_reader_with_password(file, password)
+}
+
+/// Extracts all entries from a `.rar` archive through `guard`, enforcing path safety,
+/// link blocking, streaming quotas, and MoTW propagation.
+///
+/// # Errors
+///
+/// Returns security policy, quota, RAR decoding, or filesystem I/O errors.
+pub fn extract_reader<R: Read + Seek + Send + 'static>(
+    reader: R,
+    guard: &mut GuardContext,
+) -> Result<ExtractReport> {
+    extract_reader_with_password(reader, None, guard)
+}
+
+/// Extracts all entries from an optionally encrypted `.rar` archive through `guard`.
+///
+/// # Errors
+///
+/// Returns security policy, quota, RAR decoding, or filesystem I/O errors.
+pub fn extract_reader_with_password<R: Read + Seek + Send + 'static>(
+    reader: R,
+    password: Option<&str>,
+    guard: &mut GuardContext,
+) -> Result<ExtractReport> {
+    let mut archive = open_archive(reader, password)?;
+    let entries: Vec<EntryMetadata> = archive
+        .entries()
+        .map(|member| member_to_metadata(&member))
+        .collect::<Result<_>>()?;
+
+    let mut report = ExtractReport::default();
+    for (idx, meta) in entries.iter().enumerate() {
+        extract_member(&mut archive, idx, meta, guard, &mut report)?;
+    }
+    Ok(report)
+}
+
+/// Extracts a `.rar` file from disk into `dest_root`, inheriting any Windows
+/// Mark-of-the-Web (`Zone.Identifier`) tag from `archive_path`.
+///
+/// # Errors
+///
+/// Returns security policy, quota, MoTW, RAR decoding, or filesystem I/O errors.
+pub fn extract_file(
+    archive_path: &Path,
+    dest_root: &Path,
+    policy: ExtractionPolicy,
+) -> Result<ExtractReport> {
+    extract_file_with_password(archive_path, None, dest_root, policy)
+}
+
+/// Extracts an optionally encrypted `.rar` file from disk into `dest_root`.
+///
+/// # Errors
+///
+/// Returns security policy, quota, MoTW, RAR decoding, or filesystem I/O errors.
+pub fn extract_file_with_password(
+    archive_path: &Path,
+    password: Option<&str>,
+    dest_root: &Path,
+    policy: ExtractionPolicy,
+) -> Result<ExtractReport> {
+    let mut guard = GuardContext::for_archive(dest_root, archive_path, policy)?;
+    let file = File::open(archive_path)?;
+    extract_reader_with_password(file, password, &mut guard)
+}
+
+/// Extracts a single entry matching `target` from a `.rar` archive through `guard`.
+///
+/// # Errors
+///
+/// Returns `NotFound` if `target` does not exist, or security policy, quota, RAR, or I/O errors.
+pub fn extract_one_from_reader<R: Read + Seek + Send + 'static>(
+    reader: R,
+    target: &SafeRelativePath,
+    guard: &mut GuardContext,
+) -> Result<u64> {
+    extract_one_from_reader_with_password(reader, None, target, guard)
+}
+
+/// Extracts a single entry matching `target` from an optionally encrypted `.rar` reader.
+///
+/// # Errors
+///
+/// Returns `NotFound` if `target` does not exist, or security policy, quota, RAR, or I/O errors.
+pub fn extract_one_from_reader_with_password<R: Read + Seek + Send + 'static>(
+    reader: R,
+    password: Option<&str>,
+    target: &SafeRelativePath,
+    guard: &mut GuardContext,
+) -> Result<u64> {
+    let mut archive = open_archive(reader, password)?;
+    let mut matched = None;
+    for (idx, member) in archive.entries().enumerate() {
+        let meta = member_to_metadata(&member)?;
+        if meta.path == *target {
+            matched = Some((idx, meta));
+            break;
+        }
+    }
+
+    let (idx, meta) = matched.ok_or_else(|| {
+        FastZipError::Io(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("entry `{target}` not found in rar archive"),
+        ))
+    })?;
+
+    let mut report = ExtractReport::default();
+    extract_member(&mut archive, idx, &meta, guard, &mut report)?;
+    Ok(report.bytes_written)
+}
+
+/// Extracts a single entry matching `target` from a `.rar` file on disk, inheriting
+/// any Windows Mark-of-the-Web tag from `archive_path`.
+///
+/// # Errors
+///
+/// Returns `NotFound`, security policy, quota, MoTW, RAR decoding, or filesystem I/O errors.
+pub fn extract_one_from_file(
+    archive_path: &Path,
+    target: &SafeRelativePath,
+    dest_root: &Path,
+    policy: ExtractionPolicy,
+) -> Result<u64> {
+    extract_one_from_file_with_password(archive_path, None, target, dest_root, policy)
+}
+
+/// Extracts a single entry matching `target` from an optionally encrypted `.rar` file on disk.
+///
+/// # Errors
+///
+/// Returns `NotFound`, security policy, quota, MoTW, RAR decoding, or filesystem I/O errors.
+pub fn extract_one_from_file_with_password(
+    archive_path: &Path,
+    password: Option<&str>,
+    target: &SafeRelativePath,
+    dest_root: &Path,
+    policy: ExtractionPolicy,
+) -> Result<u64> {
+    let mut guard = GuardContext::for_archive(dest_root, archive_path, policy)?;
+    let file = File::open(archive_path)?;
+    extract_one_from_reader_with_password(file, password, target, &mut guard)
+}
+
+fn open_archive<R: Read + Seek + Send + 'static>(
+    reader: R,
+    password: Option<&str>,
+) -> Result<RarArchive> {
+    let res = match password {
+        Some(pw) if !pw.is_empty() => RarArchive::open_with_password(reader, pw),
+        _ => RarArchive::open(reader),
+    };
+    res.map_err(map_rar_error)
+}
+
+fn member_to_metadata(member: &MemberInfo) -> Result<EntryMetadata> {
+    let path = SafeRelativePath::parse(&member.raw_name)?;
+    let kind = if member.is_symlink {
+        EntryKind::Symlink {
+            target: member.link_target.clone().unwrap_or_default(),
+        }
+    } else if member.is_hardlink || member.is_file_copy {
+        EntryKind::Hardlink {
+            target: member.link_target.clone().unwrap_or_default(),
+        }
+    } else if member.is_directory {
+        EntryKind::Directory
+    } else {
+        EntryKind::File
+    };
+
+    let method = match member.compression.method {
+        unrar_rs::CompressionMethod::Store => CompressionMethod::Store,
+        _ => CompressionMethod::Other,
+    };
+
+    let modified_unix_secs = member
+        .mtime
+        .and_then(|t| match t.duration_since(UNIX_EPOCH) {
+            Ok(d) => i64::try_from(d.as_secs()).ok(),
+            Err(e) => i64::try_from(e.duration().as_secs()).ok().map(|s| -s),
+        });
+
+    let unix_mode = matches!(member.host_os, HostOs::Unix | HostOs::Darwin)
+        .then(|| member.attributes.unix_mode());
+
+    Ok(EntryMetadata {
+        path,
+        kind,
+        uncompressed_size: member.unpacked_size.unwrap_or(0),
+        compressed_size: member.compressed_size,
+        method,
+        modified_unix_secs,
+        unix_mode,
+        encrypted: member.is_encrypted,
+    })
+}
+
+fn extract_member(
+    archive: &mut RarArchive,
+    idx: usize,
+    meta: &EntryMetadata,
+    guard: &mut GuardContext,
+    report: &mut ExtractReport,
+) -> Result<()> {
+    match &meta.kind {
+        EntryKind::Directory => {
+            guard.create_directory(meta)?;
+            report.dirs_created += 1;
+        }
+        EntryKind::File => {
+            let mut guarded = guard.create_file(meta)?;
+            archive
+                .by_index(idx)
+                .map_err(map_rar_error)?
+                .copy_to(&mut guarded)
+                .map_err(map_rar_error)?;
+            let written = guarded.finish()?;
+            report.files_extracted += 1;
+            report.bytes_written = report.bytes_written.saturating_add(written);
+        }
+        EntryKind::Symlink { target } => {
+            guard.validate_entry(meta)?;
+            return Err(FastZipError::SymlinkBlocked {
+                path: meta.path.as_str().to_owned(),
+                target: target.clone(),
+            });
+        }
+        EntryKind::Hardlink { target } => {
+            guard.validate_entry(meta)?;
+            return Err(FastZipError::HardlinkBlocked {
+                path: meta.path.as_str().to_owned(),
+                target: target.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn map_rar_error(err: RarError) -> FastZipError {
+    match err {
+        RarError::Io(io_err) => extract_fastzip_error(io_err),
+        err @ (RarError::UnsupportedFormat { .. }
+        | RarError::UnsupportedCompression { .. }
+        | RarError::UnsupportedEncryption { .. }
+        | RarError::UnsupportedEncryptionKdf { .. }
+        | RarError::UnsupportedFilter { .. }
+        | RarError::UnsupportedLinkType { .. }) => FastZipError::UnsupportedFormat(err.to_string()),
+        RarError::ResourceLimit {
+            kind,
+            requested,
+            max,
+            ..
+        } => match kind {
+            LimitKind::UnpackedSize => FastZipError::QuotaExceeded {
+                kind: QuotaKind::EntryBytes,
+                limit: max,
+                observed: requested,
+            },
+            LimitKind::HeadersPerVolume => FastZipError::QuotaExceeded {
+                kind: QuotaKind::EntryCount,
+                limit: max,
+                observed: requested,
+            },
+            other => FastZipError::CorruptArchive {
+                context: format!(
+                    "RAR resource limit exceeded ({other:?}): requested {requested}, max {max}"
+                ),
+            },
+        },
+        err @ (RarError::MemberNotFound { .. } | RarError::MemberIndexOutOfRange { .. }) => {
+            FastZipError::Io(io::Error::new(io::ErrorKind::NotFound, err.to_string()))
+        }
+        other => FastZipError::CorruptArchive {
+            context: other.to_string(),
+        },
+    }
+}

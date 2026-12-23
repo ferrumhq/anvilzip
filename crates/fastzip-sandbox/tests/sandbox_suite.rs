@@ -15,6 +15,9 @@ use tempfile::TempDir;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
+#[cfg(feature = "rar")]
+mod rar_fixture;
+
 fn test_broker() -> Broker {
     let worker_bin = PathBuf::from(env!("CARGO_BIN_EXE_fastzip-worker"));
     Broker::new(SandboxConfig::with_worker_binary(worker_bin))
@@ -372,4 +375,38 @@ fn secure_temp_zeroizes_and_removes_on_shred_drop_and_child_exit() {
     let dir_path = sec_dir.path().to_path_buf();
     drop(sec_dir);
     assert!(!dir_path.exists());
+}
+
+#[cfg(feature = "rar")]
+#[test]
+fn broker_worker_roundtrip_rar() {
+    let dir = TempDir::new().unwrap();
+    rar_fixture::assert_broker_rar_roundtrip(&test_broker(), dir.path());
+}
+
+#[cfg(not(feature = "rar"))]
+#[test]
+fn broker_worker_rejects_rar_without_feature() {
+    let dir = TempDir::new().unwrap();
+    let rar_path = dir.path().join("stub.rar");
+    fs::write(&rar_path, b"Rar!\x1A\x07\x01\x00").unwrap();
+    let broker = test_broker();
+    assert!(matches!(
+        broker
+            .list(&rar_path, ArchiveFormat::Rar, None)
+            .unwrap_err(),
+        FastZipError::UnsupportedFormat(_)
+    ));
+    assert!(matches!(
+        broker
+            .extract(
+                &rar_path,
+                ArchiveFormat::Rar,
+                &dir.path().join("out_rar"),
+                &ExtractionPolicy::default(),
+                None,
+            )
+            .unwrap_err(),
+        FastZipError::UnsupportedFormat(_)
+    ));
 }

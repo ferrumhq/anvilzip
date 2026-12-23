@@ -3,9 +3,13 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+#[cfg(feature = "rar")]
+use fastzip_formats::rar;
 use fastzip_formats::{seven_z, tar_gz, tar_xz, tar_zst, zip};
 use fastzip_guard::{ExtractionPolicy, GuardContext, MotwTag};
-use fastzip_types::{ArchiveFormat, EntryMetadata, FastZipError, Result, SafeRelativePath};
+#[cfg(not(feature = "rar"))]
+use fastzip_types::FastZipError;
+use fastzip_types::{ArchiveFormat, EntryMetadata, Result, SafeRelativePath};
 
 use crate::ipc::{
     ExtractSummary, ExtractionPolicyDto, SandboxSelfTestReport, SandboxStatus, WorkerEnvelope,
@@ -112,8 +116,11 @@ fn handle_list(
         ArchiveFormat::TarZst => tar_zst::list_reader(file),
         ArchiveFormat::TarGz => tar_gz::list_reader(file),
         ArchiveFormat::TarXz => tar_xz::list_reader(file),
+        #[cfg(feature = "rar")]
+        ArchiveFormat::Rar => rar::list_reader_with_password(file, password),
+        #[cfg(not(feature = "rar"))]
         ArchiveFormat::Rar => Err(FastZipError::UnsupportedFormat(
-            "RAR worker backend is not yet enabled".to_owned(),
+            "RAR reader support requires the `rar` Cargo feature".to_owned(),
         )),
     }
 }
@@ -148,9 +155,14 @@ fn handle_extract(
             }
             ArchiveFormat::TarGz => tar_gz::extract_one_from_reader(file, target_path, &mut guard)?,
             ArchiveFormat::TarXz => tar_xz::extract_one_from_reader(file, target_path, &mut guard)?,
+            #[cfg(feature = "rar")]
+            ArchiveFormat::Rar => {
+                rar::extract_one_from_reader_with_password(file, password, target_path, &mut guard)?
+            }
+            #[cfg(not(feature = "rar"))]
             ArchiveFormat::Rar => {
                 return Err(FastZipError::UnsupportedFormat(
-                    "RAR worker backend is not yet enabled".to_owned(),
+                    "RAR reader support requires the `rar` Cargo feature".to_owned(),
                 ));
             }
         };
@@ -167,9 +179,12 @@ fn handle_extract(
         ArchiveFormat::TarZst => tar_zst::extract_reader(file, &mut guard)?,
         ArchiveFormat::TarGz => tar_gz::extract_reader(file, &mut guard)?,
         ArchiveFormat::TarXz => tar_xz::extract_reader(file, &mut guard)?,
+        #[cfg(feature = "rar")]
+        ArchiveFormat::Rar => rar::extract_reader_with_password(file, password, &mut guard)?,
+        #[cfg(not(feature = "rar"))]
         ArchiveFormat::Rar => {
             return Err(FastZipError::UnsupportedFormat(
-                "RAR worker backend is not yet enabled".to_owned(),
+                "RAR reader support requires the `rar` Cargo feature".to_owned(),
             ));
         }
     };

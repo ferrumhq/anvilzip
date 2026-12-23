@@ -8,6 +8,10 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[features]
+default = []
+rar = ["dep:unrar-rs"]
+
 [dependencies]
 fastzip-entropy.workspace = true
 fastzip-guard.workspace = true
@@ -18,6 +22,7 @@ sevenz-rust2.workspace = true
 tar.workspace = true
 tempfile.workspace = true
 tracing.workspace = true
+unrar-rs = { workspace = true, optional = true }
 zip.workspace = true
 zstd.workspace = true
 
