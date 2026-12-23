@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{self, Cursor, Seek, SeekFrom, Write};
+use std::io::{self, Cursor, Seek, Write};
 use std::path::Path;
 
 use ::zip::write::SimpleFileOptions;
@@ -21,13 +21,8 @@ struct PlannedZipFile<'a> {
     unix_mode: u32,
 }
 
-enum CompressedPart {
-    Memory(Vec<u8>),
-    Spool(File),
-}
-
 struct CompressedResult {
-    part: CompressedPart,
+    buf: Vec<u8>,
     uncompressed_bytes: u64,
 }
 
@@ -40,6 +35,15 @@ pub fn pack_entries_to_writer<W: Write + Seek>(
     writer: W,
     entries: &[InputEntry],
     options: &ZipPackOptions,
+) -> Result<PackReport> {
+    pack_entries_with_memory_limit(writer, entries, options, MAX_IN_MEMORY_FILE_BYTES)
+}
+
+fn pack_entries_with_memory_limit<W: Write + Seek>(
+    writer: W,
+    entries: &[InputEntry],
+    options: &ZipPackOptions,
+    max_in_memory_file_bytes: u64,
 ) -> Result<PackReport> {
     let classifier = EntropyClassifier::new(options.entropy);
     let mut zip = ZipWriter::new(writer);
@@ -70,7 +74,8 @@ pub fn pack_entries_to_writer<W: Write + Seek>(
         }
 
         let planned = plan_file(entry, options, &classifier)?;
-        if planned.method == ZipMethod::Stored {
+        // Stream stored entries and oversized files directly to avoid temp-disk double writes.
+        if planned.method == ZipMethod::Stored || planned.file_len > max_in_memory_file_bytes {
             flush_parallel_batch(&mut zip, &mut batch, options, threads, &mut report)?;
             batch_bytes = 0;
             stream_file_direct(&mut zip, &planned, options, &mut report)?;
@@ -288,17 +293,8 @@ fn flush_parallel_batch<W: Write + Seek>(
 
         for result in results {
             let compressed = result?;
-            match compressed.part {
-                CompressedPart::Memory(buf) => {
-                    let archive = ZipArchive::new(Cursor::new(buf)).map_err(map_zip_error)?;
-                    zip.merge_archive(archive).map_err(map_zip_error)?;
-                }
-                CompressedPart::Spool(mut file) => {
-                    file.seek(SeekFrom::Start(0))?;
-                    let archive = ZipArchive::new(file).map_err(map_zip_error)?;
-                    zip.merge_archive(archive).map_err(map_zip_error)?;
-                }
-            }
+            let archive = ZipArchive::new(Cursor::new(compressed.buf)).map_err(map_zip_error)?;
+            zip.merge_archive(archive).map_err(map_zip_error)?;
             report.entries_packed += 1;
             report.files_compressed += 1;
             report.uncompressed_bytes = report
@@ -323,32 +319,82 @@ fn compress_planned_file(
         planned.unix_mode,
     );
 
-    if planned.file_len <= MAX_IN_MEMORY_FILE_BYTES {
-        let cap = usize::try_from(planned.file_len)
-            .unwrap_or(0)
-            .min(1024 * 1024);
-        let mut cursor = Cursor::new(Vec::with_capacity(cap));
-        let mut part_zip = ZipWriter::new(&mut cursor);
-        part_zip
-            .start_file(planned.entry.archive_path.as_str(), file_opts)
-            .map_err(map_zip_error)?;
-        let written = io::copy(&mut file, &mut part_zip)?;
-        part_zip.finish().map_err(map_zip_error)?;
-        Ok(CompressedResult {
-            part: CompressedPart::Memory(cursor.into_inner()),
-            uncompressed_bytes: written,
-        })
-    } else {
-        let spool = tempfile::tempfile()?;
-        let mut part_zip = ZipWriter::new(spool);
-        part_zip
-            .start_file(planned.entry.archive_path.as_str(), file_opts)
-            .map_err(map_zip_error)?;
-        let written = io::copy(&mut file, &mut part_zip)?;
-        let spool = part_zip.finish().map_err(map_zip_error)?;
-        Ok(CompressedResult {
-            part: CompressedPart::Spool(spool),
-            uncompressed_bytes: written,
-        })
+    let cap = usize::try_from(planned.file_len)
+        .unwrap_or(0)
+        .min(1024 * 1024);
+    let mut cursor = Cursor::new(Vec::with_capacity(cap));
+    let mut part_zip = ZipWriter::new(&mut cursor);
+    part_zip
+        .start_file(planned.entry.archive_path.as_str(), file_opts)
+        .map_err(map_zip_error)?;
+    let written = io::copy(&mut file, &mut part_zip)?;
+    part_zip.finish().map_err(map_zip_error)?;
+    Ok(CompressedResult {
+        buf: cursor.into_inner(),
+        uncompressed_bytes: written,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::zip::{extract_reader, list_reader};
+    use fastzip_guard::{ExtractionPolicy, GuardContext};
+    use fastzip_types::CompressionMethod;
+    use tempfile::TempDir;
+
+    #[test]
+    fn parallel_mixed_small_and_over_limit_files_preserve_order_and_methods() {
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+
+        let small = b"small batched payload\n".repeat(64);
+        let over_limit = b"oversized direct-streamed payload\n".repeat(512);
+        let fixtures = [
+            ("01_a.txt", small.as_slice()),
+            ("02_b.txt", small.as_slice()),
+            ("03_over.txt", over_limit.as_slice()),
+            ("04_c.txt", small.as_slice()),
+            ("05_d.txt", small.as_slice()),
+        ];
+        for (name, data) in fixtures {
+            std::fs::write(src.join(name), data).unwrap();
+        }
+
+        let entries = collect_directory(&src, false).unwrap();
+        let opts = ZipPackOptions {
+            threads: 4,
+            ..ZipPackOptions::compatible()
+        };
+        let mut out = Cursor::new(Vec::new());
+        let report = pack_entries_with_memory_limit(&mut out, &entries, &opts, 2048).unwrap();
+        assert_eq!(report.files_compressed, 5);
+        assert_eq!(report.files_stored, 0);
+
+        let listed = list_reader(Cursor::new(out.get_ref())).unwrap();
+        let names: Vec<&str> = listed.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "01_a.txt",
+                "02_b.txt",
+                "03_over.txt",
+                "04_c.txt",
+                "05_d.txt"
+            ]
+        );
+        assert!(
+            listed
+                .iter()
+                .all(|e| e.method == CompressionMethod::Deflate)
+        );
+
+        let dest = dir.path().join("out");
+        let mut guard = GuardContext::new(&dest, ExtractionPolicy::default()).unwrap();
+        extract_reader(Cursor::new(out.get_ref()), &mut guard).unwrap();
+        for (name, data) in fixtures {
+            assert_eq!(std::fs::read(dest.join(name)).unwrap(), data);
+        }
     }
 }

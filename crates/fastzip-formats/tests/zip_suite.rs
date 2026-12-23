@@ -374,3 +374,65 @@ fn parallel_zip_packing_preserves_order_and_methods_across_profiles() {
         }
     }
 }
+
+#[test]
+fn parallel_zip_streams_large_compressible_file_directly_in_order() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+
+    let small = "small batched payload\n".repeat(512).into_bytes();
+    let rand = pseudo_random(32 * 1024);
+    let target_len = 16 * 1024 * 1024 + 4096;
+    let mut large = Vec::with_capacity(target_len + 4096);
+    large.extend_from_slice(&b"large-stream-direct-header\n".repeat(2048));
+    let mut state: u64 = 0xA5A5_1234_5678_9ABC;
+    while large.len() < target_len {
+        for _ in 0..256 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            large.extend_from_slice(&state.to_le_bytes());
+        }
+        large.resize(large.len() + 2048, b'Z');
+    }
+    large.truncate(target_len);
+
+    let fixtures: [(&str, &[u8], CompressionMethod); 6] = [
+        ("01_a.txt", &small, CompressionMethod::Deflate),
+        ("02_b.txt", &small, CompressionMethod::Deflate),
+        ("03_large.txt", &large, CompressionMethod::Deflate),
+        ("04_rand.bin", &rand, CompressionMethod::Store),
+        ("05_c.txt", &small, CompressionMethod::Deflate),
+        ("06_d.txt", &small, CompressionMethod::Deflate),
+    ];
+    for (name, data, _) in fixtures {
+        fs::write(src.join(name), data).unwrap();
+    }
+
+    let archive = dir.path().join("mixed_large.zip");
+    let opts = ZipPackOptions {
+        threads: 4,
+        ..ZipPackOptions::compatible()
+    };
+    let report = pack_directory(&src, &archive, &opts).unwrap();
+    assert_eq!((report.files_compressed, report.files_stored), (5, 1));
+
+    let listed: Vec<_> = list_file(&archive)
+        .unwrap()
+        .into_iter()
+        .map(|e| (e.path.as_str().to_owned(), e.method))
+        .collect();
+    let expected: Vec<_> = fixtures
+        .iter()
+        .map(|(n, _, m)| ((*n).to_owned(), *m))
+        .collect();
+    assert_eq!(listed, expected);
+
+    let dest = dir.path().join("out");
+    let ext = extract_file(&archive, &dest, ExtractionPolicy::default()).unwrap();
+    assert_eq!(ext.files_extracted, 6);
+    for (name, data, _) in fixtures {
+        assert_eq!(fs::read(dest.join(name)).unwrap(), data);
+    }
+}
