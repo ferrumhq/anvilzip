@@ -14,6 +14,9 @@ use std::rc::Rc;
 use fastzip_types::{FastZipError, Result};
 use tracing::warn;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_READONLY, MOVEFILE_REPLACE_EXISTING, MoveFileExW, SetFileAttributesW,
+};
 use windows_sys::Win32::System::JobObjects::IsProcessInJob;
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetExitCodeProcess, INFINITE, WaitForSingleObject,
@@ -129,4 +132,34 @@ pub fn file_from_inherited_handle(raw: u64) -> Result<File> {
 
 pub fn to_wide_null(value: &OsStr) -> Vec<u16> {
     value.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// Replaces `dst` with `src` on the same volume via `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`,
+/// preserving NTFS alternate data streams (including `Zone.Identifier`) on `src`.
+pub fn replace_file_atomic(src: &std::path::Path, dst: &std::path::Path) -> io::Result<()> {
+    let src_wide = to_wide_null(src.as_os_str());
+    let dst_wide = to_wide_null(dst.as_os_str());
+    // SAFETY: Both paths are NUL-terminated UTF-16 buffers valid for the duration of the call.
+    let ok = unsafe {
+        MoveFileExW(
+            src_wide.as_ptr(),
+            dst_wide.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Clears `FILE_ATTRIBUTE_READONLY` on `path` given its current Win32 file attributes.
+pub fn clear_readonly_attribute(path: &std::path::Path, current_attrs: u32) -> io::Result<()> {
+    let wide = to_wide_null(path.as_os_str());
+    let new_attrs = current_attrs & !FILE_ATTRIBUTE_READONLY;
+    // SAFETY: `wide` is a NUL-terminated UTF-16 path valid for the duration of the call.
+    if unsafe { SetFileAttributesW(wide.as_ptr(), new_attrs) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }

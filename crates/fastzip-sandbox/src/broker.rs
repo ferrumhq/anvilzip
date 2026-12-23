@@ -14,6 +14,9 @@ use crate::ipc::{
 };
 use crate::platform::spawn_sandboxed_worker;
 
+mod staging;
+use self::staging::StagingDir;
+
 /// Default per-worker memory ceiling (1 GiB) enforced by the OS sandbox where supported.
 pub const DEFAULT_WORKER_MEMORY_LIMIT_BYTES: u64 = 1024 * 1024 * 1024;
 
@@ -106,39 +109,9 @@ impl Broker {
         policy: &ExtractionPolicy,
         password: Option<String>,
     ) -> Result<ExtractReport> {
-        let canonical_archive = fs::canonicalize(archive_path)?;
-        fs::create_dir_all(dest_root)?;
-        let canonical_dest = fs::canonicalize(dest_root)?;
-
-        let source_motw_raw = if policy.propagate_motw {
-            read_motw(&canonical_archive)?.map(|tag| tag.as_str().to_owned())
-        } else {
-            None
-        };
-
-        let mut envelope = WorkerEnvelope {
-            sandbox: SandboxPolicy {
-                memory_limit_bytes: self.config.memory_limit_bytes,
-                read_paths: vec![canonical_archive.clone()],
-                write_paths: vec![canonical_dest.clone()],
-                allow_network: false,
-            },
-            inherited_handles: Vec::new(),
-            request: WorkerRequest::Extract {
-                archive_path: canonical_archive,
-                format,
-                dest_root: canonical_dest,
-                policy: ExtractionPolicyDto::from(policy),
-                password,
-                target: None,
-                source_motw_raw,
-            },
-        };
-
-        match self.execute(&mut envelope)? {
-            WorkerResponse::Extracted(summary) => Ok(ExtractReport::from(summary)),
-            other => Err(unexpected_response("Extracted", &other)),
-        }
+        let (report, _) =
+            self.extract_staged(archive_path, format, dest_root, policy, password, None)?;
+        Ok(report)
     }
 
     /// Extracts a single entry `target` from `archive_path` into `dest_root` inside an
@@ -156,6 +129,26 @@ impl Broker {
         policy: &ExtractionPolicy,
         password: Option<String>,
     ) -> Result<u64> {
+        let (_, bytes_written) = self.extract_staged(
+            archive_path,
+            format,
+            dest_root,
+            policy,
+            password,
+            Some(target.clone()),
+        )?;
+        Ok(bytes_written)
+    }
+
+    fn extract_staged(
+        &self,
+        archive_path: &Path,
+        format: ArchiveFormat,
+        dest_root: &Path,
+        policy: &ExtractionPolicy,
+        password: Option<String>,
+        target: Option<SafeRelativePath>,
+    ) -> Result<(ExtractReport, u64)> {
         let canonical_archive = fs::canonicalize(archive_path)?;
         fs::create_dir_all(dest_root)?;
         let canonical_dest = fs::canonicalize(dest_root)?;
@@ -166,29 +159,40 @@ impl Broker {
             None
         };
 
+        let staging = StagingDir::create_in(&canonical_dest)?;
+        let staging_path = staging.path().to_path_buf();
+
         let mut envelope = WorkerEnvelope {
             sandbox: SandboxPolicy {
                 memory_limit_bytes: self.config.memory_limit_bytes,
                 read_paths: vec![canonical_archive.clone()],
-                write_paths: vec![canonical_dest.clone()],
+                write_paths: vec![staging_path.clone()],
                 allow_network: false,
             },
             inherited_handles: Vec::new(),
             request: WorkerRequest::Extract {
                 archive_path: canonical_archive,
                 format,
-                dest_root: canonical_dest,
+                dest_root: staging_path,
                 policy: ExtractionPolicyDto::from(policy),
                 password,
-                target: Some(target.clone()),
+                target,
                 source_motw_raw,
             },
         };
 
-        match self.execute(&mut envelope)? {
-            WorkerResponse::Extracted(summary) => Ok(summary.bytes_written),
-            other => Err(unexpected_response("Extracted", &other)),
-        }
+        let result = match self.execute(&mut envelope)? {
+            WorkerResponse::Extracted(summary) => {
+                let bytes = summary.bytes_written;
+                (ExtractReport::from(summary), bytes)
+            }
+            other => return Err(unexpected_response("Extracted", &other)),
+        };
+
+        // Worker has already exited and its temporary ACL grant has been revoked;
+        // commit validated staging entries into `canonical_dest`.
+        staging.commit_to(&canonical_dest)?;
+        Ok(result)
     }
 
     /// Spawns a locked-down worker with no allowed filesystem paths and no network access

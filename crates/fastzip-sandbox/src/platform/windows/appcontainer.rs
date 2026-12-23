@@ -2,8 +2,8 @@ use std::ffi::OsStr;
 use std::io;
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, Once};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use fastzip_types::{FastZipError, Result};
@@ -20,13 +20,17 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken}
 
 use super::{OwnedHandle, to_wide_null};
 
-const APPCONTAINER_PREFIX: &str = "FerrumHQ.FastZip.S";
+mod sweep;
+pub(crate) use self::sweep::sweep_orphaned_profiles;
+
+pub(super) const APPCONTAINER_PREFIX: &str = "FerrumHQ.FastZip.S";
 const APPCONTAINER_DISPLAY: &str = "FastZip Sandbox Worker";
 const APPCONTAINER_DESC: &str = "Isolated unprivileged archive parser and extractor";
 const HRESULT_ALREADY_EXISTS: i32 = -2_147_024_713; // 0x8007_00B7
 
-static PROFILE_LOCK: Mutex<()> = Mutex::new(());
+pub(super) static PROFILE_LOCK: Mutex<()> = Mutex::new(());
 static PROFILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+static ORPHAN_SWEEP_ONCE: Once = Once::new();
 
 /// Ephemeral per-worker `AppContainer` profile isolated from all concurrent workers
 /// and deleted automatically on drop.
@@ -37,6 +41,8 @@ pub struct AppContainerProfile {
 
 impl AppContainerProfile {
     pub fn create_ephemeral() -> Result<Self> {
+        ORPHAN_SWEEP_ONCE.call_once(sweep_orphaned_profiles);
+
         let _guard = PROFILE_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);

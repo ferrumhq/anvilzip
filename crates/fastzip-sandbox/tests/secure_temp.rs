@@ -219,3 +219,59 @@ fn secure_temp_cancel_and_timeout_preserve_locked_file() {
     file_cancel.shred_and_remove().unwrap();
     assert!(!path_cancel.exists());
 }
+
+#[test]
+fn secure_temp_dir_survives_drop_until_all_files_shredded() {
+    let sec_dir = SecureTempDir::new().unwrap();
+    let dir_path = sec_dir.path().to_path_buf();
+    let secret = b"sensitive-payload-must-survive-until-file-drop-0123456789";
+
+    let file_a = sec_dir
+        .write_file(&SafeRelativePath::parse("nested/a.txt").unwrap(), secret)
+        .unwrap();
+    let file_b = sec_dir
+        .write_file(&SafeRelativePath::parse("b.txt").unwrap(), secret)
+        .unwrap();
+    let path_a = file_a.path().to_path_buf();
+    let path_b = file_b.path().to_path_buf();
+
+    // Simulate a stray file left inside the directory by an external viewer.
+    let leftover_path = dir_path.join("viewer_sidecar.tmp");
+    fs::write(&leftover_path, secret).unwrap();
+
+    // Dropping SecureTempDir first must keep both the directory and files intact.
+    drop(sec_dir);
+    assert!(dir_path.exists());
+    assert_eq!(fs::read(&path_a).unwrap(), secret);
+    assert_eq!(fs::read(&path_b).unwrap(), secret);
+
+    file_a.shred_and_remove().unwrap();
+    assert!(!path_a.exists());
+    assert!(dir_path.exists());
+    assert_eq!(fs::read(&path_b).unwrap(), secret);
+
+    #[cfg(unix)]
+    let (open_b, open_leftover) = (
+        File::open(&path_b).unwrap(),
+        File::open(&leftover_path).unwrap(),
+    );
+
+    drop(file_b);
+    assert!(!path_b.exists());
+    assert!(!leftover_path.exists());
+    assert!(!dir_path.exists());
+
+    #[cfg(unix)]
+    {
+        use std::io::{Read, Seek, SeekFrom};
+        for mut reader in [open_b, open_leftover] {
+            reader.seek(SeekFrom::Start(0)).unwrap();
+            let mut remaining = Vec::new();
+            reader.read_to_end(&mut remaining).unwrap();
+            assert!(
+                remaining.iter().all(|&b| b == 0),
+                "expected file to be zeroized before dir removal, got {remaining:?}"
+            );
+        }
+    }
+}
