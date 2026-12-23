@@ -119,6 +119,7 @@ name = "anvilzip-guard"
 version = "0.1.0"
 dependencies = [
  "anvilzip-types",
+ "serde",
  "tempfile",
  "tracing",
 ]

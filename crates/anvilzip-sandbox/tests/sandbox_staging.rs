@@ -1,13 +1,16 @@
 #![allow(clippy::unwrap_used)]
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anvilzip_formats::zip::{ZipPackOptions, pack_directory as pack_zip};
-use anvilzip_guard::ExtractionPolicy;
+use anvilzip_guard::{ConflictPolicy, ExtractionPolicy};
 use anvilzip_sandbox::{Broker, SandboxConfig};
-use anvilzip_types::{ArchiveFormat, SafeRelativePath};
+use anvilzip_types::{AnvilZipError, ArchiveFormat, SafeRelativePath};
 use tempfile::TempDir;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod as ZipMethod, ZipWriter};
 
 fn test_broker() -> Broker {
     let worker_bin = PathBuf::from(env!("CARGO_BIN_EXE_anvilzip-worker"));
@@ -116,12 +119,17 @@ fn broker_extract_here_into_non_empty_dest_preserves_existing_files_motw_and_cle
         read_dacl_ace_count(&untouched),
     );
 
+    let overwrite_policy = ExtractionPolicy {
+        conflict_policy: ConflictPolicy::Overwrite,
+        ..ExtractionPolicy::default()
+    };
+
     let report = test_broker()
         .extract(
             &archive,
             ArchiveFormat::Zip,
             &dest_root,
-            &ExtractionPolicy::default(),
+            &overwrite_policy,
             None,
         )
         .unwrap();
@@ -174,7 +182,7 @@ fn broker_extract_here_into_non_empty_dest_preserves_existing_files_motw_and_cle
             ArchiveFormat::Zip,
             &target,
             &dest_root,
-            &ExtractionPolicy::default(),
+            &overwrite_policy,
             None,
         )
         .unwrap();
@@ -220,4 +228,179 @@ fn broker_extract_failure_cleans_up_staging_dir_completely() {
     );
     assert_eq!(fs::read(&untouched).unwrap(), b"must-remain-untouched");
     assert!(!dest_root.join("big.bin").exists());
+}
+
+#[test]
+fn broker_extract_default_fail_conflict_is_atomic_and_cleans_staging() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(src.join("shared")).unwrap();
+    fs::write(src.join("aaa_new.txt"), b"must-not-appear").unwrap();
+    fs::write(src.join("shared/conflict.txt"), b"incoming").unwrap();
+    fs::write(src.join("zzz_new.txt"), b"must-not-appear-either").unwrap();
+
+    let archive = dir.path().join("conflict.zip");
+    pack_zip(&src, &archive, &ZipPackOptions::default()).unwrap();
+
+    let dest_root = dir.path().join("dest");
+    fs::create_dir_all(dest_root.join("shared")).unwrap();
+    let existing = dest_root.join("shared/conflict.txt");
+    fs::write(&existing, b"original-untouched").unwrap();
+
+    let err = test_broker()
+        .extract(
+            &archive,
+            ArchiveFormat::Zip,
+            &dest_root,
+            &ExtractionPolicy::default(),
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, AnvilZipError::FileAlreadyExists { .. }),
+        "expected FileAlreadyExists, got {err:?}"
+    );
+    assert_eq!(fs::read(&existing).unwrap(), b"original-untouched");
+    assert!(!dest_root.join("aaa_new.txt").exists());
+    assert!(!dest_root.join("zzz_new.txt").exists());
+    assert!(!has_staging_leftover(&dest_root));
+
+    // File-vs-directory conflict also fails atomically under default Fail policy.
+    let dir_conflict_dest = dir.path().join("dest_file_vs_dir");
+    fs::create_dir_all(&dir_conflict_dest).unwrap();
+    fs::write(dir_conflict_dest.join("shared"), b"existing-regular-file").unwrap();
+    let err = test_broker()
+        .extract(
+            &archive,
+            ArchiveFormat::Zip,
+            &dir_conflict_dest,
+            &ExtractionPolicy::default(),
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, AnvilZipError::FileAlreadyExists { .. }),
+        "expected FileAlreadyExists for file/dir clash, got {err:?}"
+    );
+    assert_eq!(
+        fs::read(dir_conflict_dest.join("shared")).unwrap(),
+        b"existing-regular-file"
+    );
+    assert!(!dir_conflict_dest.join("aaa_new.txt").exists());
+    assert!(!has_staging_leftover(&dir_conflict_dest));
+}
+
+#[test]
+fn broker_extract_skip_preserves_existing_and_extracts_new_files() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(src.join("shared")).unwrap();
+    fs::write(src.join("shared/conflict.txt"), b"incoming").unwrap();
+    fs::write(src.join("shared/added.txt"), b"fresh").unwrap();
+
+    let archive = dir.path().join("skip.zip");
+    pack_zip(&src, &archive, &ZipPackOptions::default()).unwrap();
+
+    let dest_root = dir.path().join("dest");
+    fs::create_dir_all(dest_root.join("shared")).unwrap();
+    fs::write(dest_root.join("shared/conflict.txt"), b"keep-existing").unwrap();
+
+    let skip_policy = ExtractionPolicy {
+        conflict_policy: ConflictPolicy::Skip,
+        ..ExtractionPolicy::default()
+    };
+    test_broker()
+        .extract(&archive, ArchiveFormat::Zip, &dest_root, &skip_policy, None)
+        .unwrap();
+
+    assert_eq!(
+        fs::read(dest_root.join("shared/conflict.txt")).unwrap(),
+        b"keep-existing"
+    );
+    assert_eq!(
+        fs::read(dest_root.join("shared/added.txt")).unwrap(),
+        b"fresh"
+    );
+    assert!(!has_staging_leftover(&dest_root));
+}
+
+#[test]
+fn broker_extract_duplicate_entry_in_single_zip_respects_conflict_policy() {
+    let dir = TempDir::new().unwrap();
+    let archive = dir.path().join("duplicate.zip");
+    {
+        let mut zw = ZipWriter::new(fs::File::create(&archive).unwrap());
+        let opts = SimpleFileOptions::default().compression_method(ZipMethod::Stored);
+        zw.start_file("dup/file.txt", opts).unwrap();
+        zw.write_all(b"first-entry").unwrap();
+        // Distinct raw ZIP name that normalizes to the same `SafeRelativePath` ("dup/file.txt").
+        zw.start_file("dup/./file.txt", opts).unwrap();
+        zw.write_all(b"second-entry-longer").unwrap();
+        zw.start_file("other.txt", opts).unwrap();
+        zw.write_all(b"other-content").unwrap();
+        zw.finish().unwrap();
+    }
+
+    // Fail (default): worker rejects duplicate entry and nothing is committed.
+    let fail_dest = dir.path().join("fail_dest");
+    let err = test_broker()
+        .extract(
+            &archive,
+            ArchiveFormat::Zip,
+            &fail_dest,
+            &ExtractionPolicy::default(),
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, AnvilZipError::FileAlreadyExists { .. }),
+        "expected FileAlreadyExists for duplicate zip entry, got {err:?}"
+    );
+    assert!(!fail_dest.join("dup/file.txt").exists());
+    assert!(!fail_dest.join("other.txt").exists());
+    assert!(!has_staging_leftover(&fail_dest));
+
+    // Skip: first entry wins, duplicate is drained through quota sink without overwriting.
+    let skip_dest = dir.path().join("skip_dest");
+    let skip_policy = ExtractionPolicy {
+        conflict_policy: ConflictPolicy::Skip,
+        ..ExtractionPolicy::default()
+    };
+    test_broker()
+        .extract(&archive, ArchiveFormat::Zip, &skip_dest, &skip_policy, None)
+        .unwrap();
+    assert_eq!(
+        fs::read(skip_dest.join("dup/file.txt")).unwrap(),
+        b"first-entry"
+    );
+    assert_eq!(
+        fs::read(skip_dest.join("other.txt")).unwrap(),
+        b"other-content"
+    );
+    assert!(!has_staging_leftover(&skip_dest));
+
+    // Overwrite: later entry replaces earlier entry.
+    let overwrite_dest = dir.path().join("overwrite_dest");
+    let overwrite_policy = ExtractionPolicy {
+        conflict_policy: ConflictPolicy::Overwrite,
+        ..ExtractionPolicy::default()
+    };
+    test_broker()
+        .extract(
+            &archive,
+            ArchiveFormat::Zip,
+            &overwrite_dest,
+            &overwrite_policy,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        fs::read(overwrite_dest.join("dup/file.txt")).unwrap(),
+        b"second-entry-longer"
+    );
+    assert_eq!(
+        fs::read(overwrite_dest.join("other.txt")).unwrap(),
+        b"other-content"
+    );
+    assert!(!has_staging_leftover(&overwrite_dest));
 }

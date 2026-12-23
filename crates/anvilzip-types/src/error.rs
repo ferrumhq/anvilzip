@@ -37,6 +37,9 @@ pub enum AnvilZipError {
     #[error("destination path `{path}` escaped extraction root `{root}`")]
     RootEscape { root: PathBuf, path: PathBuf },
 
+    #[error("destination file already exists: `{path}`")]
+    FileAlreadyExists { path: PathBuf },
+
     #[error("failed to propagate Mark-of-the-Web onto `{path}`: {source}")]
     MotwPropagationFailed {
         path: PathBuf,

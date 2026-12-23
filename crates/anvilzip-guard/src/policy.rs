@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use anvilzip_types::{
     AnvilZipError, EntryKind, EntryMetadata, QuotaKind, Result, SafeRelativePath,
 };
+use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use crate::fs_guard::{ensure_parent_dirs, resolve_within_root};
@@ -25,6 +26,14 @@ pub struct ProgressSnapshot {
 
 type ProgressCallback = Box<dyn FnMut(ProgressSnapshot) + Send + 'static>;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConflictPolicy {
+    #[default]
+    Fail,
+    Skip,
+    Overwrite,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtractionPolicy {
     pub max_entry_bytes: u64,
@@ -35,6 +44,7 @@ pub struct ExtractionPolicy {
     pub allow_symlinks: bool,
     pub allow_hardlinks: bool,
     pub propagate_motw: bool,
+    pub conflict_policy: ConflictPolicy,
 }
 
 impl Default for ExtractionPolicy {
@@ -48,6 +58,7 @@ impl Default for ExtractionPolicy {
             allow_symlinks: false,
             allow_hardlinks: false,
             propagate_motw: true,
+            conflict_policy: ConflictPolicy::Fail,
         }
     }
 }
@@ -61,6 +72,7 @@ pub struct GuardContext {
     files_extracted: u64,
     dirs_created: u64,
     total_bytes_written: u64,
+    total_bytes_processed: u64,
     source_motw: Option<MotwTag>,
     progress_cb: Option<ProgressCallback>,
 }
@@ -74,6 +86,7 @@ impl fmt::Debug for GuardContext {
             .field("files_extracted", &self.files_extracted)
             .field("dirs_created", &self.dirs_created)
             .field("total_bytes_written", &self.total_bytes_written)
+            .field("total_bytes_processed", &self.total_bytes_processed)
             .field("source_motw", &self.source_motw)
             .field("progress_cb", &self.progress_cb.as_ref().map(|_| ".."))
             .finish()
@@ -119,6 +132,7 @@ impl GuardContext {
             files_extracted: 0,
             dirs_created: 0,
             total_bytes_written: 0,
+            total_bytes_processed: 0,
             source_motw: None,
             progress_cb: None,
         })
@@ -234,13 +248,13 @@ impl GuardContext {
         let remaining = self
             .policy
             .max_total_bytes
-            .saturating_sub(self.total_bytes_written);
+            .saturating_sub(self.total_bytes_processed);
         if entry.uncompressed_size > remaining {
             return Err(AnvilZipError::QuotaExceeded {
                 kind: QuotaKind::TotalBytes,
                 limit: self.policy.max_total_bytes,
                 observed: self
-                    .total_bytes_written
+                    .total_bytes_processed
                     .saturating_add(entry.uncompressed_size),
             });
         }
@@ -273,23 +287,51 @@ impl GuardContext {
     ///
     /// # Errors
     ///
-    /// Returns policy, quota, root-escape, or filesystem I/O errors.
+    /// Returns [`AnvilZipError::FileAlreadyExists`] under [`ConflictPolicy::Fail`], or
+    /// policy, quota, root-escape, or filesystem I/O errors.
     pub fn create_file(&mut self, entry: &EntryMetadata) -> Result<GuardedFile<'_>> {
         self.validate_entry(entry)?;
         let dest_path = ensure_parent_dirs(&self.canonical_root, &entry.path)?;
 
-        let file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&dest_path)?;
+        let (target_writer, skipped) = match self.policy.conflict_policy {
+            ConflictPolicy::Fail => match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&dest_path)
+            {
+                Ok(file) => (GuardedWriter::File(file), false),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    return Err(AnvilZipError::FileAlreadyExists { path: dest_path });
+                }
+                Err(err) => return Err(AnvilZipError::Io(err)),
+            },
+            ConflictPolicy::Skip => match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&dest_path)
+            {
+                Ok(file) => (GuardedWriter::File(file), false),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    (GuardedWriter::Sink(io::sink()), true)
+                }
+                Err(err) => return Err(AnvilZipError::Io(err)),
+            },
+            ConflictPolicy::Overwrite => {
+                let file = OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&dest_path)?;
+                (GuardedWriter::File(file), false)
+            }
+        };
 
         let quota = QuotaConfig {
             max_entry_bytes: self.policy.max_entry_bytes,
             max_total_remaining: self
                 .policy
                 .max_total_bytes
-                .saturating_sub(self.total_bytes_written),
+                .saturating_sub(self.total_bytes_processed),
             compressed_bytes_hint: (entry.compressed_size > 0).then_some(entry.compressed_size),
             max_compression_ratio: self.policy.max_compression_ratio,
             ratio_check_min_bytes: self.policy.ratio_check_min_bytes,
@@ -299,21 +341,44 @@ impl GuardContext {
             ctx: self,
             entry_path: entry.path.clone(),
             dest_path,
-            writer: Some(QuotaWriter::new(file, quota)),
+            writer: Some(QuotaWriter::new(target_writer, quota)),
             last_reported_bytes: 0,
+            skipped,
             committed: false,
         })
     }
 }
 
+enum GuardedWriter {
+    File(File),
+    Sink(io::Sink),
+}
+
+impl Write for GuardedWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::File(file) => file.write(buf),
+            Self::Sink(sink) => sink.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::File(file) => file.flush(),
+            Self::Sink(sink) => sink.flush(),
+        }
+    }
+}
+
 /// Quota-checked output file handle. Removes the partial file on drop unless
-/// [`GuardedFile::finish`] completes successfully.
+/// [`GuardedFile::finish`] completes successfully or the entry was skipped.
 pub struct GuardedFile<'a> {
     ctx: &'a mut GuardContext,
     entry_path: SafeRelativePath,
     dest_path: PathBuf,
-    writer: Option<QuotaWriter<File>>,
+    writer: Option<QuotaWriter<GuardedWriter>>,
     last_reported_bytes: u64,
+    skipped: bool,
     committed: bool,
 }
 
@@ -340,6 +405,12 @@ impl GuardedFile<'_> {
             0
         };
 
+        self.ctx.total_bytes_processed = self.ctx.total_bytes_processed.saturating_add(written);
+        if self.skipped {
+            self.committed = true;
+            return Ok(0);
+        }
+
         if self.ctx.policy.propagate_motw
             && let Some(motw) = self.ctx.source_motw.clone()
         {
@@ -365,7 +436,9 @@ impl Write for GuardedFile<'_> {
                 ));
             }
         };
-        if let Some(writer) = self.writer.as_ref() {
+        if !self.skipped
+            && let Some(writer) = self.writer.as_ref()
+        {
             let current = writer.bytes_written();
             if current.saturating_sub(self.last_reported_bytes) >= PROGRESS_WRITE_STRIDE_BYTES {
                 self.last_reported_bytes = current;
@@ -385,7 +458,7 @@ impl Write for GuardedFile<'_> {
 
 impl Drop for GuardedFile<'_> {
     fn drop(&mut self) {
-        if !self.committed {
+        if !self.committed && !self.skipped {
             drop(self.writer.take());
             if let Err(err) = fs::remove_file(&self.dest_path)
                 && err.kind() != io::ErrorKind::NotFound

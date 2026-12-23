@@ -2,7 +2,7 @@ use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
 use anvilzip_formats::ExtractReport;
-use anvilzip_guard::ExtractionPolicy;
+use anvilzip_guard::{ConflictPolicy, ExtractionPolicy};
 use anvilzip_types::{AnvilZipError, ArchiveFormat, EntryMetadata, Result, SafeRelativePath};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -58,6 +58,8 @@ pub struct ExtractionPolicyDto {
     pub allow_symlinks: bool,
     pub allow_hardlinks: bool,
     pub propagate_motw: bool,
+    #[serde(default)]
+    pub conflict_policy: ConflictPolicy,
 }
 
 impl From<&ExtractionPolicy> for ExtractionPolicyDto {
@@ -71,6 +73,7 @@ impl From<&ExtractionPolicy> for ExtractionPolicyDto {
             allow_symlinks: policy.allow_symlinks,
             allow_hardlinks: policy.allow_hardlinks,
             propagate_motw: policy.propagate_motw,
+            conflict_policy: policy.conflict_policy,
         }
     }
 }
@@ -86,6 +89,7 @@ impl From<ExtractionPolicyDto> for ExtractionPolicy {
             allow_symlinks: dto.allow_symlinks,
             allow_hardlinks: dto.allow_hardlinks,
             propagate_motw: dto.propagate_motw,
+            conflict_policy: dto.conflict_policy,
         }
     }
 }
@@ -429,6 +433,34 @@ mod tests {
         match roundtrip_error(&err) {
             AnvilZipError::SandboxUnavailable { reason: actual } => assert_eq!(actual, reason),
             other => panic!("expected SandboxUnavailable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn roundtrip_preserves_file_already_exists_and_conflict_policy() {
+        let target = PathBuf::from("docs/report.txt");
+        let err = AnvilZipError::FileAlreadyExists {
+            path: target.clone(),
+        };
+        match roundtrip_error(&err) {
+            AnvilZipError::FileAlreadyExists { path } => assert_eq!(path, target),
+            other => panic!("expected FileAlreadyExists, got {other:?}"),
+        }
+
+        for policy_kind in [
+            ConflictPolicy::Fail,
+            ConflictPolicy::Skip,
+            ConflictPolicy::Overwrite,
+        ] {
+            let policy = ExtractionPolicy {
+                conflict_policy: policy_kind,
+                ..ExtractionPolicy::default()
+            };
+            let dto = ExtractionPolicyDto::from(&policy);
+            let encoded = serde_json::to_vec(&dto).expect("serialize policy dto");
+            let decoded: ExtractionPolicyDto =
+                serde_json::from_slice(&encoded).expect("deserialize policy dto");
+            assert_eq!(ExtractionPolicy::from(decoded), policy);
         }
     }
 

@@ -10,6 +10,7 @@ authors.workspace = true
 
 [dependencies]
 anvilzip-types.workspace = true
+serde.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]

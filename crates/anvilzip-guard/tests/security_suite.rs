@@ -1,8 +1,8 @@
 use std::io::{Cursor, Read, Write};
 
 use anvilzip_guard::{
-    ExtractionPolicy, GuardContext, QuotaConfig, QuotaReader, extract_anvilzip_error,
-    is_dangerous_extension,
+    ConflictPolicy, ExtractionPolicy, GuardContext, QuotaConfig, QuotaReader,
+    extract_anvilzip_error, is_dangerous_extension,
 };
 use anvilzip_types::{
     AnvilZipError, CompressionMethod, EntryKind, EntryMetadata, QuotaKind, SafeRelativePath,
@@ -238,4 +238,86 @@ fn propagates_motw_recursively_through_nested_archives() {
     exe_file.finish().unwrap();
 
     assert_eq!(read_motw(&exe_path).unwrap(), Some(internet_tag));
+}
+
+#[test]
+fn conflict_policy_fail_skip_and_overwrite_on_guard_context() {
+    let dir = TempDir::new().unwrap();
+    let entry = file_entry("docs/note.txt", 16, 16).unwrap();
+
+    // Default policy is Fail: second creation fails and preserves original content.
+    let fail_root = dir.path().join("fail");
+    let mut fail_ctx = GuardContext::new(&fail_root, ExtractionPolicy::default()).unwrap();
+    assert_eq!(fail_ctx.policy().conflict_policy, ConflictPolicy::Fail);
+    let mut first = fail_ctx.create_file(&entry).unwrap();
+    first.write_all(b"original").unwrap();
+    assert_eq!(first.finish().unwrap(), 8);
+
+    assert!(matches!(
+        fail_ctx.create_file(&entry),
+        Err(AnvilZipError::FileAlreadyExists { .. })
+    ));
+    assert_eq!(
+        std::fs::read(fail_root.join("docs/note.txt")).unwrap(),
+        b"original"
+    );
+
+    // Skip preserves existing file, returns 0 bytes on finish, never removes it on drop,
+    // and still enforces streaming zip-bomb quotas against the sink writer.
+    let skip_root = dir.path().join("skip");
+    let skip_policy = ExtractionPolicy {
+        max_entry_bytes: 32,
+        max_total_bytes: 48,
+        conflict_policy: ConflictPolicy::Skip,
+        ..ExtractionPolicy::default()
+    };
+    let mut skip_ctx = GuardContext::new(&skip_root, skip_policy).unwrap();
+    let mut initial = skip_ctx.create_file(&entry).unwrap();
+    initial.write_all(b"keep-me").unwrap();
+    assert_eq!(initial.finish().unwrap(), 7);
+
+    let mut dup = skip_ctx.create_file(&entry).unwrap();
+    dup.write_all(b"ignored-duplicate").unwrap();
+    assert_eq!(dup.finish().unwrap(), 0);
+    assert_eq!(skip_ctx.total_bytes_written(), 7);
+    assert_eq!(
+        std::fs::read(skip_root.join("docs/note.txt")).unwrap(),
+        b"keep-me"
+    );
+
+    let bomb_entry = file_entry("docs/note.txt", 10, 10).unwrap();
+    let mut skipped_bomb = skip_ctx.create_file(&bomb_entry).unwrap();
+    let err = skipped_bomb.write_all(&[b'X'; 40]).unwrap_err();
+    assert!(matches!(
+        extract_anvilzip_error(err),
+        AnvilZipError::QuotaExceeded {
+            kind: QuotaKind::TotalBytes | QuotaKind::EntryBytes,
+            ..
+        }
+    ));
+    drop(skipped_bomb);
+    assert_eq!(
+        std::fs::read(skip_root.join("docs/note.txt")).unwrap(),
+        b"keep-me",
+        "dropping an uncommitted skipped file must not delete the existing file"
+    );
+
+    // Overwrite truncates and replaces existing contents.
+    let ow_root = dir.path().join("overwrite");
+    let ow_policy = ExtractionPolicy {
+        conflict_policy: ConflictPolicy::Overwrite,
+        ..ExtractionPolicy::default()
+    };
+    let mut ow_ctx = GuardContext::new(&ow_root, ow_policy).unwrap();
+    let mut f1 = ow_ctx.create_file(&entry).unwrap();
+    f1.write_all(b"old-content").unwrap();
+    f1.finish().unwrap();
+
+    let mut f2 = ow_ctx.create_file(&entry).unwrap();
+    f2.write_all(b"new").unwrap();
+    assert_eq!(f2.finish().unwrap(), 3);
+    assert_eq!(
+        std::fs::read(ow_root.join("docs/note.txt")).unwrap(),
+        b"new"
+    );
 }
