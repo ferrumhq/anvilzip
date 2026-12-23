@@ -62,13 +62,14 @@ fn secure_temp_zeroizes_and_removes_on_shred_drop_and_child_exit() {
     assert!(!path_b.exists());
 
     let name_c = SafeRelativePath::parse("viewer.txt").unwrap();
-    let file_c = sec_dir.write_file(&name_c, secret_bytes).unwrap();
+    let mut file_c = sec_dir.write_file(&name_c, secret_bytes).unwrap();
     let path_c = file_c.path().to_path_buf();
     let fast_opts = ViewerWatchOptions::default().with_handoff_grace(Duration::ZERO);
     let status = file_c
         .watch_and_shred_with_options(spawn_fast_exit_child(), &fast_opts)
         .unwrap();
     assert!(status.success());
+    assert!(file_c.is_shredded());
     assert!(!path_c.exists());
 
     let dir_path = sec_dir.path().to_path_buf();
@@ -82,7 +83,7 @@ fn secure_temp_respects_handoff_grace_window() {
 
     let sec_dir = SecureTempDir::new().unwrap();
     let name = SafeRelativePath::parse("grace.txt").unwrap();
-    let file = sec_dir.write_file(&name, b"handoff-grace-payload").unwrap();
+    let mut file = sec_dir.write_file(&name, b"handoff-grace-payload").unwrap();
     let path = file.path().to_path_buf();
 
     let opts = ViewerWatchOptions::default()
@@ -93,6 +94,7 @@ fn secure_temp_respects_handoff_grace_window() {
         .watch_and_shred_with_options(spawn_fast_exit_child(), &opts)
         .unwrap();
     assert!(status.success());
+    assert!(file.is_shredded());
     assert!(
         started.elapsed() >= Duration::from_millis(100),
         "expected handoff grace wait before shred, elapsed {:?}",
@@ -111,7 +113,7 @@ fn secure_temp_waits_for_handoff_and_exclusive_release() {
     let sec_dir = SecureTempDir::new().unwrap();
     let secret = b"single-instance-viewer-payload-0123456789";
     let name = SafeRelativePath::parse("handoff.txt").unwrap();
-    let file = sec_dir.write_file(&name, secret).unwrap();
+    let mut file = sec_dir.write_file(&name, secret).unwrap();
     let path = file.path().to_path_buf();
 
     let viewer_path = path.clone();
@@ -134,6 +136,7 @@ fn secure_temp_waits_for_handoff_and_exclusive_release() {
     viewer.join().unwrap();
 
     assert!(status.success());
+    assert!(file.is_shredded());
     assert!(
         started.elapsed() >= Duration::from_millis(250),
         "expected watch to wait until handoff viewer released file, elapsed {:?}",
@@ -157,8 +160,8 @@ fn secure_temp_cancel_and_timeout_preserve_locked_file() {
     let sec_dir = SecureTempDir::new().unwrap();
     let secret = b"must-not-be-shredded-while-viewer-holds-handle";
 
-    // Explicit max_wait expires without shredding the open file.
-    let file_timeout = sec_dir
+    // Explicit max_wait expires without shredding the open file; caller keeps SecureTempFile.
+    let mut file_timeout = sec_dir
         .write_file(&SafeRelativePath::parse("timeout.txt").unwrap(), secret)
         .unwrap();
     let path_timeout = file_timeout.path().to_path_buf();
@@ -174,12 +177,20 @@ fn secure_temp_cancel_and_timeout_preserve_locked_file() {
         matches!(&err, FastZipError::Io(io_err) if io_err.kind() == ErrorKind::TimedOut),
         "expected TimedOut, got {err:?}"
     );
+    assert!(!file_timeout.is_shredded());
+    // Exclusive share_mode(0) must refuse to overwrite while the viewer handle is still open.
+    let share_err = zeroize_and_remove_file(&path_timeout).unwrap_err();
+    assert!(
+        matches!(&share_err, FastZipError::Io(io_err) if io_err.raw_os_error() == Some(32)),
+        "expected ERROR_SHARING_VIOLATION (32), got {share_err:?}"
+    );
     assert_eq!(fs::read(&path_timeout).unwrap(), secret);
     drop(lock_timeout);
-    zeroize_and_remove_file(&path_timeout).unwrap();
+    file_timeout.shred_and_remove().unwrap();
+    assert!(!path_timeout.exists());
 
-    // Cooperative cancel aborts waiting without shredding the open file.
-    let file_cancel = sec_dir
+    // Cooperative cancel aborts waiting without shredding; same SecureTempFile shreds after close.
+    let mut file_cancel = sec_dir
         .write_file(&SafeRelativePath::parse("cancel.txt").unwrap(), secret)
         .unwrap();
     let path_cancel = file_cancel.path().to_path_buf();
@@ -202,7 +213,9 @@ fn secure_temp_cancel_and_timeout_preserve_locked_file() {
         matches!(&err, FastZipError::Io(io_err) if io_err.kind() == ErrorKind::Interrupted),
         "expected Interrupted, got {err:?}"
     );
+    assert!(!file_cancel.is_shredded());
     assert_eq!(fs::read(&path_cancel).unwrap(), secret);
     drop(lock_cancel);
-    zeroize_and_remove_file(&path_cancel).unwrap();
+    file_cancel.shred_and_remove().unwrap();
+    assert!(!path_cancel.exists());
 }

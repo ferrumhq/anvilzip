@@ -1,6 +1,6 @@
 [package]
 name = "fastzip-sandbox"
-description = "Two-process Broker/Worker OS sandbox (Windows JobObject/RestrictedToken, Linux Landlock/seccomp-bpf) and zeroizing SecureTemp"
+description = "Two-process Broker/Worker OS sandbox (Windows JobObject/AppContainer, Linux Landlock/seccomp-bpf) and zeroizing SecureTemp"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

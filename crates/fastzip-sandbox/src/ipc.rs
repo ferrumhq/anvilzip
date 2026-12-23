@@ -3,12 +3,12 @@ use std::path::PathBuf;
 
 use fastzip_formats::ExtractReport;
 use fastzip_guard::ExtractionPolicy;
-use fastzip_types::{
-    ArchiveFormat, EntryMetadata, FastZipError, PathValidationError, QuotaKind, Result,
-    SafeRelativePath,
-};
+use fastzip_types::{ArchiveFormat, EntryMetadata, FastZipError, Result, SafeRelativePath};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+
+mod error;
+pub use error::{IpcIoErrorKind, WorkerErrorKind};
 
 /// Hard upper bound on a single IPC JSON frame (16 MiB) to stop OOM attacks from a
 /// compromised worker process.
@@ -143,35 +143,6 @@ pub enum WorkerRequest {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum WorkerErrorKind {
-    InvalidPath(PathValidationError),
-    SymlinkBlocked {
-        path: String,
-        target: String,
-    },
-    HardlinkBlocked {
-        path: String,
-        target: String,
-    },
-    QuotaExceeded {
-        kind: QuotaKind,
-        limit: u64,
-        observed: u64,
-    },
-    RootEscape {
-        root: PathBuf,
-        path: PathBuf,
-    },
-    MotwPropagationFailed {
-        path: PathBuf,
-        message: String,
-    },
-    UnsupportedFormat,
-    CorruptArchive,
-    Io,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum WorkerResponse {
     Entries(Vec<EntryMetadata>),
@@ -186,76 +157,15 @@ pub enum WorkerResponse {
 impl WorkerResponse {
     #[must_use]
     pub fn from_error(err: &FastZipError) -> Self {
-        let kind = match err {
-            FastZipError::InvalidPath(path_err) => WorkerErrorKind::InvalidPath(path_err.clone()),
-            FastZipError::SymlinkBlocked { path, target } => WorkerErrorKind::SymlinkBlocked {
-                path: path.clone(),
-                target: target.clone(),
-            },
-            FastZipError::HardlinkBlocked { path, target } => WorkerErrorKind::HardlinkBlocked {
-                path: path.clone(),
-                target: target.clone(),
-            },
-            FastZipError::QuotaExceeded {
-                kind,
-                limit,
-                observed,
-            } => WorkerErrorKind::QuotaExceeded {
-                kind: *kind,
-                limit: *limit,
-                observed: *observed,
-            },
-            FastZipError::RootEscape { root, path } => WorkerErrorKind::RootEscape {
-                root: root.clone(),
-                path: path.clone(),
-            },
-            FastZipError::MotwPropagationFailed { path, source } => {
-                WorkerErrorKind::MotwPropagationFailed {
-                    path: path.clone(),
-                    message: source.to_string(),
-                }
-            }
-            FastZipError::UnsupportedFormat(_) => WorkerErrorKind::UnsupportedFormat,
-            FastZipError::CorruptArchive { .. } => WorkerErrorKind::CorruptArchive,
-            FastZipError::Io(_) => WorkerErrorKind::Io,
-        };
         Self::Error {
-            kind,
+            kind: WorkerErrorKind::from_fastzip_error(err),
             message: err.to_string(),
         }
     }
 
     #[must_use]
     pub fn into_fastzip_error(kind: WorkerErrorKind, message: String) -> FastZipError {
-        match kind {
-            WorkerErrorKind::InvalidPath(path_err) => FastZipError::InvalidPath(path_err),
-            WorkerErrorKind::SymlinkBlocked { path, target } => {
-                FastZipError::SymlinkBlocked { path, target }
-            }
-            WorkerErrorKind::HardlinkBlocked { path, target } => {
-                FastZipError::HardlinkBlocked { path, target }
-            }
-            WorkerErrorKind::QuotaExceeded {
-                kind,
-                limit,
-                observed,
-            } => FastZipError::QuotaExceeded {
-                kind,
-                limit,
-                observed,
-            },
-            WorkerErrorKind::RootEscape { root, path } => FastZipError::RootEscape { root, path },
-            WorkerErrorKind::MotwPropagationFailed {
-                path,
-                message: source_msg,
-            } => FastZipError::MotwPropagationFailed {
-                path,
-                source: io::Error::other(source_msg),
-            },
-            WorkerErrorKind::UnsupportedFormat => FastZipError::UnsupportedFormat(message),
-            WorkerErrorKind::CorruptArchive => FastZipError::CorruptArchive { context: message },
-            WorkerErrorKind::Io => FastZipError::Io(io::Error::other(message)),
-        }
+        kind.into_fastzip_error(message)
     }
 }
 
@@ -315,6 +225,8 @@ pub fn read_frame<R: Read, T: DeserializeOwned>(reader: &mut R) -> Result<T> {
 mod tests {
     use std::io::Cursor;
 
+    use fastzip_types::PathValidationError;
+
     use super::*;
 
     fn roundtrip_error(err: &FastZipError) -> FastZipError {
@@ -360,9 +272,40 @@ mod tests {
         match roundtrip_error(&err) {
             FastZipError::MotwPropagationFailed { path, source } => {
                 assert_eq!(path, target);
+                assert_eq!(source.kind(), io::ErrorKind::PermissionDenied);
                 assert!(source.to_string().contains("ADS write blocked"));
             }
             other => panic!("expected MotwPropagationFailed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn roundtrip_preserves_io_error_kinds() {
+        let kinds = [
+            io::ErrorKind::NotFound,
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::AlreadyExists,
+            io::ErrorKind::InvalidInput,
+            io::ErrorKind::InvalidData,
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::Interrupted,
+            io::ErrorKind::UnexpectedEof,
+            io::ErrorKind::Other,
+        ];
+        for expected in kinds {
+            let err = FastZipError::Io(io::Error::new(expected, "worker io failure"));
+            match roundtrip_error(&err) {
+                FastZipError::Io(actual) => {
+                    assert_eq!(actual.kind(), expected);
+                    assert!(actual.to_string().contains("worker io failure"));
+                }
+                other => panic!("expected Io({expected:?}), got {other:?}"),
+            }
+        }
+        let unmapped = FastZipError::Io(io::Error::new(io::ErrorKind::BrokenPipe, "pipe closed"));
+        match roundtrip_error(&unmapped) {
+            FastZipError::Io(actual) => assert_eq!(actual.kind(), io::ErrorKind::Other),
+            other => panic!("expected Io(Other), got {other:?}"),
         }
     }
 }
