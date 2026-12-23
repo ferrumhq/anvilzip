@@ -9,9 +9,11 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+fastzip-entropy.workspace = true
 fastzip-guard.workspace = true
 fastzip-types.workspace = true
 tracing.workspace = true
+zip.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
