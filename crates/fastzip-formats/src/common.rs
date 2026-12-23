@@ -1,6 +1,7 @@
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use fastzip_guard::{GuardedFile, extract_fastzip_error};
 use fastzip_types::{FastZipError, Result, SafeRelativePath};
@@ -149,6 +150,46 @@ pub fn read_prefix<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize>
         total += n;
     }
     Ok(total)
+}
+
+/// Returns the default number of parallel compression worker threads capped at 16.
+#[must_use]
+pub fn default_worker_threads() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(16)
+}
+
+/// Reads a filesystem modification timestamp, ignoring `Unsupported` and logging unexpected errors.
+#[must_use]
+pub fn read_modified_time(meta: &fs::Metadata, path: &Path) -> Option<SystemTime> {
+    match meta.modified() {
+        Ok(ts) => Some(ts),
+        Err(err) if err.kind() == io::ErrorKind::Unsupported => None,
+        Err(err) => {
+            warn!(path = %path.display(), error = %err, "failed to read file modification time");
+            None
+        }
+    }
+}
+
+/// Reads a modification timestamp as Unix seconds since 1970-01-01, logging unexpected errors.
+#[must_use]
+pub fn read_modified_unix_secs(meta: &fs::Metadata, path: &Path) -> Option<i64> {
+    let ts = read_modified_time(meta, path)?;
+    match ts.duration_since(UNIX_EPOCH) {
+        Ok(d) => match i64::try_from(d.as_secs()) {
+            Ok(secs) => Some(secs),
+            Err(err) => {
+                warn!(path = %path.display(), error = %err, "modification timestamp exceeds i64");
+                None
+            }
+        },
+        Err(err) => {
+            warn!(path = %path.display(), error = %err, "modification timestamp precedes UNIX_EPOCH");
+            None
+        }
+    }
 }
 
 #[cfg(test)]

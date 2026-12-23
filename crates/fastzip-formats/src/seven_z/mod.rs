@@ -1,7 +1,9 @@
 mod extract;
 mod pack;
 
-use std::io;
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use fastzip_types::{
@@ -202,4 +204,40 @@ fn block_packed_size(archive: &Archive, block_index: usize) -> u64 {
         .iter()
         .copied()
         .fold(0u64, u64::saturating_add)
+}
+
+/// Defers opening each source file until the solid encoder begins reading it,
+/// bounding open file descriptors to 1 per solid block regardless of entry count.
+pub(super) struct LazyFileReader {
+    path: PathBuf,
+    file: Option<File>,
+    finished: bool,
+}
+
+impl LazyFileReader {
+    pub(super) const fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            file: None,
+            finished: false,
+        }
+    }
+}
+
+impl Read for LazyFileReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.finished {
+            return Ok(0);
+        }
+        let file = match self.file.as_mut() {
+            Some(f) => f,
+            None => self.file.insert(File::open(&self.path)?),
+        };
+        let n = file.read(buf)?;
+        if n == 0 {
+            self.file = None;
+            self.finished = true;
+        }
+        Ok(n)
+    }
 }

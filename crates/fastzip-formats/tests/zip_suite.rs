@@ -264,3 +264,113 @@ fn propagates_windows_motw_on_zip_extraction() {
     extract_file(&archive, &dest, ExtractionPolicy::default()).unwrap();
     assert_eq!(read_motw(&dest.join("tool.exe")).unwrap(), Some(tag));
 }
+
+fn assert_zip_methods(
+    entries: &[fastzip_types::EntryMetadata],
+    expected_compressible: CompressionMethod,
+) {
+    let cases = [
+        ("alpha/01_doc.txt", expected_compressible),
+        ("alpha/02_img.jpg", CompressionMethod::Store),
+        ("alpha/03_code.rs", expected_compressible),
+        ("beta/01_empty.txt", CompressionMethod::Store),
+        ("beta/02_logs.txt", expected_compressible),
+        ("beta/03_rand.bin", CompressionMethod::Store),
+        ("beta/04_data.json", expected_compressible),
+    ];
+    for (name, expected) in cases {
+        let entry = entries.iter().find(|e| e.path.as_str() == name);
+        assert_eq!(entry.map(|e| e.method), Some(expected), "method for {name}");
+    }
+}
+
+#[test]
+fn parallel_zip_packing_preserves_order_and_methods_across_profiles() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(src.join("alpha")).unwrap();
+    fs::create_dir_all(src.join("beta")).unwrap();
+
+    let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+    jpeg.extend_from_slice(&pseudo_random(48 * 1024));
+    let fixtures: [(&str, Vec<u8>); 7] = [
+        (
+            "alpha/01_doc.txt",
+            "alpha repeatable text\n".repeat(1500).into_bytes(),
+        ),
+        ("alpha/02_img.jpg", jpeg),
+        (
+            "alpha/03_code.rs",
+            "beta repeatable code\n".repeat(1800).into_bytes(),
+        ),
+        ("beta/01_empty.txt", Vec::new()),
+        (
+            "beta/02_logs.txt",
+            "gamma repeatable logs\n".repeat(1200).into_bytes(),
+        ),
+        ("beta/03_rand.bin", pseudo_random(48 * 1024)),
+        (
+            "beta/04_data.json",
+            "delta repeatable json\n".repeat(1400).into_bytes(),
+        ),
+    ];
+    for (rel, data) in &fixtures {
+        fs::write(src.join(rel), data).unwrap();
+    }
+
+    let single = dir.path().join("single.zip");
+    let parallel = dir.path().join("parallel.zip");
+    let zstd = dir.path().join("parallel_zstd.zip");
+
+    let r1 = pack_directory(
+        &src,
+        &single,
+        &ZipPackOptions {
+            threads: 1,
+            ..ZipPackOptions::compatible()
+        },
+    )
+    .unwrap();
+    let r4 = pack_directory(
+        &src,
+        &parallel,
+        &ZipPackOptions {
+            threads: 4,
+            ..ZipPackOptions::compatible()
+        },
+    )
+    .unwrap();
+    let rz = pack_directory(
+        &src,
+        &zstd,
+        &ZipPackOptions {
+            threads: 4,
+            ..ZipPackOptions::with_zstd()
+        },
+    )
+    .unwrap();
+
+    assert_eq!(r4, r1);
+    assert_eq!(rz, r4);
+    assert_eq!((r4.files_compressed, r4.files_stored), (4, 3));
+
+    let e1 = list_file(&single).unwrap();
+    let e4 = list_file(&parallel).unwrap();
+    let ez = list_file(&zstd).unwrap();
+    let p1: Vec<&str> = e1.iter().map(|e| e.path.as_str()).collect();
+    let p4: Vec<&str> = e4.iter().map(|e| e.path.as_str()).collect();
+    let pz: Vec<&str> = ez.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(p4, p1);
+    assert_eq!(pz, p1);
+    assert_zip_methods(&e4, CompressionMethod::Deflate);
+    assert_zip_methods(&ez, CompressionMethod::Zstd);
+
+    for (archive, sub) in [(&parallel, "out_deflate"), (&zstd, "out_zstd")] {
+        let dest = dir.path().join(sub);
+        let ext = extract_file(archive, &dest, ExtractionPolicy::default()).unwrap();
+        assert_eq!(ext.files_extracted, 7);
+        for (rel, expected) in &fixtures {
+            assert_eq!(fs::read(dest.join(rel)).unwrap(), *expected);
+        }
+    }
+}

@@ -1,24 +1,29 @@
+use std::cell::Cell;
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Cursor, Read, Write};
 use std::path::Path;
-use std::time::UNIX_EPOCH;
+use std::rc::Rc;
 
 use fastzip_entropy::{ClassifierConfig, EntropyClassifier};
 use fastzip_types::{FastZipError, Result};
 
-use crate::common::{InputEntry, PackReport, collect_directory};
+use crate::common::{
+    InputEntry, PackReport, collect_directory, default_worker_threads, read_modified_unix_secs,
+    read_prefix,
+};
+use crate::tar_zst::frame_writer::{FramedZstdWriter, PayloadTag, TaggingReader};
 use crate::tar_zst::toc::{
-    DEFAULT_FRAME_SIZE, FrameIndexEntry, TarZstToc, TocEntry, TocEntryKind, corrupt,
-    write_toc_frame, write_zstd_seek_table,
+    DEFAULT_FRAME_SIZE, TarZstToc, TocEntry, TocEntryKind, corrupt, write_toc_frame,
+    write_zstd_seek_table,
 };
 
-const INCOMPRESSIBLE_ZSTD_LEVEL: i32 = -5;
 const MAX_FRAME_SIZE: usize = 128 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TarZstPackOptions {
     pub frame_size: usize,
     pub compression_level: i32,
+    pub threads: usize,
     pub adaptive_entropy: bool,
     pub entropy: ClassifierConfig,
 }
@@ -28,6 +33,7 @@ impl Default for TarZstPackOptions {
         Self {
             frame_size: DEFAULT_FRAME_SIZE,
             compression_level: 3,
+            threads: default_worker_threads(),
             adaptive_entropy: true,
             entropy: ClassifierConfig::default(),
         }
@@ -53,73 +59,37 @@ pub fn pack_entries_to_writer<W: Write>(
         )));
     }
 
-    let zstd_writer = FramedZstdWriter::new(writer, options);
+    let classifier = EntropyClassifier::new(options.entropy);
+    let payload_tag = Rc::new(Cell::new(PayloadTag::HeaderOrPadding));
+    let zstd_writer = FramedZstdWriter::new(
+        writer,
+        options.frame_size,
+        options.compression_level,
+        options.threads,
+        options.adaptive_entropy,
+        Rc::clone(&payload_tag),
+    );
     let mut builder = tar::Builder::new(zstd_writer);
     let mut toc_entries = Vec::with_capacity(entries.len());
     let mut report = PackReport::default();
 
     for entry in entries {
         if entry.is_dir {
-            let meta = fs::symlink_metadata(&entry.source_path)?;
-            let (unix_mode, mtime) = extract_fs_attrs(&meta, 0o755);
-            let mut header = tar::Header::new_gnu();
-            header.set_entry_type(tar::EntryType::Directory);
-            header.set_size(0);
-            header.set_mode(unix_mode);
-            if let Some(secs) = mtime.and_then(|s| u64::try_from(s).ok()) {
-                header.set_mtime(secs);
-            }
-            builder.append_data(&mut header, entry.archive_path.as_str(), io::empty())?;
-
-            toc_entries.push(TocEntry {
-                path: entry.archive_path.clone(),
-                kind: TocEntryKind::Directory,
-                uncompressed_size: 0,
-                data_offset: 0,
-                unix_mode: Some(unix_mode),
-                modified_unix_secs: mtime,
-            });
-            report.entries_packed += 1;
+            append_dir_entry(&mut builder, entry, &mut toc_entries, &mut report)?;
             continue;
         }
-
-        let mut file = File::open(&entry.source_path)?;
-        let meta = file.metadata()?;
-        let file_len = meta.len();
-        let (unix_mode, mtime) = extract_fs_attrs(&meta, 0o644);
-
-        let mut header = tar::Header::new_gnu();
-        header.set_entry_type(tar::EntryType::Regular);
-        header.set_size(file_len);
-        header.set_mode(unix_mode);
-        if let Some(secs) = mtime.and_then(|s| u64::try_from(s).ok()) {
-            header.set_mtime(secs);
-        }
-        builder.append_data(&mut header, entry.archive_path.as_str(), &mut file)?;
-
-        // TAR pads each entry payload to a 512-byte boundary right after the payload ends.
-        let end_offset = builder.get_ref().uncompressed_written();
-        let padded_size = file_len
-            .checked_add(511)
-            .map(|v| (v / 512) * 512)
-            .ok_or_else(|| corrupt("tar entry padded size overflow"))?;
-        let data_offset = end_offset
-            .checked_sub(padded_size)
-            .ok_or_else(|| corrupt("tar entry data offset underflow"))?;
-
-        toc_entries.push(TocEntry {
-            path: entry.archive_path.clone(),
-            kind: TocEntryKind::File,
-            uncompressed_size: file_len,
-            data_offset,
-            unix_mode: Some(unix_mode),
-            modified_unix_secs: mtime,
-        });
-        report.entries_packed += 1;
-        report.files_compressed += 1;
-        report.uncompressed_bytes = report.uncompressed_bytes.saturating_add(file_len);
+        append_file_entry(
+            &mut builder,
+            entry,
+            options,
+            &classifier,
+            &payload_tag,
+            &mut toc_entries,
+            &mut report,
+        )?;
     }
 
+    payload_tag.set(PayloadTag::HeaderOrPadding);
     let zstd_writer = builder.into_inner()?;
     let (mut inner, frames) = zstd_writer.finish()?;
     write_zstd_seek_table(&mut inner, &frames)?;
@@ -148,123 +118,119 @@ pub fn pack_directory(
     pack_entries_to_writer(out, &entries, options)
 }
 
-#[cfg_attr(unix, allow(unused_variables))]
-fn extract_fs_attrs(meta: &fs::Metadata, default_mode: u32) -> (u32, Option<i64>) {
-    #[cfg(unix)]
-    let mode = {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o777
+fn append_dir_entry<W: Write>(
+    builder: &mut tar::Builder<FramedZstdWriter<W>>,
+    entry: &InputEntry,
+    toc_entries: &mut Vec<TocEntry>,
+    report: &mut PackReport,
+) -> Result<()> {
+    let meta = fs::symlink_metadata(&entry.source_path)?;
+    let modified_unix_secs = read_modified_unix_secs(&meta, &entry.source_path);
+    let unix_mode = read_unix_mode(&meta);
+
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(tar::EntryType::Directory);
+    header.set_size(0);
+    header.set_mode(unix_mode.unwrap_or(0o755));
+    if let Some(secs) = modified_unix_secs.and_then(|s| u64::try_from(s).ok()) {
+        header.set_mtime(secs);
+    }
+    header.set_cksum();
+
+    builder.append_data(&mut header, entry.archive_path.as_str(), io::empty())?;
+    toc_entries.push(TocEntry {
+        path: entry.archive_path.clone(),
+        kind: TocEntryKind::Directory,
+        uncompressed_size: 0,
+        data_offset: 0,
+        unix_mode,
+        modified_unix_secs,
+    });
+    report.entries_packed += 1;
+    Ok(())
+}
+
+fn append_file_entry<W: Write>(
+    builder: &mut tar::Builder<FramedZstdWriter<W>>,
+    entry: &InputEntry,
+    options: &TarZstPackOptions,
+    classifier: &EntropyClassifier,
+    payload_tag: &Rc<Cell<PayloadTag>>,
+    toc_entries: &mut Vec<TocEntry>,
+    report: &mut PackReport,
+) -> Result<()> {
+    let mut file = File::open(&entry.source_path)?;
+    let meta = file.metadata()?;
+    let file_size = meta.len();
+    let modified_unix_secs = read_modified_unix_secs(&meta, &entry.source_path);
+    let unix_mode = read_unix_mode(&meta);
+
+    let sample_cap = options.entropy.sample_size;
+    let mut sample = Vec::new();
+    let incompressible = if options.adaptive_entropy && file_size > 0 {
+        let cap = usize::try_from(file_size)
+            .unwrap_or(usize::MAX)
+            .min(sample_cap);
+        sample.resize(cap, 0);
+        let read = read_prefix(&mut file, &mut sample)?;
+        sample.truncate(read);
+        classifier.classify_bytes(&sample).should_store()
+    } else {
+        false
     };
+
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(tar::EntryType::Regular);
+    header.set_size(file_size);
+    header.set_mode(unix_mode.unwrap_or(0o644));
+    if let Some(secs) = modified_unix_secs.and_then(|s| u64::try_from(s).ok()) {
+        header.set_mtime(secs);
+    }
+    header.set_cksum();
+
+    let chained = Cursor::new(sample).chain(file).take(file_size);
+    let reader = TaggingReader {
+        inner: chained,
+        tag: Rc::clone(payload_tag),
+        incompressible,
+    };
+    builder.append_data(&mut header, entry.archive_path.as_str(), reader)?;
+
+    let pos_after = builder.get_ref().total_uncompressed_bytes();
+    let padded_size = file_size.next_multiple_of(512);
+    let data_offset = pos_after
+        .checked_sub(padded_size)
+        .ok_or_else(|| corrupt("tar payload offset underflow"))?;
+
+    toc_entries.push(TocEntry {
+        path: entry.archive_path.clone(),
+        kind: TocEntryKind::File,
+        uncompressed_size: file_size,
+        data_offset,
+        unix_mode,
+        modified_unix_secs,
+    });
+
+    report.entries_packed += 1;
+    report.uncompressed_bytes = report.uncompressed_bytes.saturating_add(file_size);
+    if incompressible || file_size == 0 {
+        report.files_stored += 1;
+    } else {
+        report.files_compressed += 1;
+    }
+    Ok(())
+}
+
+#[cfg_attr(unix, allow(clippy::unnecessary_wraps))]
+#[cfg_attr(not(unix), allow(unused_variables))]
+fn read_unix_mode(meta: &fs::Metadata) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        Some(meta.permissions().mode() & 0o777)
+    }
     #[cfg(not(unix))]
-    let mode = default_mode;
-
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|ts| ts.duration_since(UNIX_EPOCH).ok())
-        .and_then(|d| i64::try_from(d.as_secs()).ok());
-
-    (mode, mtime)
-}
-
-struct FramedZstdWriter<W> {
-    inner: W,
-    buf: Vec<u8>,
-    frame_size: usize,
-    compression_level: i32,
-    adaptive_entropy: bool,
-    classifier: EntropyClassifier,
-    compressed_offset: u64,
-    decompressed_offset: u64,
-    frames: Vec<FrameIndexEntry>,
-}
-
-impl<W: Write> FramedZstdWriter<W> {
-    fn new(inner: W, options: &TarZstPackOptions) -> Self {
-        Self {
-            inner,
-            buf: Vec::with_capacity(options.frame_size.min(DEFAULT_FRAME_SIZE)),
-            frame_size: options.frame_size,
-            compression_level: options.compression_level,
-            adaptive_entropy: options.adaptive_entropy,
-            classifier: EntropyClassifier::new(options.entropy),
-            compressed_offset: 0,
-            decompressed_offset: 0,
-            frames: Vec::new(),
-        }
-    }
-
-    const fn uncompressed_written(&self) -> u64 {
-        self.decompressed_offset
-            .saturating_add(self.buf.len() as u64)
-    }
-
-    fn flush_frame(&mut self) -> io::Result<()> {
-        if self.buf.is_empty() {
-            return Ok(());
-        }
-
-        let level =
-            if self.adaptive_entropy && self.classifier.classify_bytes(&self.buf).should_store() {
-                INCOMPRESSIBLE_ZSTD_LEVEL
-            } else {
-                self.compression_level
-            };
-
-        let compressed = zstd::bulk::compress(&self.buf, level)?;
-        let compressed_size = u32::try_from(compressed.len()).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "compressed zstd frame exceeds u32 size",
-            )
-        })?;
-        let decompressed_size = u32::try_from(self.buf.len()).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "uncompressed zstd frame exceeds u32 size",
-            )
-        })?;
-
-        self.inner.write_all(&compressed)?;
-        self.frames.push(FrameIndexEntry {
-            compressed_offset: self.compressed_offset,
-            compressed_size,
-            decompressed_offset: self.decompressed_offset,
-            decompressed_size,
-        });
-
-        self.compressed_offset = self
-            .compressed_offset
-            .saturating_add(u64::from(compressed_size));
-        self.decompressed_offset = self
-            .decompressed_offset
-            .saturating_add(u64::from(decompressed_size));
-        self.buf.clear();
-        Ok(())
-    }
-
-    fn finish(mut self) -> io::Result<(W, Vec<FrameIndexEntry>)> {
-        self.flush_frame()?;
-        Ok((self.inner, self.frames))
-    }
-}
-
-impl<W: Write> Write for FramedZstdWriter<W> {
-    fn write(&mut self, mut data: &[u8]) -> io::Result<usize> {
-        let total = data.len();
-        while !data.is_empty() {
-            let space = self.frame_size - self.buf.len();
-            let take = space.min(data.len());
-            self.buf.extend_from_slice(&data[..take]);
-            data = &data[take..];
-            if self.buf.len() == self.frame_size {
-                self.flush_frame()?;
-            }
-        }
-        Ok(total)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
+    {
+        None
     }
 }
