@@ -1,0 +1,300 @@
+use std::fs::{self, File};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+#[cfg(feature = "rar")]
+use anvilzip_formats::rar;
+use anvilzip_formats::{seven_z, tar_gz, tar_xz, tar_zst, zip};
+use anvilzip_guard::{ExtractionPolicy, GuardContext, MotwTag};
+#[cfg(not(feature = "rar"))]
+use anvilzip_types::AnvilZipError;
+use anvilzip_types::{ArchiveFormat, EntryMetadata, Result, SafeRelativePath};
+
+use crate::ipc::{
+    ExtractSummary, ExtractionPolicyDto, SandboxSelfTestReport, SandboxStatus, WorkerEnvelope,
+    WorkerRequest, WorkerResponse, read_frame, write_entries_chunks, write_frame,
+};
+use crate::platform::apply_worker_sandbox;
+
+const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Entry point executed inside the isolated worker process.
+///
+/// Reads a single [`WorkerEnvelope`] from `stdin`, enforces OS sandbox restrictions before
+/// touching any archive path, executes the requested operation, and writes one or more
+/// [`WorkerResponse`] frames to `stdout`.
+///
+/// # Errors
+///
+/// Returns an error if IPC framing fails. Operational archive/security errors are encoded
+/// into [`WorkerResponse::Error`] and returned cleanly to the broker.
+pub fn run_worker_stdio() -> Result<()> {
+    let stdin = io::stdin();
+    let mut reader = stdin.lock();
+    let envelope: WorkerEnvelope = read_frame(&mut reader)?;
+    drop(reader);
+
+    let status = match apply_worker_sandbox(&envelope.sandbox) {
+        Ok(status) => status,
+        Err(err) => {
+            let mut writer = io::stdout().lock();
+            return write_frame(&mut writer, &WorkerResponse::from_error(&err));
+        }
+    };
+
+    dispatch_request(status, &envelope.inherited_handles, envelope.request)
+}
+
+fn dispatch_request(
+    status: SandboxStatus,
+    inherited_handles: &[(PathBuf, u64)],
+    request: WorkerRequest,
+) -> Result<()> {
+    match request {
+        WorkerRequest::List {
+            archive_path,
+            format,
+            password,
+        } => {
+            let res = handle_list(
+                &archive_path,
+                inherited_handles,
+                format,
+                password.as_deref(),
+            );
+            let mut writer = io::stdout().lock();
+            match res {
+                Ok(entries) => write_entries_chunks(&mut writer, &entries),
+                Err(err) => write_frame(&mut writer, &WorkerResponse::from_error(&err)),
+            }
+        }
+        WorkerRequest::Extract {
+            archive_path,
+            format,
+            dest_root,
+            policy,
+            password,
+            target,
+            source_motw_raw,
+            report_progress,
+        } => {
+            let response = match handle_extract(
+                &archive_path,
+                inherited_handles,
+                format,
+                &dest_root,
+                policy,
+                password.as_deref(),
+                target.as_ref(),
+                source_motw_raw,
+                report_progress,
+            ) {
+                Ok(summary) => WorkerResponse::Extracted(summary),
+                Err(err) => WorkerResponse::from_error(&err),
+            };
+            let mut writer = io::stdout().lock();
+            write_frame(&mut writer, &response)
+        }
+        WorkerRequest::SelfTest {
+            forbidden_path,
+            allowed_write_dir,
+        } => {
+            let report = run_self_test(
+                status,
+                forbidden_path.as_deref(),
+                allowed_write_dir.as_deref(),
+            );
+            let mut writer = io::stdout().lock();
+            write_frame(&mut writer, &WorkerResponse::SelfTest(report))
+        }
+    }
+}
+
+#[cfg_attr(not(windows), allow(unused_variables))]
+fn open_archive_file(archive_path: &Path, inherited_handles: &[(PathBuf, u64)]) -> Result<File> {
+    #[cfg(windows)]
+    if let Some((_, raw)) = inherited_handles.iter().find(|(p, _)| p == archive_path) {
+        return crate::platform::windows::file_from_inherited_handle(*raw);
+    }
+    Ok(File::open(archive_path)?)
+}
+
+fn handle_list(
+    archive_path: &Path,
+    inherited_handles: &[(PathBuf, u64)],
+    format: ArchiveFormat,
+    password: Option<&str>,
+) -> Result<Vec<EntryMetadata>> {
+    let file = open_archive_file(archive_path, inherited_handles)?;
+    match format {
+        ArchiveFormat::Zip => zip::list_reader(file),
+        ArchiveFormat::SevenZ => seven_z::list_reader_with_password(file, password),
+        ArchiveFormat::TarZst => tar_zst::list_reader(file),
+        ArchiveFormat::TarGz => tar_gz::list_reader(file),
+        ArchiveFormat::TarXz => tar_xz::list_reader(file),
+        #[cfg(feature = "rar")]
+        ArchiveFormat::Rar => rar::list_reader_with_password(file, password),
+        #[cfg(not(feature = "rar"))]
+        ArchiveFormat::Rar => Err(AnvilZipError::UnsupportedFormat(
+            "RAR reader support requires the `rar` Cargo feature".to_owned(),
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_extract(
+    archive_path: &Path,
+    inherited_handles: &[(PathBuf, u64)],
+    format: ArchiveFormat,
+    dest_root: &Path,
+    policy_dto: ExtractionPolicyDto,
+    password: Option<&str>,
+    target: Option<&SafeRelativePath>,
+    source_motw_raw: Option<String>,
+    report_progress: bool,
+) -> Result<ExtractSummary> {
+    let policy = ExtractionPolicy::from(policy_dto);
+    let motw = source_motw_raw.and_then(MotwTag::from_raw);
+    let mut guard = GuardContext::new(dest_root, policy)?.with_motw(motw);
+    if report_progress {
+        let mut last_emit = Instant::now()
+            .checked_sub(PROGRESS_EMIT_INTERVAL)
+            .unwrap_or_else(Instant::now);
+        guard = guard.with_progress(move |snap| {
+            let now = Instant::now();
+            if now.duration_since(last_emit) < PROGRESS_EMIT_INTERVAL {
+                return;
+            }
+            last_emit = now;
+            let summary = ExtractSummary {
+                files_extracted: snap.files_extracted,
+                dirs_created: snap.dirs_created,
+                bytes_written: snap.bytes_written,
+            };
+            let mut writer = io::stdout().lock();
+            if let Err(err) = write_frame(&mut writer, &WorkerResponse::Progress(summary)) {
+                tracing::warn!(error = %err, "failed to write worker progress frame");
+            }
+        });
+    }
+    let file = open_archive_file(archive_path, inherited_handles)?;
+
+    if let Some(target_path) = target {
+        let bytes_written = match format {
+            ArchiveFormat::Zip => {
+                zip::extract_one_from_reader_with_password(file, password, target_path, &mut guard)?
+            }
+            ArchiveFormat::SevenZ => seven_z::extract_one_from_reader_with_password(
+                file,
+                password,
+                target_path,
+                &mut guard,
+            )?,
+            ArchiveFormat::TarZst => {
+                tar_zst::extract_one_from_reader(file, target_path, &mut guard)?
+            }
+            ArchiveFormat::TarGz => tar_gz::extract_one_from_reader(file, target_path, &mut guard)?,
+            ArchiveFormat::TarXz => tar_xz::extract_one_from_reader(file, target_path, &mut guard)?,
+            #[cfg(feature = "rar")]
+            ArchiveFormat::Rar => {
+                rar::extract_one_from_reader_with_password(file, password, target_path, &mut guard)?
+            }
+            #[cfg(not(feature = "rar"))]
+            ArchiveFormat::Rar => {
+                return Err(AnvilZipError::UnsupportedFormat(
+                    "RAR reader support requires the `rar` Cargo feature".to_owned(),
+                ));
+            }
+        };
+        return Ok(ExtractSummary {
+            files_extracted: 1,
+            dirs_created: 0,
+            bytes_written,
+        });
+    }
+
+    let report = match format {
+        ArchiveFormat::Zip => zip::extract_reader_with_password(file, password, &mut guard)?,
+        ArchiveFormat::SevenZ => seven_z::extract_reader_with_password(file, password, &mut guard)?,
+        ArchiveFormat::TarZst => tar_zst::extract_reader(file, &mut guard)?,
+        ArchiveFormat::TarGz => tar_gz::extract_reader(file, &mut guard)?,
+        ArchiveFormat::TarXz => tar_xz::extract_reader(file, &mut guard)?,
+        #[cfg(feature = "rar")]
+        ArchiveFormat::Rar => rar::extract_reader_with_password(file, password, &mut guard)?,
+        #[cfg(not(feature = "rar"))]
+        ArchiveFormat::Rar => {
+            return Err(AnvilZipError::UnsupportedFormat(
+                "RAR reader support requires the `rar` Cargo feature".to_owned(),
+            ));
+        }
+    };
+    Ok(ExtractSummary::from(report))
+}
+
+fn run_self_test(
+    status: SandboxStatus,
+    forbidden_path: Option<&Path>,
+    allowed_write_dir: Option<&Path>,
+) -> SandboxSelfTestReport {
+    let child_process_blocked = probe_child_process_blocked();
+    let network_socket_blocked = probe_network_socket_blocked();
+    let forbidden_read_blocked = forbidden_path.map(|path| File::open(path).is_err());
+    let allowed_write_succeeded = allowed_write_dir.map(|dir| {
+        let probe = dir.join(".anvilzip-sandbox-probe");
+        let wrote = fs::write(&probe, b"ok").is_ok();
+        if wrote && let Err(err) = fs::remove_file(&probe) {
+            tracing::warn!(error = %err, "failed to remove sandbox write probe");
+        }
+        wrote
+    });
+
+    SandboxSelfTestReport {
+        status,
+        child_process_blocked,
+        network_socket_blocked,
+        forbidden_read_blocked,
+        allowed_write_succeeded,
+    }
+}
+
+fn probe_child_process_blocked() -> bool {
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = Command::new("cmd.exe");
+        c.args(["/C", "exit", "0"]);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut cmd = Command::new("/bin/true");
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    match cmd.spawn() {
+        Ok(mut child) => {
+            if let Err(err) = child.wait() {
+                tracing::warn!(error = %err, "failed to wait on self-test child process");
+            }
+            false
+        }
+        Err(_) => true,
+    }
+}
+
+fn probe_network_socket_blocked() -> bool {
+    let listener_blocked = match std::net::TcpListener::bind("127.0.0.1:0") {
+        Ok(_) => false,
+        Err(err) => err.kind() == io::ErrorKind::PermissionDenied,
+    };
+    if listener_blocked {
+        return true;
+    }
+    std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([192, 0, 2, 1], 80)),
+        std::time::Duration::from_millis(200),
+    )
+    .is_err_and(|err| err.kind() == io::ErrorKind::PermissionDenied)
+}

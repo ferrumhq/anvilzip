@@ -1,0 +1,35 @@
+[package]
+name = "anvilzip-formats"
+description = "Archive format engines (.zip, seekable .tar.zst, .7z, .tar.gz, .tar.xz, and optional read-only .rar) integrated with anvilzip-guard and anvilzip-entropy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+default = []
+rar = ["dep:unrar-rs"]
+
+[dependencies]
+anvilzip-entropy.workspace = true
+anvilzip-guard.workspace = true
+anvilzip-types.workspace = true
+flate2.workspace = true
+lzma-rust2.workspace = true
+sevenz-rust2.workspace = true
+tar.workspace = true
+tracing.workspace = true
+unrar-rs = { workspace = true, optional = true }
+zip.workspace = true
+zstd.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+time.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

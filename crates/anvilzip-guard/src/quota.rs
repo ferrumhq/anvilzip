@@ -1,0 +1,133 @@
+use std::io::{self, Read, Write};
+
+use anvilzip_types::{AnvilZipError, QuotaKind};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuotaConfig {
+    pub max_entry_bytes: u64,
+    pub max_total_remaining: u64,
+    pub compressed_bytes_hint: Option<u64>,
+    pub max_compression_ratio: Option<u64>,
+    pub ratio_check_min_bytes: u64,
+}
+
+impl QuotaConfig {
+    fn check(&self, observed: u64) -> Result<(), AnvilZipError> {
+        if observed > self.max_entry_bytes {
+            return Err(AnvilZipError::QuotaExceeded {
+                kind: QuotaKind::EntryBytes,
+                limit: self.max_entry_bytes,
+                observed,
+            });
+        }
+        if observed > self.max_total_remaining {
+            return Err(AnvilZipError::QuotaExceeded {
+                kind: QuotaKind::TotalBytes,
+                limit: self.max_total_remaining,
+                observed,
+            });
+        }
+        if let (Some(max_ratio), Some(compressed)) =
+            (self.max_compression_ratio, self.compressed_bytes_hint)
+            && observed >= self.ratio_check_min_bytes
+        {
+            let denom = compressed.max(1);
+            let ratio = observed / denom;
+            if ratio > max_ratio {
+                return Err(AnvilZipError::QuotaExceeded {
+                    kind: QuotaKind::CompressionRatio,
+                    limit: max_ratio,
+                    observed: ratio,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Unwraps a [`AnvilZipError`] embedded inside an `io::Error` produced by
+/// [`QuotaReader`] or [`QuotaWriter`].
+#[must_use]
+pub fn extract_anvilzip_error(err: io::Error) -> AnvilZipError {
+    match err.downcast::<AnvilZipError>() {
+        Ok(fz) => fz,
+        Err(other) => AnvilZipError::Io(other),
+    }
+}
+
+/// Streaming reader enforcing byte and compression-ratio quotas without trusting headers.
+pub struct QuotaReader<R> {
+    inner: R,
+    config: QuotaConfig,
+    bytes_read: u64,
+}
+
+impl<R> QuotaReader<R> {
+    pub const fn new(inner: R, config: QuotaConfig) -> Self {
+        Self {
+            inner,
+            config,
+            bytes_read: 0,
+        }
+    }
+
+    #[must_use]
+    pub const fn bytes_read(&self) -> u64 {
+        self.bytes_read
+    }
+
+    pub fn into_inner(self) -> R {
+        self.inner
+    }
+}
+
+impl<R: Read> Read for QuotaReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.bytes_read = self.bytes_read.saturating_add(n as u64);
+        self.config
+            .check(self.bytes_read)
+            .map_err(io::Error::other)?;
+        Ok(n)
+    }
+}
+
+/// Streaming writer enforcing byte and compression-ratio quotas before data reaches disk.
+pub struct QuotaWriter<W> {
+    inner: W,
+    config: QuotaConfig,
+    bytes_written: u64,
+}
+
+impl<W> QuotaWriter<W> {
+    pub const fn new(inner: W, config: QuotaConfig) -> Self {
+        Self {
+            inner,
+            config,
+            bytes_written: 0,
+        }
+    }
+
+    #[must_use]
+    pub const fn bytes_written(&self) -> u64 {
+        self.bytes_written
+    }
+
+    pub fn into_inner(self) -> W {
+        self.inner
+    }
+}
+
+impl<W: Write> Write for QuotaWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let projected = self.bytes_written.saturating_add(buf.len() as u64);
+        self.config.check(projected).map_err(io::Error::other)?;
+        let n = self.inner.write(buf)?;
+        self.bytes_written = self.bytes_written.saturating_add(n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}

@@ -1,0 +1,35 @@
+[package]
+name = "anvilzip-cli"
+description = "AnvilZip command-line interface for sandboxed archive extraction and smart packing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "anvilzip"
+path = "src/main.rs"
+
+[features]
+default = []
+rar = ["anvilzip-sandbox/rar"]
+
+[dependencies]
+clap.workspace = true
+ctrlc.workspace = true
+anvilzip-formats.workspace = true
+anvilzip-guard.workspace = true
+anvilzip-sandbox.workspace = true
+anvilzip-types.workspace = true
+indicatif.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+
+[dev-dependencies]
+zip.workspace = true
+
+[lints]
+workspace = true
