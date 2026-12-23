@@ -67,6 +67,9 @@ fn format_error(err: &AnvilZipError) -> String {
             "archive is encrypted and requires a password (pass `-p` / `--password`)".to_owned()
         }
         AnvilZipError::InvalidPassword => "incorrect password for encrypted archive".to_owned(),
+        AnvilZipError::SandboxUnavailable { reason } => format!(
+            "OS sandbox unavailable: {reason} (pass `--allow-degraded-sandbox` to run without full OS sandbox enforcement, or run `anvilzip verify-security` for diagnostics)"
+        ),
         AnvilZipError::Io(io_err) if io_err.kind() == io::ErrorKind::Interrupted => {
             "operation cancelled".to_owned()
         }

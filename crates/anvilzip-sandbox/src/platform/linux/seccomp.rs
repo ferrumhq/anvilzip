@@ -41,10 +41,18 @@ struct SockFprog {
     filter: *const SockFilter,
 }
 
-pub fn apply_seccomp(policy: &SandboxPolicy) -> Result<bool> {
+pub fn apply_seccomp(policy: &SandboxPolicy) -> Result<(bool, Option<String>)> {
     let Some(audit_arch) = AUDIT_ARCH_CURRENT else {
-        warn!("seccomp-bpf syscall table is not configured for this CPU architecture");
-        return Ok(false);
+        let reason = format!(
+            "seccomp-bpf syscall table is not configured for CPU architecture `{}`",
+            std::env::consts::ARCH
+        );
+        let detail = policy.handle_unavailable(reason)?;
+        warn!(
+            arch = std::env::consts::ARCH,
+            "seccomp-bpf unavailable; continuing in degraded sandbox mode"
+        );
+        return Ok((false, detail));
     };
 
     let blocked = blocked_syscalls(policy.allow_network);
@@ -120,13 +128,26 @@ pub fn apply_seccomp(policy: &SandboxPolicy) -> Result<bool> {
     };
     if rc != 0 {
         let err = io::Error::last_os_error();
-        if matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL)) {
-            warn!(error = %err, "seccomp-bpf unavailable in running kernel");
-            return Ok(false);
+        if let Some(code) = err.raw_os_error()
+            && matches!(code, libc::ENOSYS | libc::EINVAL)
+        {
+            let errno_name = if code == libc::ENOSYS {
+                "ENOSYS"
+            } else {
+                "EINVAL"
+            };
+            let reason = format!("seccomp-bpf unavailable ({errno_name}, errno {code}: {err})");
+            let detail = policy.handle_unavailable(reason)?;
+            warn!(
+                error = %err,
+                errno = code,
+                "seccomp-bpf unavailable; continuing in degraded sandbox mode"
+            );
+            return Ok((false, detail));
         }
         return Err(AnvilZipError::Io(err));
     }
-    Ok(true)
+    Ok((true, None))
 }
 
 fn blocked_syscalls(allow_network: bool) -> Vec<u32> {

@@ -87,6 +87,9 @@ pub struct ExtractPolicyArgs {
     /// Sandbox worker memory ceiling in MiB
     #[arg(long, value_name = "MIB")]
     pub memory_limit_mib: Option<u64>,
+    /// Allow running without full OS sandbox enforcement when kernel primitives are unavailable
+    #[arg(long)]
+    pub allow_degraded_sandbox: bool,
 }
 
 impl ExtractPolicyArgs {
@@ -122,6 +125,7 @@ impl ExtractPolicyArgs {
         if let Some(mib) = self.memory_limit_mib {
             config.memory_limit_bytes = mib_to_bytes(mib, "--memory-limit-mib")?;
         }
+        config.allow_degraded_sandbox = self.allow_degraded_sandbox;
         Ok(Broker::new(config))
     }
 }
@@ -178,6 +182,9 @@ pub struct ListArgs {
     /// Sandbox worker memory ceiling in MiB
     #[arg(long, value_name = "MIB")]
     pub memory_limit_mib: Option<u64>,
+    /// Allow running without full OS sandbox enforcement when kernel primitives are unavailable
+    #[arg(long)]
+    pub allow_degraded_sandbox: bool,
 }
 
 #[derive(Debug, Args)]
