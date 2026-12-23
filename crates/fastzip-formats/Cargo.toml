@@ -12,6 +12,7 @@ authors.workspace = true
 fastzip-entropy.workspace = true
 fastzip-guard.workspace = true
 fastzip-types.workspace = true
+sevenz-rust2.workspace = true
 tar.workspace = true
 tracing.workspace = true
 zip.workspace = true

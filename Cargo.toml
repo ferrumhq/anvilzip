@@ -10,7 +10,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.93"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/ferrumhq/fastzip"
 authors = ["FerrumHQ Contributors"]
@@ -20,6 +20,7 @@ fastzip-entropy = { path = "crates/fastzip-entropy" }
 fastzip-guard = { path = "crates/fastzip-guard" }
 fastzip-types = { path = "crates/fastzip-types" }
 serde = { version = "1.0.230", features = ["derive"] }
+sevenz-rust2 = { version = "0.30.0", default-features = false, features = ["aes256", "compress", "deflate", "ppmd"] }
 tar = { version = "0.4.47", default-features = false }
 tempfile = "3.27.0"
 thiserror = "2.0.23"
