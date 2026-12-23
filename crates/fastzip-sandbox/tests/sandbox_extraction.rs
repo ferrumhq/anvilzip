@@ -324,3 +324,95 @@ fn broker_worker_streams_large_zip_list_and_enforces_entry_limit() {
         "expected CorruptArchive when exceeding max_list_entries, got {err:?}"
     );
 }
+
+fn create_aes_zip(path: &Path, password: &str) {
+    let file = File::create(path).unwrap();
+    let mut zw = ZipWriter::new(file);
+    let opts = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Deflated)
+        .with_aes_encryption(zip::AesMode::Aes256, password);
+    zw.start_file("docs/secret.txt", opts).unwrap();
+    zw.write_all(b"sandbox decrypted secret").unwrap();
+    zw.start_file("other.txt", opts).unwrap();
+    zw.write_all(b"second encrypted entry").unwrap();
+    zw.finish().unwrap();
+}
+
+#[test]
+fn broker_worker_decrypts_aes_zip_and_rejects_bad_or_missing_password() {
+    let dir = TempDir::new().unwrap();
+    let archive = dir.path().join("aes.zip");
+    create_aes_zip(&archive, "sandbox-zip-secret");
+
+    let broker = test_broker();
+    let policy = ExtractionPolicy::default();
+    let target = SafeRelativePath::parse("docs/secret.txt").unwrap();
+
+    let entries = broker.list(&archive, ArchiveFormat::Zip, None).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert!(entries.iter().all(|e| e.encrypted));
+
+    for pw in [None, Some("wrong".to_owned())] {
+        assert!(
+            broker
+                .extract(
+                    &archive,
+                    ArchiveFormat::Zip,
+                    &dir.path().join("fail_all"),
+                    &policy,
+                    pw.clone()
+                )
+                .is_err()
+        );
+        assert!(
+            broker
+                .extract_one(
+                    &archive,
+                    ArchiveFormat::Zip,
+                    &target,
+                    &dir.path().join("fail_one"),
+                    &policy,
+                    pw,
+                )
+                .is_err()
+        );
+    }
+
+    let out_all = dir.path().join("out_all");
+    let report = broker
+        .extract(
+            &archive,
+            ArchiveFormat::Zip,
+            &out_all,
+            &policy,
+            Some("sandbox-zip-secret".to_owned()),
+        )
+        .unwrap();
+    assert_eq!(report.files_extracted, 2);
+    assert_eq!(
+        fs::read(out_all.join("docs/secret.txt")).unwrap(),
+        b"sandbox decrypted secret"
+    );
+    assert_eq!(
+        fs::read(out_all.join("other.txt")).unwrap(),
+        b"second encrypted entry"
+    );
+
+    let out_one = dir.path().join("out_one");
+    let written = broker
+        .extract_one(
+            &archive,
+            ArchiveFormat::Zip,
+            &target,
+            &out_one,
+            &policy,
+            Some("sandbox-zip-secret".to_owned()),
+        )
+        .unwrap();
+    assert_eq!(written, b"sandbox decrypted secret".len() as u64);
+    assert_eq!(
+        fs::read(out_one.join("docs/secret.txt")).unwrap(),
+        b"sandbox decrypted secret"
+    );
+    assert!(!out_one.join("other.txt").exists());
+}

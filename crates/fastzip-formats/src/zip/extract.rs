@@ -2,8 +2,8 @@ use std::fs::File;
 use std::io::{self, Read, Seek};
 use std::path::Path;
 
-use ::zip::ZipArchive;
 use ::zip::read::ZipFile;
+use ::zip::{ExtraField, ZipArchive};
 use fastzip_guard::{ExtractionPolicy, GuardContext};
 use fastzip_types::{EntryKind, EntryMetadata, FastZipError, Result, SafeRelativePath};
 
@@ -45,7 +45,7 @@ pub fn list_reader<R: Read + Seek>(reader: R) -> Result<Vec<EntryMetadata>> {
                 uncompressed_size: raw.size(),
                 compressed_size: raw.compressed_size(),
                 method: map_compression_method(raw.compression()),
-                modified_unix_secs: raw.last_modified().and_then(zip_datetime_to_unix_secs),
+                modified_unix_secs: entry_modified_unix_secs(&raw),
                 unix_mode: raw.unix_mode(),
                 encrypted: raw.encrypted(),
             };
@@ -85,11 +85,24 @@ pub fn extract_reader<R: Read + Seek>(
     reader: R,
     guard: &mut GuardContext,
 ) -> Result<ExtractReport> {
+    extract_reader_with_password(reader, None, guard)
+}
+
+/// Extracts all entries from an optionally encrypted `.zip` reader through `guard`.
+///
+/// # Errors
+///
+/// Returns security policy, quota, password, ZIP decoding, or filesystem I/O errors.
+pub fn extract_reader_with_password<R: Read + Seek>(
+    reader: R,
+    password: Option<&str>,
+    guard: &mut GuardContext,
+) -> Result<ExtractReport> {
     let mut archive = ZipArchive::new(reader).map_err(map_zip_error)?;
     let mut report = ExtractReport::default();
 
     for idx in 0..archive.len() {
-        extract_entry_at(&mut archive, idx, guard, &mut report)?;
+        extract_entry_at(&mut archive, idx, password, guard, &mut report)?;
     }
 
     Ok(report)
@@ -106,9 +119,24 @@ pub fn extract_file(
     dest_root: &Path,
     policy: ExtractionPolicy,
 ) -> Result<ExtractReport> {
+    extract_file_with_password(archive_path, None, dest_root, policy)
+}
+
+/// Extracts an optionally encrypted `.zip` file from disk into `dest_root`, automatically
+/// inheriting any Windows Mark-of-the-Web (`Zone.Identifier`) from `archive_path`.
+///
+/// # Errors
+///
+/// Returns security policy, quota, MoTW, password, ZIP decoding, or filesystem I/O errors.
+pub fn extract_file_with_password(
+    archive_path: &Path,
+    password: Option<&str>,
+    dest_root: &Path,
+    policy: ExtractionPolicy,
+) -> Result<ExtractReport> {
     let mut guard = GuardContext::for_archive(dest_root, archive_path, policy)?;
     let file = File::open(archive_path)?;
-    extract_reader(file, &mut guard)
+    extract_reader_with_password(file, password, &mut guard)
 }
 
 /// Extracts a single entry matching `target` by seeking directly via the ZIP Central
@@ -123,6 +151,21 @@ pub fn extract_one_from_reader<R: Read + Seek>(
     target: &SafeRelativePath,
     guard: &mut GuardContext,
 ) -> Result<u64> {
+    extract_one_from_reader_with_password(reader, None, target, guard)
+}
+
+/// Extracts a single entry matching `target` from an optionally encrypted `.zip` reader.
+///
+/// # Errors
+///
+/// Returns `NotFound` if `target` does not exist in the archive, or security policy,
+/// quota, password, ZIP decoding, or I/O errors.
+pub fn extract_one_from_reader_with_password<R: Read + Seek>(
+    reader: R,
+    password: Option<&str>,
+    target: &SafeRelativePath,
+    guard: &mut GuardContext,
+) -> Result<u64> {
     let mut archive = ZipArchive::new(reader).map_err(map_zip_error)?;
     let idx = find_entry_index(&archive, target)?.ok_or_else(|| {
         FastZipError::Io(io::Error::new(
@@ -132,7 +175,7 @@ pub fn extract_one_from_reader<R: Read + Seek>(
     })?;
 
     let mut report = ExtractReport::default();
-    extract_entry_at(&mut archive, idx, guard, &mut report)?;
+    extract_entry_at(&mut archive, idx, password, guard, &mut report)?;
     Ok(report.bytes_written)
 }
 
@@ -148,9 +191,24 @@ pub fn extract_one_from_file(
     dest_root: &Path,
     policy: ExtractionPolicy,
 ) -> Result<u64> {
+    extract_one_from_file_with_password(archive_path, None, target, dest_root, policy)
+}
+
+/// Extracts a single entry matching `target` from an optionally encrypted `.zip` file on disk.
+///
+/// # Errors
+///
+/// Returns `NotFound`, security policy, quota, MoTW, password, ZIP decoding, or I/O errors.
+pub fn extract_one_from_file_with_password(
+    archive_path: &Path,
+    password: Option<&str>,
+    target: &SafeRelativePath,
+    dest_root: &Path,
+    policy: ExtractionPolicy,
+) -> Result<u64> {
     let mut guard = GuardContext::for_archive(dest_root, archive_path, policy)?;
     let file = File::open(archive_path)?;
-    extract_one_from_reader(file, target, &mut guard)
+    extract_one_from_reader_with_password(file, password, target, &mut guard)
 }
 
 fn find_entry_index<R: Read + Seek>(
@@ -177,10 +235,16 @@ fn find_entry_index<R: Read + Seek>(
 fn extract_entry_at<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     idx: usize,
+    password: Option<&str>,
     guard: &mut GuardContext,
     report: &mut ExtractReport,
 ) -> Result<()> {
-    let mut file = archive.by_index(idx).map_err(map_zip_error)?;
+    let mut file = match password {
+        Some(pw) => archive
+            .by_index_decrypt(idx, pw.as_bytes())
+            .map_err(map_zip_error)?,
+        None => archive.by_index(idx).map_err(map_zip_error)?,
+    };
     let name = file.name().map_err(map_zip_error)?;
     let path = SafeRelativePath::parse(name.as_ref())?;
 
@@ -199,7 +263,7 @@ fn extract_entry_at<R: Read + Seek>(
         uncompressed_size: file.size(),
         compressed_size: file.compressed_size(),
         method: map_compression_method(file.compression()),
-        modified_unix_secs: file.last_modified().and_then(zip_datetime_to_unix_secs),
+        modified_unix_secs: entry_modified_unix_secs(&file),
         unix_mode: file.unix_mode(),
         encrypted: file.encrypted(),
     };
@@ -232,6 +296,17 @@ fn extract_entry_at<R: Read + Seek>(
     }
 
     Ok(())
+}
+
+fn entry_modified_unix_secs<R: Read>(file: &ZipFile<'_, R>) -> Option<i64> {
+    for field in file.extra_data_fields() {
+        if let ExtraField::ExtendedTimestamp(ts) = field
+            && let Some(mtime) = ts.mod_time()
+        {
+            return Some(i64::from(mtime));
+        }
+    }
+    file.last_modified().and_then(zip_datetime_to_unix_secs)
 }
 
 fn is_zip_symlink<R: Read>(file: &ZipFile<'_, R>) -> bool {

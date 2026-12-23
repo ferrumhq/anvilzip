@@ -1,5 +1,24 @@
 const DOS_MIN_UNIX_SECS: i64 = 315_532_800; // 1980-01-01 00:00:00 UTC
 const DOS_MAX_UNIX_SECS: i64 = 4_354_819_198; // 2107-12-31 23:59:58 UTC
+pub(super) const EXTENDED_TIMESTAMP_HEADER_ID: u16 = 0x5455;
+const EXTENDED_TIMESTAMP_MTIME_FLAG: u8 = 0x01;
+
+pub(super) fn extended_timestamp_extra_payload(unix_secs: i64) -> Option<[u8; 5]> {
+    let ts = u32::try_from(unix_secs).ok()?;
+    let bytes = ts.to_le_bytes();
+    Some([
+        EXTENDED_TIMESTAMP_MTIME_FLAG,
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+    ])
+}
+
+pub(super) fn unix_secs_to_dos_local_datetime(unix_secs: i64) -> ::zip::DateTime {
+    let offset = local_utc_offset_secs(unix_secs);
+    unix_secs_to_zip_datetime(unix_secs.saturating_add(offset))
+}
 
 pub(super) fn zip_datetime_to_unix_secs(dt: ::zip::DateTime) -> Option<i64> {
     civil_datetime_to_unix_secs(
@@ -85,6 +104,136 @@ fn civil_from_days(days_since_epoch: i64) -> (i64, u8, u8) {
     )
 }
 
+#[cfg(windows)]
+fn local_utc_offset_secs(unix_secs: i64) -> i64 {
+    time::OffsetDateTime::from_unix_timestamp(unix_secs)
+        .ok()
+        .and_then(|dt| time::UtcOffset::local_offset_at(dt).ok())
+        .map_or(0, |offset| i64::from(offset.whole_seconds()))
+}
+
+#[cfg(unix)]
+fn local_utc_offset_secs(unix_secs: i64) -> i64 {
+    use std::sync::OnceLock;
+
+    static LOCALTIME: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    let bytes = LOCALTIME.get_or_init(|| std::fs::read("/etc/localtime").ok());
+    bytes
+        .as_deref()
+        .and_then(|data| tzif_utc_offset_secs(data, unix_secs))
+        .unwrap_or(0)
+}
+
+#[cfg(not(any(windows, unix)))]
+fn local_utc_offset_secs(_unix_secs: i64) -> i64 {
+    0
+}
+
+#[cfg(any(unix, test))]
+struct TzifHeader {
+    version: u8,
+    isutcnt: usize,
+    isstdcnt: usize,
+    leapcnt: usize,
+    timecnt: usize,
+    typecnt: usize,
+    charcnt: usize,
+}
+
+#[cfg(any(unix, test))]
+impl TzifHeader {
+    fn v1_data_len(&self) -> Option<usize> {
+        self.timecnt
+            .checked_mul(5)?
+            .checked_add(self.typecnt.checked_mul(6)?)?
+            .checked_add(self.charcnt)?
+            .checked_add(self.leapcnt.checked_mul(8)?)?
+            .checked_add(self.isstdcnt)?
+            .checked_add(self.isutcnt)
+    }
+}
+
+#[cfg(any(unix, test))]
+fn parse_tzif_header(data: &[u8]) -> Option<TzifHeader> {
+    if data.len() < 44 || &data[0..4] != b"TZif" {
+        return None;
+    }
+    let read_u32 = |pos: usize| -> Option<usize> {
+        let raw = u32::from_be_bytes(data.get(pos..pos + 4)?.try_into().ok()?);
+        usize::try_from(raw).ok()
+    };
+    Some(TzifHeader {
+        version: data[4],
+        isutcnt: read_u32(20)?,
+        isstdcnt: read_u32(24)?,
+        leapcnt: read_u32(28)?,
+        timecnt: read_u32(32)?,
+        typecnt: read_u32(36)?,
+        charcnt: read_u32(40)?,
+    })
+}
+
+#[cfg(any(unix, test))]
+fn tzif_utc_offset_secs(data: &[u8], unix_secs: i64) -> Option<i64> {
+    let header = parse_tzif_header(data)?;
+    let (block, hdr, time_width) = if header.version >= b'2' {
+        let v2_start = 44usize.checked_add(header.v1_data_len()?)?;
+        let v2_hdr = parse_tzif_header(data.get(v2_start..)?)?;
+        (data.get(v2_start + 44..)?, v2_hdr, 8usize)
+    } else {
+        (data.get(44..)?, header, 4usize)
+    };
+    if hdr.typecnt == 0 {
+        return None;
+    }
+
+    let times_bytes = hdr.timecnt.checked_mul(time_width)?;
+    let types_end = times_bytes.checked_add(hdr.timecnt)?;
+    let ttinfo_end = types_end.checked_add(hdr.typecnt.checked_mul(6)?)?;
+    if block.len() < ttinfo_end {
+        return None;
+    }
+
+    let times_slice = &block[..times_bytes];
+    let indices_slice = &block[times_bytes..types_end];
+    let ttinfo_slice = &block[types_end..ttinfo_end];
+
+    let mut lo = 0usize;
+    let mut hi = hdr.timecnt;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let off = mid * time_width;
+        let t = if time_width == 8 {
+            i64::from_be_bytes(times_slice[off..off + 8].try_into().ok()?)
+        } else {
+            i64::from(i32::from_be_bytes(
+                times_slice[off..off + 4].try_into().ok()?,
+            ))
+        };
+        if t <= unix_secs {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+
+    let type_idx = if lo == 0 {
+        (0..hdr.typecnt)
+            .find(|&i| ttinfo_slice[i * 6 + 4] == 0)
+            .unwrap_or(0)
+    } else {
+        usize::from(indices_slice[lo - 1])
+    };
+    let utoff_start = type_idx.checked_mul(6)?;
+    let utoff = i32::from_be_bytes(
+        ttinfo_slice
+            .get(utoff_start..utoff_start + 4)?
+            .try_into()
+            .ok()?,
+    );
+    Some(i64::from(utoff))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -148,6 +297,48 @@ mod tests {
                 non_leap_2100.day()
             ),
             (2100, 3, 1)
+        );
+    }
+
+    #[test]
+    fn parses_tzif_v2_transitions_for_local_offset() {
+        let mut tzif = Vec::new();
+        // Minimal v1 header (0 transitions, 1 type, 4-byte abbrev) + v1 data.
+        tzif.extend_from_slice(b"TZif2");
+        tzif.extend_from_slice(&[0u8; 15]);
+        for v in [0u32, 0, 0, 0, 1, 4] {
+            tzif.extend_from_slice(&v.to_be_bytes());
+        }
+        tzif.extend_from_slice(&0i32.to_be_bytes());
+        tzif.extend_from_slice(&[0, 0]);
+        tzif.extend_from_slice(b"UTC\0");
+
+        // v2 header: 2 transitions, 2 types (UTC+2 std, UTC+3 dst), 8-byte abbrev.
+        tzif.extend_from_slice(b"TZif2");
+        tzif.extend_from_slice(&[0u8; 15]);
+        for v in [0u32, 0, 0, 2, 2, 8] {
+            tzif.extend_from_slice(&v.to_be_bytes());
+        }
+        tzif.extend_from_slice(&1_700_000_000i64.to_be_bytes());
+        tzif.extend_from_slice(&1_710_000_000i64.to_be_bytes());
+        tzif.extend_from_slice(&[1, 0]);
+        tzif.extend_from_slice(&7_200i32.to_be_bytes());
+        tzif.extend_from_slice(&[0, 0]);
+        tzif.extend_from_slice(&10_800i32.to_be_bytes());
+        tzif.extend_from_slice(&[1, 4]);
+        tzif.extend_from_slice(b"STD\0DST\0");
+
+        assert_eq!(
+            super::tzif_utc_offset_secs(&tzif, 1_600_000_000),
+            Some(7_200)
+        );
+        assert_eq!(
+            super::tzif_utc_offset_secs(&tzif, 1_705_000_000),
+            Some(10_800)
+        );
+        assert_eq!(
+            super::tzif_utc_offset_secs(&tzif, 1_720_000_000),
+            Some(7_200)
         );
     }
 }

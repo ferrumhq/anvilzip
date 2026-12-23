@@ -182,10 +182,21 @@ pub fn extract_one_from_reader_with_password<R: Read + Seek>(
     let pw = to_password(password);
     let archive = Archive::read(&mut reader, &pw).map_err(map_7z_error)?;
 
+    let policy = guard.policy().clone();
+    let base_entries_seen = guard.entries_seen();
+    let mut entries_scanned = 0u64;
     let mut target_idx = None;
     for (idx, entry) in archive.files.iter().enumerate() {
-        let parsed = SafeRelativePath::parse(entry.name())?;
-        if parsed == *target {
+        entries_scanned = entries_scanned.saturating_add(1);
+        let observed = base_entries_seen.saturating_add(entries_scanned);
+        if observed > policy.max_entries {
+            return Err(FastZipError::QuotaExceeded {
+                kind: QuotaKind::EntryCount,
+                limit: policy.max_entries,
+                observed,
+            });
+        }
+        if SafeRelativePath::parse(entry.name())? == *target {
             target_idx = Some(idx);
             break;
         }
@@ -219,12 +230,10 @@ pub fn extract_one_from_reader_with_password<R: Read + Seek>(
     let start = archive.stream_map.block_first_file_index[block_index];
     let mut file_idx = start;
     let mut callback_err: Option<FastZipError> = None;
-    let policy = guard.policy().clone();
     let base_total_bytes = guard.total_bytes_written();
     let max_total_remaining = policy.max_total_bytes.saturating_sub(base_total_bytes);
     let block_compressed = block_packed_size(&archive, block_index).max(1);
     let mut skipped_bytes = 0u64;
-
     let decoder = BlockDecoder::new(default_threads(), block_index, &archive, &pw, &mut reader);
     let decode_res = decoder.for_each_entries(&mut |entry, entry_reader| {
         let current = file_idx;

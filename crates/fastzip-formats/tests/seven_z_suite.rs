@@ -386,6 +386,47 @@ fn extract_one_7z_enforces_skip_quotas_in_solid_block() {
     assert!(!size_dest.join("z_target.txt").exists());
 }
 
+#[test]
+fn extract_one_7z_enforces_max_entries_quota() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    for i in 0..10 {
+        fs::write(src.join(format!("f_{i:02}.txt")), format!("entry-{i}")).unwrap();
+    }
+
+    let archive = dir.path().join("many.7z");
+    pack_directory(&src, &archive, &SevenZPackOptions::default()).unwrap();
+    let bytes = fs::read(&archive).unwrap();
+    let target = SafeRelativePath::parse("f_09.txt").unwrap();
+
+    let blocked_dest = dir.path().join("blocked");
+    let strict_policy = ExtractionPolicy {
+        max_entries: 5,
+        ..ExtractionPolicy::default()
+    };
+    let mut g_blocked = GuardContext::new(&blocked_dest, strict_policy).unwrap();
+    let err = extract_one_from_reader(Cursor::new(&bytes), &target, &mut g_blocked).unwrap_err();
+    assert!(matches!(
+        err,
+        FastZipError::QuotaExceeded {
+            kind: QuotaKind::EntryCount,
+            limit: 5,
+            observed: 6,
+        }
+    ));
+    assert!(!blocked_dest.join("f_09.txt").exists());
+
+    let ok_dest = dir.path().join("ok");
+    let ok_policy = ExtractionPolicy {
+        max_entries: 10,
+        ..ExtractionPolicy::default()
+    };
+    let mut g_ok = GuardContext::new(&ok_dest, ok_policy).unwrap();
+    extract_one_from_reader(Cursor::new(&bytes), &target, &mut g_ok).unwrap();
+    assert_eq!(fs::read(ok_dest.join("f_09.txt")).unwrap(), b"entry-9");
+}
+
 #[cfg(windows)]
 #[test]
 fn propagates_windows_motw_on_7z_extraction() {
