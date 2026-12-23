@@ -1,0 +1,99 @@
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(windows)]
+mod windows;
+
+use std::fs::File;
+use std::path::Path;
+
+use fastzip_types::Result;
+
+use crate::ipc::{SandboxPolicy, SandboxStatus};
+
+pub struct SpawnedWorker {
+    pub stdin: File,
+    pub stdout: File,
+    pub status: SandboxStatus,
+    inner: PlatformWorker,
+}
+
+impl SpawnedWorker {
+    /// Waits for the sandboxed worker process to terminate and returns its exit code.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`fastzip_types::FastZipError::Io`] if waiting on the process fails.
+    pub fn wait(self) -> Result<i32> {
+        drop(self.stdin);
+        drop(self.stdout);
+        self.inner.wait()
+    }
+}
+
+/// Spawns `executable` with `args` under OS-level process isolation configured by `policy`.
+///
+/// # Errors
+///
+/// Returns [`fastzip_types::FastZipError::Io`] if creating sandbox primitives or spawning
+/// the child process fails.
+pub fn spawn_sandboxed_worker(
+    executable: &Path,
+    args: &[String],
+    policy: &SandboxPolicy,
+) -> Result<SpawnedWorker> {
+    #[cfg(windows)]
+    {
+        windows::spawn_sandboxed_worker(executable, args, policy)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::spawn_sandboxed_worker(executable, args, policy)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        drop((executable, args, policy));
+        Err(fastzip_types::FastZipError::UnsupportedFormat(
+            "OS sandbox is supported on Windows and Linux".to_owned(),
+        ))
+    }
+}
+
+/// Applies in-process sandbox restrictions inside the worker process before any archive
+/// bytes are opened or parsed, and returns the active kernel enforcement status.
+///
+/// # Errors
+///
+/// Returns [`fastzip_types::FastZipError::Io`] if applying required OS restrictions fails.
+pub fn apply_worker_sandbox(policy: &SandboxPolicy) -> Result<SandboxStatus> {
+    #[cfg(windows)]
+    {
+        Ok(windows::apply_worker_sandbox(policy))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::apply_worker_sandbox(policy)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        drop(policy);
+        Err(fastzip_types::FastZipError::UnsupportedFormat(
+            "OS sandbox is supported on Windows and Linux".to_owned(),
+        ))
+    }
+}
+
+#[cfg(windows)]
+type PlatformWorker = windows::WindowsWorkerHandle;
+
+#[cfg(target_os = "linux")]
+type PlatformWorker = linux::LinuxWorkerHandle;
+
+#[cfg(not(any(windows, target_os = "linux")))]
+struct PlatformWorker;
+
+#[cfg(not(any(windows, target_os = "linux")))]
+impl PlatformWorker {
+    fn wait(self) -> Result<i32> {
+        Ok(0)
+    }
+}

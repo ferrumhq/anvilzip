@@ -1,0 +1,16 @@
+pub mod broker;
+pub mod ipc;
+pub mod platform;
+pub mod secure_temp;
+pub mod worker;
+
+pub use broker::{Broker, SandboxConfig};
+pub use ipc::{
+    ExtractionPolicyDto, SandboxSelfTestReport, SandboxStatus, WorkerErrorKind, WorkerRequest,
+    WorkerResponse,
+};
+pub use secure_temp::{SecureTempDir, SecureTempFile};
+pub use worker::run_worker_stdio;
+
+/// CLI flag passed by [`Broker`] when spawning the current executable as an isolated worker.
+pub const WORKER_FLAG: &str = "--internal-sandbox-worker";

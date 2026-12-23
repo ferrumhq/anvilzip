@@ -1,0 +1,269 @@
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use fastzip_formats::ExtractReport;
+use fastzip_guard::{ExtractionPolicy, read_motw};
+use fastzip_types::{ArchiveFormat, EntryMetadata, FastZipError, Result, SafeRelativePath};
+use tracing::warn;
+
+use crate::WORKER_FLAG;
+use crate::ipc::{
+    ExtractionPolicyDto, SandboxPolicy, SandboxSelfTestReport, WorkerEnvelope, WorkerRequest,
+    WorkerResponse, read_frame, write_frame,
+};
+use crate::platform::spawn_sandboxed_worker;
+
+/// Default per-worker memory ceiling (1 GiB) enforced by the OS sandbox where supported.
+pub const DEFAULT_WORKER_MEMORY_LIMIT_BYTES: u64 = 1024 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct SandboxConfig {
+    pub worker_executable: Option<PathBuf>,
+    pub worker_args: Vec<String>,
+    pub memory_limit_bytes: u64,
+}
+
+impl Default for SandboxConfig {
+    fn default() -> Self {
+        Self {
+            worker_executable: None,
+            worker_args: vec![WORKER_FLAG.to_owned()],
+            memory_limit_bytes: DEFAULT_WORKER_MEMORY_LIMIT_BYTES,
+        }
+    }
+}
+
+impl SandboxConfig {
+    #[must_use]
+    pub fn with_worker_binary(executable: PathBuf) -> Self {
+        Self {
+            worker_executable: Some(executable),
+            ..Self::default()
+        }
+    }
+}
+
+/// Host-side coordinator that spawns an isolated OS-sandboxed worker process for every
+/// untrusted archive operation and communicates with it over bounded length-prefixed JSON IPC.
+#[derive(Debug, Clone, Default)]
+pub struct Broker {
+    config: SandboxConfig,
+}
+
+impl Broker {
+    #[must_use]
+    pub const fn new(config: SandboxConfig) -> Self {
+        Self { config }
+    }
+
+    /// Lists entries in `archive_path` inside an isolated read-only worker process.
+    ///
+    /// # Errors
+    ///
+    /// Returns validation, format, sandbox, IPC, or I/O errors.
+    pub fn list(
+        &self,
+        archive_path: &Path,
+        format: ArchiveFormat,
+        password: Option<String>,
+    ) -> Result<Vec<EntryMetadata>> {
+        let canonical_archive = fs::canonicalize(archive_path)?;
+        let envelope = WorkerEnvelope {
+            sandbox: SandboxPolicy {
+                memory_limit_bytes: self.config.memory_limit_bytes,
+                read_paths: vec![canonical_archive.clone()],
+                write_paths: Vec::new(),
+                allow_network: false,
+            },
+            request: WorkerRequest::List {
+                archive_path: canonical_archive,
+                format,
+                password,
+            },
+        };
+
+        match self.execute(&envelope)? {
+            WorkerResponse::Entries(entries) => Ok(entries),
+            other => Err(unexpected_response("Entries", &other)),
+        }
+    }
+
+    /// Extracts all entries from `archive_path` into `dest_root` inside an isolated worker,
+    /// forwarding Windows Mark-of-the-Web metadata from the broker when enabled in `policy`.
+    ///
+    /// # Errors
+    ///
+    /// Returns security policy, quota, MoTW, format, sandbox, IPC, or I/O errors.
+    pub fn extract(
+        &self,
+        archive_path: &Path,
+        format: ArchiveFormat,
+        dest_root: &Path,
+        policy: &ExtractionPolicy,
+        password: Option<String>,
+    ) -> Result<ExtractReport> {
+        let canonical_archive = fs::canonicalize(archive_path)?;
+        fs::create_dir_all(dest_root)?;
+        let canonical_dest = fs::canonicalize(dest_root)?;
+
+        let source_motw_raw = if policy.propagate_motw {
+            read_motw(&canonical_archive)?.map(|tag| tag.as_str().to_owned())
+        } else {
+            None
+        };
+
+        let envelope = WorkerEnvelope {
+            sandbox: SandboxPolicy {
+                memory_limit_bytes: self.config.memory_limit_bytes,
+                read_paths: vec![canonical_archive.clone()],
+                write_paths: vec![canonical_dest.clone()],
+                allow_network: false,
+            },
+            request: WorkerRequest::Extract {
+                archive_path: canonical_archive,
+                format,
+                dest_root: canonical_dest,
+                policy: ExtractionPolicyDto::from(policy),
+                password,
+                target: None,
+                source_motw_raw,
+            },
+        };
+
+        match self.execute(&envelope)? {
+            WorkerResponse::Extracted(summary) => Ok(ExtractReport::from(summary)),
+            other => Err(unexpected_response("Extracted", &other)),
+        }
+    }
+
+    /// Extracts a single entry `target` from `archive_path` into `dest_root` inside an
+    /// isolated worker, returning the number of bytes written.
+    ///
+    /// # Errors
+    ///
+    /// Returns `NotFound`, security policy, quota, MoTW, format, sandbox, IPC, or I/O errors.
+    pub fn extract_one(
+        &self,
+        archive_path: &Path,
+        format: ArchiveFormat,
+        target: &SafeRelativePath,
+        dest_root: &Path,
+        policy: &ExtractionPolicy,
+        password: Option<String>,
+    ) -> Result<u64> {
+        let canonical_archive = fs::canonicalize(archive_path)?;
+        fs::create_dir_all(dest_root)?;
+        let canonical_dest = fs::canonicalize(dest_root)?;
+
+        let source_motw_raw = if policy.propagate_motw {
+            read_motw(&canonical_archive)?.map(|tag| tag.as_str().to_owned())
+        } else {
+            None
+        };
+
+        let envelope = WorkerEnvelope {
+            sandbox: SandboxPolicy {
+                memory_limit_bytes: self.config.memory_limit_bytes,
+                read_paths: vec![canonical_archive.clone()],
+                write_paths: vec![canonical_dest.clone()],
+                allow_network: false,
+            },
+            request: WorkerRequest::Extract {
+                archive_path: canonical_archive,
+                format,
+                dest_root: canonical_dest,
+                policy: ExtractionPolicyDto::from(policy),
+                password,
+                target: Some(target.clone()),
+                source_motw_raw,
+            },
+        };
+
+        match self.execute(&envelope)? {
+            WorkerResponse::Extracted(summary) => Ok(summary.bytes_written),
+            other => Err(unexpected_response("Extracted", &other)),
+        }
+    }
+
+    /// Spawns a locked-down worker with no allowed filesystem paths and no network access
+    /// to verify that OS-level isolation primitives are actively enforced.
+    ///
+    /// # Errors
+    ///
+    /// Returns sandbox, IPC, or I/O errors if the worker cannot be spawned or fails to reply.
+    pub fn self_test(&self, forbidden_path: Option<&Path>) -> Result<SandboxSelfTestReport> {
+        let forbidden =
+            forbidden_path.map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+        let envelope = WorkerEnvelope {
+            sandbox: SandboxPolicy {
+                memory_limit_bytes: self.config.memory_limit_bytes,
+                read_paths: Vec::new(),
+                write_paths: Vec::new(),
+                allow_network: false,
+            },
+            request: WorkerRequest::SelfTest {
+                forbidden_path: forbidden,
+            },
+        };
+
+        match self.execute(&envelope)? {
+            WorkerResponse::SelfTest(report) => Ok(report),
+            other => Err(unexpected_response("SelfTest", &other)),
+        }
+    }
+
+    fn execute(&self, envelope: &WorkerEnvelope) -> Result<WorkerResponse> {
+        let executable = match &self.config.worker_executable {
+            Some(path) => path.clone(),
+            None => std::env::current_exe()?,
+        };
+
+        let mut worker =
+            spawn_sandboxed_worker(&executable, &self.config.worker_args, &envelope.sandbox)?;
+
+        if let Err(err) = write_frame(&mut worker.stdin, envelope) {
+            if let Err(wait_err) = worker.wait() {
+                warn!(error = %wait_err, "failed to reap worker after IPC write failure");
+            }
+            return Err(err);
+        }
+
+        let response_res: Result<WorkerResponse> = read_frame(&mut worker.stdout);
+        let exit_res = worker.wait();
+
+        match response_res {
+            Ok(WorkerResponse::Error { kind, message }) => {
+                if let Err(wait_err) = exit_res {
+                    warn!(error = %wait_err, "failed to reap worker after error response");
+                }
+                Err(WorkerResponse::into_fastzip_error(kind, message))
+            }
+            Ok(response) => {
+                let exit_code = exit_res?;
+                if exit_code != 0 {
+                    return Err(FastZipError::Io(io::Error::other(format!(
+                        "sandbox worker exited with status {exit_code}"
+                    ))));
+                }
+                Ok(response)
+            }
+            Err(read_err) => match exit_res {
+                Ok(exit_code) if exit_code != 0 => Err(FastZipError::Io(io::Error::other(
+                    format!("sandbox worker terminated abnormally (exit {exit_code}): {read_err}"),
+                ))),
+                Ok(_) => Err(read_err),
+                Err(wait_err) => {
+                    warn!(error = %wait_err, "failed to reap worker after IPC read failure");
+                    Err(read_err)
+                }
+            },
+        }
+    }
+}
+
+fn unexpected_response(expected: &str, actual: &WorkerResponse) -> FastZipError {
+    FastZipError::CorruptArchive {
+        context: format!("unexpected sandbox worker response: expected {expected}, got {actual:?}"),
+    }
+}
