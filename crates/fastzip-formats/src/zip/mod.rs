@@ -1,3 +1,4 @@
+mod extract;
 mod pack;
 
 use std::io;
@@ -6,6 +7,10 @@ use ::zip::CompressionMethod as ZipMethod;
 use ::zip::result::ZipError;
 use fastzip_types::{CompressionMethod, FastZipError};
 
+pub use extract::{
+    extract_file, extract_one_from_file, extract_one_from_reader, extract_reader, list_file,
+    list_reader,
+};
 pub use pack::{ZipCompression, ZipPackOptions, pack_directory, pack_entries_to_writer};
 
 pub(super) fn map_zip_error(err: ZipError) -> FastZipError {
@@ -25,7 +30,6 @@ pub(super) fn map_zip_error(err: ZipError) -> FastZipError {
     }
 }
 
-#[allow(dead_code)]
 pub(super) fn map_compression_method(method: ZipMethod) -> CompressionMethod {
     match method {
         ZipMethod::Stored => CompressionMethod::Store,
