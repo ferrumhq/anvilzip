@@ -14,6 +14,15 @@ pub use error::{IpcIoErrorKind, WorkerErrorKind};
 /// compromised worker process.
 pub const MAX_IPC_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
+/// Maximum number of entries packed into a single streaming `EntriesChunk` frame.
+pub const MAX_LIST_CHUNK_ENTRIES: usize = 1024;
+
+/// Default upper bound on total entries accepted by the broker across all streaming list chunks.
+pub const MAX_IPC_LIST_ENTRIES: usize = 2_000_000;
+
+/// Soft byte ceiling per serialized `EntriesChunk` frame before splitting into smaller chunks.
+const MAX_LIST_CHUNK_FRAME_BYTES: usize = MAX_IPC_FRAME_BYTES / 2;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxPolicy {
     pub memory_limit_bytes: u64,
@@ -145,7 +154,10 @@ pub enum WorkerRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum WorkerResponse {
-    Entries(Vec<EntryMetadata>),
+    EntriesChunk {
+        entries: Vec<EntryMetadata>,
+        done: bool,
+    },
     Extracted(ExtractSummary),
     SelfTest(SandboxSelfTestReport),
     Error {
@@ -169,19 +181,24 @@ impl WorkerResponse {
     }
 }
 
-/// Writes a length-prefixed JSON IPC frame to `writer`.
-///
-/// # Errors
-///
-/// Returns an error if serialization fails, the payload exceeds [`MAX_IPC_FRAME_BYTES`],
-/// or writing to `writer` fails.
-pub fn write_frame<W: Write, T: Serialize>(writer: &mut W, value: &T) -> Result<()> {
-    let payload = serde_json::to_vec(value).map_err(|err| {
+#[derive(Serialize)]
+enum EntriesChunkRef<'a> {
+    EntriesChunk {
+        entries: &'a [EntryMetadata],
+        done: bool,
+    },
+}
+
+fn serialize_frame<T: Serialize>(value: &T) -> Result<Vec<u8>> {
+    serde_json::to_vec(value).map_err(|err| {
         FastZipError::Io(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("IPC serialize error: {err}"),
         ))
-    })?;
+    })
+}
+
+fn write_raw_frame<W: Write>(writer: &mut W, payload: &[u8]) -> Result<()> {
     if payload.len() > MAX_IPC_FRAME_BYTES {
         return Err(FastZipError::Io(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -195,8 +212,72 @@ pub fn write_frame<W: Write, T: Serialize>(writer: &mut W, value: &T) -> Result<
         ))
     })?;
     writer.write_all(&len.to_le_bytes())?;
-    writer.write_all(&payload)?;
+    writer.write_all(payload)?;
     writer.flush()?;
+    Ok(())
+}
+
+/// Writes a length-prefixed JSON IPC frame to `writer`.
+///
+/// # Errors
+///
+/// Returns an error if serialization fails, the payload exceeds [`MAX_IPC_FRAME_BYTES`],
+/// or writing to `writer` fails.
+pub fn write_frame<W: Write, T: Serialize>(writer: &mut W, value: &T) -> Result<()> {
+    let payload = serialize_frame(value)?;
+    write_raw_frame(writer, &payload)
+}
+
+/// Streams `entries` as one or more [`WorkerResponse::EntriesChunk`] frames, dynamically
+/// shrinking chunks so serialized frames stay well below [`MAX_IPC_FRAME_BYTES`].
+///
+/// # Errors
+///
+/// Returns an error if serialization fails, a single entry exceeds [`MAX_IPC_FRAME_BYTES`],
+/// or writing to `writer` fails.
+pub fn write_entries_chunks<W: Write>(writer: &mut W, entries: &[EntryMetadata]) -> Result<()> {
+    write_entries_chunks_with_limits(
+        writer,
+        entries,
+        MAX_LIST_CHUNK_ENTRIES,
+        MAX_LIST_CHUNK_FRAME_BYTES,
+    )
+}
+
+pub(crate) fn write_entries_chunks_with_limits<W: Write>(
+    writer: &mut W,
+    entries: &[EntryMetadata],
+    max_chunk_entries: usize,
+    target_frame_bytes: usize,
+) -> Result<()> {
+    let max_chunk_entries = max_chunk_entries.max(1);
+    if entries.is_empty() {
+        return write_frame(
+            writer,
+            &EntriesChunkRef::EntriesChunk {
+                entries: &[],
+                done: true,
+            },
+        );
+    }
+
+    let mut offset = 0;
+    while offset < entries.len() {
+        let mut count = (entries.len() - offset).min(max_chunk_entries);
+        loop {
+            let done = offset + count == entries.len();
+            let payload = serialize_frame(&EntriesChunkRef::EntriesChunk {
+                entries: &entries[offset..offset + count],
+                done,
+            })?;
+            if payload.len() <= target_frame_bytes || count == 1 {
+                write_raw_frame(writer, &payload)?;
+                offset += count;
+                break;
+            }
+            count /= 2;
+        }
+    }
     Ok(())
 }
 

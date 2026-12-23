@@ -9,8 +9,8 @@ use tracing::warn;
 
 use crate::WORKER_FLAG;
 use crate::ipc::{
-    ExtractionPolicyDto, SandboxPolicy, SandboxSelfTestReport, WorkerEnvelope, WorkerRequest,
-    WorkerResponse, read_frame, write_frame,
+    ExtractionPolicyDto, MAX_IPC_LIST_ENTRIES, SandboxPolicy, SandboxSelfTestReport,
+    WorkerEnvelope, WorkerErrorKind, WorkerRequest, WorkerResponse, read_frame, write_frame,
 };
 use crate::platform::spawn_sandboxed_worker;
 
@@ -22,6 +22,7 @@ pub struct SandboxConfig {
     pub worker_executable: Option<PathBuf>,
     pub worker_args: Vec<String>,
     pub memory_limit_bytes: u64,
+    pub max_list_entries: usize,
 }
 
 impl Default for SandboxConfig {
@@ -30,6 +31,7 @@ impl Default for SandboxConfig {
             worker_executable: None,
             worker_args: vec![WORKER_FLAG.to_owned()],
             memory_limit_bytes: DEFAULT_WORKER_MEMORY_LIMIT_BYTES,
+            max_list_entries: MAX_IPC_LIST_ENTRIES,
         }
     }
 }
@@ -84,10 +86,10 @@ impl Broker {
             },
         };
 
-        match self.execute(&mut envelope)? {
-            WorkerResponse::Entries(entries) => Ok(entries),
-            other => Err(unexpected_response("Entries", &other)),
-        }
+        let max_entries = self.config.max_list_entries;
+        self.execute_with(&mut envelope, |stdout| {
+            read_list_stream(stdout, max_entries)
+        })
     }
 
     /// Extracts all entries from `archive_path` into `dest_root` inside an isolated worker,
@@ -253,6 +255,20 @@ impl Broker {
     }
 
     fn execute(&self, envelope: &mut WorkerEnvelope) -> Result<WorkerResponse> {
+        self.execute_with(envelope, |mut stdout| {
+            match read_frame::<_, WorkerResponse>(&mut stdout)? {
+                WorkerResponse::Error { kind, message } => {
+                    Ok(WorkerOutcome::WorkerError { kind, message })
+                }
+                other => Ok(WorkerOutcome::Ok(other)),
+            }
+        })
+    }
+
+    fn execute_with<T, F>(&self, envelope: &mut WorkerEnvelope, read_response: F) -> Result<T>
+    where
+        F: FnOnce(&mut dyn io::Read) -> Result<WorkerOutcome<T>>,
+    {
         let executable = match &self.config.worker_executable {
             Some(path) => path.clone(),
             None => std::env::current_exe()?,
@@ -269,24 +285,30 @@ impl Broker {
             return Err(err);
         }
 
-        let response_res: Result<WorkerResponse> = read_frame(&mut worker.stdout);
+        let response_res = read_response(&mut worker.stdout);
         let exit_res = worker.wait();
 
         match response_res {
-            Ok(WorkerResponse::Error { kind, message }) => {
+            Ok(WorkerOutcome::WorkerError { kind, message }) => {
                 if let Err(wait_err) = exit_res {
                     warn!(error = %wait_err, "failed to reap worker after error response");
                 }
                 Err(WorkerResponse::into_fastzip_error(kind, message))
             }
-            Ok(response) => {
+            Ok(WorkerOutcome::ProtocolError(err)) => {
+                if let Err(wait_err) = exit_res {
+                    warn!(error = %wait_err, "failed to reap worker after IPC protocol error");
+                }
+                Err(err)
+            }
+            Ok(WorkerOutcome::Ok(value)) => {
                 let exit_code = exit_res?;
                 if exit_code != 0 {
                     return Err(FastZipError::Io(io::Error::other(format!(
                         "sandbox worker exited with status {exit_code}"
                     ))));
                 }
-                Ok(response)
+                Ok(value)
             }
             Err(read_err) => match exit_res {
                 Ok(exit_code) if exit_code != 0 => Err(FastZipError::Io(io::Error::other(
@@ -298,6 +320,57 @@ impl Broker {
                     Err(read_err)
                 }
             },
+        }
+    }
+}
+
+pub(crate) enum WorkerOutcome<T> {
+    Ok(T),
+    WorkerError {
+        kind: WorkerErrorKind,
+        message: String,
+    },
+    ProtocolError(FastZipError),
+}
+
+pub(crate) fn read_list_stream<R: io::Read>(
+    mut reader: R,
+    max_entries: usize,
+) -> Result<WorkerOutcome<Vec<EntryMetadata>>> {
+    let mut entries = Vec::new();
+    loop {
+        match read_frame::<_, WorkerResponse>(&mut reader)? {
+            WorkerResponse::EntriesChunk {
+                entries: chunk,
+                done,
+            } => {
+                if chunk.is_empty() && !done {
+                    return Ok(WorkerOutcome::ProtocolError(FastZipError::CorruptArchive {
+                        context: "sandbox worker sent empty non-final list chunk".to_owned(),
+                    }));
+                }
+                let new_total = entries.len().saturating_add(chunk.len());
+                if new_total > max_entries {
+                    return Ok(WorkerOutcome::ProtocolError(FastZipError::CorruptArchive {
+                        context: format!(
+                            "sandbox worker exceeded IPC list entry limit ({new_total} > {max_entries})"
+                        ),
+                    }));
+                }
+                entries.extend(chunk);
+                if done {
+                    return Ok(WorkerOutcome::Ok(entries));
+                }
+            }
+            WorkerResponse::Error { kind, message } => {
+                return Ok(WorkerOutcome::WorkerError { kind, message });
+            }
+            other => {
+                return Ok(WorkerOutcome::ProtocolError(unexpected_response(
+                    "EntriesChunk",
+                    &other,
+                )));
+            }
         }
     }
 }

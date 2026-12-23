@@ -272,3 +272,55 @@ fn broker_worker_rejects_rar_without_feature() {
         FastZipError::UnsupportedFormat(_)
     ));
 }
+
+#[test]
+fn broker_worker_streams_large_zip_list_and_enforces_entry_limit() {
+    let dir = TempDir::new().unwrap();
+    let empty_zip = dir.path().join("empty.zip");
+    {
+        let zw = ZipWriter::new(File::create(&empty_zip).unwrap());
+        zw.finish().unwrap();
+    }
+    let broker = test_broker();
+    assert_eq!(
+        broker
+            .list(&empty_zip, ArchiveFormat::Zip, None)
+            .unwrap()
+            .len(),
+        0
+    );
+
+    let entry_count = 2_500usize;
+    let large_zip = dir.path().join("large_list.zip");
+    {
+        let file = File::create(&large_zip).unwrap();
+        let mut zw = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        for i in 0..entry_count {
+            zw.start_file(format!("dir_{:02}/file_{i:04}.txt", i / 100), opts)
+                .unwrap();
+        }
+        zw.finish().unwrap();
+    }
+
+    let entries = broker.list(&large_zip, ArchiveFormat::Zip, None).unwrap();
+    assert_eq!(entries.len(), entry_count);
+    assert_eq!(entries[0].path.as_str(), "dir_00/file_0000.txt");
+    assert_eq!(
+        entries[entry_count - 1].path.as_str(),
+        "dir_24/file_2499.txt"
+    );
+
+    let worker_bin = PathBuf::from(env!("CARGO_BIN_EXE_fastzip-worker"));
+    let strict_broker = Broker::new(SandboxConfig {
+        max_list_entries: 1_500,
+        ..SandboxConfig::with_worker_binary(worker_bin)
+    });
+    let err = strict_broker
+        .list(&large_zip, ArchiveFormat::Zip, None)
+        .unwrap_err();
+    assert!(
+        matches!(err, FastZipError::CorruptArchive { .. }),
+        "expected CorruptArchive when exceeding max_list_entries, got {err:?}"
+    );
+}
