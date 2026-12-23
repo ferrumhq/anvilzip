@@ -1,0 +1,34 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+*.pdb
+
+# Cargo.lock is tracked for binary applications; uncomment if publishing a pure library
+# Cargo.lock
+
+# Benchmarks & profiling
+/flamegraph.svg
+/perf.data*
+/criterion/
+
+# Fuzzing artifacts
+/fuzz/target/
+/fuzz/corpus/
+/fuzz/artifacts/
+
+# Editors & IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS metadata
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Local temporary / test output
+*.tmp
+*.log
+*.bak
