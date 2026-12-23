@@ -352,31 +352,48 @@ fn broker_worker_decrypts_aes_zip_and_rejects_bad_or_missing_password() {
     assert_eq!(entries.len(), 2);
     assert!(entries.iter().all(|e| e.encrypted));
 
-    for pw in [None, Some("wrong".to_owned())] {
-        assert!(
-            broker
-                .extract(
-                    &archive,
-                    ArchiveFormat::Zip,
-                    &dir.path().join("fail_all"),
-                    &policy,
-                    pw.clone()
-                )
-                .is_err()
-        );
-        assert!(
-            broker
-                .extract_one(
-                    &archive,
-                    ArchiveFormat::Zip,
-                    &target,
-                    &dir.path().join("fail_one"),
-                    &policy,
-                    pw,
-                )
-                .is_err()
-        );
-    }
+    assert!(matches!(
+        broker.extract(
+            &archive,
+            ArchiveFormat::Zip,
+            &dir.path().join("fail_all_none"),
+            &policy,
+            None,
+        ),
+        Err(FastZipError::PasswordRequired)
+    ));
+    assert!(matches!(
+        broker.extract(
+            &archive,
+            ArchiveFormat::Zip,
+            &dir.path().join("fail_all_wrong"),
+            &policy,
+            Some("wrong".to_owned()),
+        ),
+        Err(FastZipError::InvalidPassword)
+    ));
+    assert!(matches!(
+        broker.extract_one(
+            &archive,
+            ArchiveFormat::Zip,
+            &target,
+            &dir.path().join("fail_one_none"),
+            &policy,
+            None,
+        ),
+        Err(FastZipError::PasswordRequired)
+    ));
+    assert!(matches!(
+        broker.extract_one(
+            &archive,
+            ArchiveFormat::Zip,
+            &target,
+            &dir.path().join("fail_one_wrong"),
+            &policy,
+            Some("wrong".to_owned()),
+        ),
+        Err(FastZipError::InvalidPassword)
+    ));
 
     let out_all = dir.path().join("out_all");
     let report = broker
@@ -454,4 +471,64 @@ fn broker_terminates_worker_without_hanging_on_protocol_error() {
         matches!(err, FastZipError::CorruptArchive { .. }),
         "expected CorruptArchive on max_list_entries protocol error, got {err:?}"
     );
+}
+
+#[test]
+fn broker_extract_with_progress_and_cancel_handle() {
+    use fastzip_sandbox::{CancelHandle, ExtractSummary};
+
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    for i in 0..8 {
+        fs::write(
+            src.join(format!("chunk_{i}.bin")),
+            vec![b'A' + i; 64 * 1024],
+        )
+        .unwrap();
+    }
+    let archive = dir.path().join("progress.zip");
+    pack_zip(&src, &archive, &ZipPackOptions::default()).unwrap();
+
+    let broker = test_broker();
+    let policy = ExtractionPolicy::default();
+    let out = dir.path().join("out");
+    let cancel = CancelHandle::new();
+    let mut updates: Vec<ExtractSummary> = Vec::new();
+    let report = broker
+        .extract_with_progress(
+            &archive,
+            ArchiveFormat::Zip,
+            &out,
+            &policy,
+            None,
+            Some(&cancel),
+            |summary| updates.push(summary),
+        )
+        .unwrap();
+    assert_eq!(report.files_extracted, 8);
+    assert!(
+        !updates.is_empty(),
+        "expected at least one IPC progress frame during extraction"
+    );
+
+    let pre_cancelled = CancelHandle::new();
+    pre_cancelled.cancel();
+    let out_cancel = dir.path().join("out_cancelled");
+    let err = broker
+        .extract_with_progress(
+            &archive,
+            ArchiveFormat::Zip,
+            &out_cancel,
+            &policy,
+            None,
+            Some(&pre_cancelled),
+            |_| {},
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        FastZipError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::Interrupted
+    ));
+    assert!(!out_cancel.exists());
 }

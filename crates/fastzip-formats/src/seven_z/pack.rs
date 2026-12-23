@@ -18,11 +18,13 @@ const MAX_SOLID_BLOCK_SIZE: u64 = 512 * 1024 * 1024;
 const MIN_LZMA2_MT_CHUNK_SIZE: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct SevenZPackOptions {
     pub solid_block_size: u64,
     pub compression_level: u32,
     pub threads: u32,
     pub adaptive_entropy: bool,
+    pub store_only: bool,
     pub entropy: ClassifierConfig,
     pub password: Option<String>,
     pub encrypt_header: bool,
@@ -35,6 +37,7 @@ impl Default for SevenZPackOptions {
             compression_level: 5,
             threads: default_threads(),
             adaptive_entropy: true,
+            store_only: false,
             entropy: ClassifierConfig::default(),
             password: None,
             encrypt_header: true,
@@ -182,7 +185,9 @@ fn classify_file_entry<'a>(
         return Ok(());
     }
 
-    let should_store = if options.adaptive_entropy {
+    let should_store = if options.store_only {
+        true
+    } else if options.adaptive_entropy {
         let mut stack_buf = [0u8; DEFAULT_SAMPLE_SIZE];
         let mut heap_buf;
         let prefix: &[u8] = if options.entropy.sample_size <= DEFAULT_SAMPLE_SIZE {

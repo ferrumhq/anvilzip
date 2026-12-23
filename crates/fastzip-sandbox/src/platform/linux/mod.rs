@@ -22,6 +22,14 @@ pub struct LinuxWorkerHandle {
 }
 
 impl LinuxWorkerHandle {
+    pub(crate) fn killer(&self) -> Option<WorkerKiller> {
+        self.child
+            .as_ref()
+            .and_then(|child| libc::pid_t::try_from(child.id()).ok())
+            .filter(|&pid| pid > 0)
+            .map(|pid| WorkerKiller { pid })
+    }
+
     pub fn wait(mut self) -> Result<i32> {
         let Some(mut child) = self.child.take() else {
             return Ok(0);
@@ -41,6 +49,27 @@ impl LinuxWorkerHandle {
         }
         let status = child.wait()?;
         Ok(status.code().unwrap_or(-1))
+    }
+}
+
+pub(crate) struct WorkerKiller {
+    pid: libc::pid_t,
+}
+
+impl WorkerKiller {
+    pub(crate) fn kill(&self) {
+        if self.pid <= 0 {
+            return;
+        }
+        // SAFETY: `self.pid` is a live unreaped child PID because `CancelHandle` clears
+        // `WorkerKiller` before `child.wait()` runs.
+        let rc = unsafe { libc::kill(self.pid, libc::SIGKILL) };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::ESRCH) {
+                warn!(error = %err, pid = self.pid, "SIGKILL failed on cancelled sandbox worker");
+            }
+        }
     }
 }
 

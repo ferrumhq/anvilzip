@@ -31,6 +31,8 @@ pub(super) fn map_7z_error(err: SevenZError) -> FastZipError {
         SevenZError::Io(io_err, _) | SevenZError::FileOpen(io_err, _) => {
             fastzip_guard::extract_fastzip_error(io_err)
         }
+        SevenZError::PasswordRequired => FastZipError::PasswordRequired,
+        SevenZError::MaybeBadPassword(_) => FastZipError::InvalidPassword,
         SevenZError::FileNotFound => FastZipError::Io(io::Error::new(
             io::ErrorKind::NotFound,
             "entry not found in 7z archive",
@@ -63,6 +65,60 @@ pub(super) fn map_7z_error(err: SevenZError) -> FastZipError {
         other => FastZipError::CorruptArchive {
             context: other.to_string(),
         },
+    }
+}
+
+pub(super) fn map_7z_open_error(err: SevenZError, has_password: bool) -> FastZipError {
+    match map_7z_error(err) {
+        FastZipError::PasswordRequired if has_password => FastZipError::InvalidPassword,
+        other => other,
+    }
+}
+
+pub(super) fn map_7z_block_error(
+    err: SevenZError,
+    block_encrypted: bool,
+    has_password: bool,
+) -> FastZipError {
+    match err {
+        SevenZError::PasswordRequired if has_password => FastZipError::InvalidPassword,
+        SevenZError::ChecksumVerificationFailed if block_encrypted && has_password => {
+            FastZipError::InvalidPassword
+        }
+        other => map_encrypted_decode_error(map_7z_error(other), block_encrypted, has_password),
+    }
+}
+
+pub(super) fn map_encrypted_decode_error(
+    err: FastZipError,
+    encrypted: bool,
+    has_password: bool,
+) -> FastZipError {
+    if !encrypted {
+        return err;
+    }
+    match err {
+        FastZipError::PasswordRequired if has_password => FastZipError::InvalidPassword,
+        FastZipError::Io(ref io_err)
+            if has_password
+                && (matches!(
+                    io_err.kind(),
+                    io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+                ) || io_err
+                    .get_ref()
+                    .and_then(|e| e.downcast_ref::<SevenZError>())
+                    .is_some_and(|e| {
+                        matches!(
+                            e,
+                            SevenZError::ChecksumVerificationFailed
+                                | SevenZError::MaybeBadPassword(_)
+                                | SevenZError::PasswordRequired
+                        )
+                    })) =>
+        {
+            FastZipError::InvalidPassword
+        }
+        other => other,
     }
 }
 

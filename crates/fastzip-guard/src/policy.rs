@@ -1,3 +1,4 @@
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -11,6 +12,16 @@ use crate::quota::{QuotaConfig, QuotaWriter, extract_fastzip_error};
 
 const GIB: u64 = 1024 * 1024 * 1024;
 const MIB: u64 = 1024 * 1024;
+const PROGRESS_WRITE_STRIDE_BYTES: u64 = 256 * 1024;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProgressSnapshot {
+    pub files_extracted: u64,
+    pub dirs_created: u64,
+    pub bytes_written: u64,
+}
+
+type ProgressCallback = Box<dyn FnMut(ProgressSnapshot) + Send + 'static>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtractionPolicy {
@@ -41,13 +52,30 @@ impl Default for ExtractionPolicy {
 
 /// Stateful extraction guard enforcing entry policy, root containment, streaming quotas,
 /// and Mark-of-the-Web propagation across a single extraction session.
-#[derive(Debug)]
 pub struct GuardContext {
     canonical_root: PathBuf,
     policy: ExtractionPolicy,
     entries_seen: u64,
+    files_extracted: u64,
+    dirs_created: u64,
     total_bytes_written: u64,
     source_motw: Option<MotwTag>,
+    progress_cb: Option<ProgressCallback>,
+}
+
+impl fmt::Debug for GuardContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GuardContext")
+            .field("canonical_root", &self.canonical_root)
+            .field("policy", &self.policy)
+            .field("entries_seen", &self.entries_seen)
+            .field("files_extracted", &self.files_extracted)
+            .field("dirs_created", &self.dirs_created)
+            .field("total_bytes_written", &self.total_bytes_written)
+            .field("source_motw", &self.source_motw)
+            .field("progress_cb", &self.progress_cb.as_ref().map(|_| ".."))
+            .finish()
+    }
 }
 
 impl GuardContext {
@@ -86,8 +114,11 @@ impl GuardContext {
             canonical_root,
             policy,
             entries_seen: 0,
+            files_extracted: 0,
+            dirs_created: 0,
             total_bytes_written: 0,
             source_motw: None,
+            progress_cb: None,
         })
     }
 
@@ -112,6 +143,25 @@ impl GuardContext {
     pub fn with_motw(mut self, tag: Option<MotwTag>) -> Self {
         self.source_motw = tag;
         self
+    }
+
+    #[must_use]
+    pub fn with_progress<F>(mut self, callback: F) -> Self
+    where
+        F: FnMut(ProgressSnapshot) + Send + 'static,
+    {
+        self.progress_cb = Some(Box::new(callback));
+        self
+    }
+
+    fn notify_progress(&mut self, in_flight_bytes: u64) {
+        if let Some(cb) = self.progress_cb.as_mut() {
+            cb(ProgressSnapshot {
+                files_extracted: self.files_extracted,
+                dirs_created: self.dirs_created,
+                bytes_written: self.total_bytes_written.saturating_add(in_flight_bytes),
+            });
+        }
     }
 
     #[must_use]
@@ -211,6 +261,8 @@ impl GuardContext {
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
             Err(err) => return Err(FastZipError::Io(err)),
         }
+        self.dirs_created = self.dirs_created.saturating_add(1);
+        self.notify_progress(0);
         resolve_within_root(&self.canonical_root, &entry.path)
     }
 
@@ -246,6 +298,7 @@ impl GuardContext {
             entry_path: entry.path.clone(),
             dest_path,
             writer: Some(QuotaWriter::new(file, quota)),
+            last_reported_bytes: 0,
             committed: false,
         })
     }
@@ -258,6 +311,7 @@ pub struct GuardedFile<'a> {
     entry_path: SafeRelativePath,
     dest_path: PathBuf,
     writer: Option<QuotaWriter<File>>,
+    last_reported_bytes: u64,
     committed: bool,
 }
 
@@ -291,20 +345,32 @@ impl GuardedFile<'_> {
         }
 
         self.ctx.total_bytes_written = self.ctx.total_bytes_written.saturating_add(written);
+        self.ctx.files_extracted = self.ctx.files_extracted.saturating_add(1);
         self.committed = true;
+        self.ctx.notify_progress(0);
         Ok(written)
     }
 }
 
 impl Write for GuardedFile<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        match self.writer.as_mut() {
-            Some(writer) => writer.write(buf),
-            None => Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "guarded file already finalized",
-            )),
+        let written = match self.writer.as_mut() {
+            Some(writer) => writer.write(buf)?,
+            None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "guarded file already finalized",
+                ));
+            }
+        };
+        if let Some(writer) = self.writer.as_ref() {
+            let current = writer.bytes_written();
+            if current.saturating_sub(self.last_reported_bytes) >= PROGRESS_WRITE_STRIDE_BYTES {
+                self.last_reported_bytes = current;
+                self.ctx.notify_progress(current);
+            }
         }
+        Ok(written)
     }
 
     fn flush(&mut self) -> io::Result<()> {

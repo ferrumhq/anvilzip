@@ -77,6 +77,7 @@ impl ZipPackOptions {
 pub(super) fn map_zip_error(err: ZipError) -> FastZipError {
     match err {
         ZipError::Io(io_err) => FastZipError::Io(io_err),
+        ZipError::UnsupportedArchive(ZipError::PASSWORD_REQUIRED) => FastZipError::PasswordRequired,
         ZipError::UnsupportedArchive(msg) => FastZipError::UnsupportedFormat(msg.to_string()),
         ZipError::InvalidArchive(msg) => FastZipError::CorruptArchive {
             context: msg.to_string(),
@@ -85,9 +86,7 @@ pub(super) fn map_zip_error(err: ZipError) -> FastZipError {
             io::ErrorKind::NotFound,
             "entry not found in zip archive",
         )),
-        ZipError::InvalidPassword => FastZipError::CorruptArchive {
-            context: "invalid password for encrypted zip archive".to_owned(),
-        },
+        ZipError::InvalidPassword => FastZipError::InvalidPassword,
         other => FastZipError::CorruptArchive {
             context: other.to_string(),
         },

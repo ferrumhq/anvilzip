@@ -194,7 +194,35 @@ fn aes256_encrypted_7z_roundtrip_and_extract_one() {
         .with_password("fastzip-secret-pass");
     pack_directory(&src, &archive_path, &opts).unwrap();
 
-    assert!(list_file(&archive_path).is_err());
+    assert!(matches!(
+        list_file(&archive_path),
+        Err(FastZipError::PasswordRequired)
+    ));
+    assert!(matches!(
+        list_file_with_password(&archive_path, Some("")),
+        Err(FastZipError::InvalidPassword)
+    ));
+    assert!(matches!(
+        list_file_with_password(&archive_path, Some("wrong-pass")),
+        Err(FastZipError::InvalidPassword)
+    ));
+    assert!(matches!(
+        extract_file(
+            &archive_path,
+            &dir.path().join("no_pw"),
+            ExtractionPolicy::default()
+        ),
+        Err(FastZipError::PasswordRequired)
+    ));
+    assert!(matches!(
+        extract_file_with_password(
+            &archive_path,
+            Some("wrong-pass"),
+            &dir.path().join("bad_pw"),
+            ExtractionPolicy::default()
+        ),
+        Err(FastZipError::InvalidPassword)
+    ));
 
     let listed = list_file_with_password(&archive_path, Some("fastzip-secret-pass")).unwrap();
     assert_eq!(listed.len(), 2);
@@ -227,6 +255,56 @@ fn aes256_encrypted_7z_roundtrip_and_extract_one() {
     assert_eq!(written, secret_bin.len() as u64);
     assert_eq!(fs::read(dest_one.join("media.bin")).unwrap(), secret_bin);
     assert!(!dest_one.join("secret.txt").exists());
+}
+
+#[test]
+fn aes256_encrypted_7z_unencrypted_header_returns_typed_password_errors() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(
+        src.join("secret.txt"),
+        "classified payload for AES-256 7z test\n".repeat(256),
+    )
+    .unwrap();
+    fs::write(src.join("media.bin"), pseudo_random(24 * 1024)).unwrap();
+
+    let plain_hdr_path = dir.path().join("encrypted_plain_header.7z");
+    let mut plain_hdr_opts = SevenZPackOptions::default()
+        .with_compression_level(3)
+        .with_password("plain-hdr-secret");
+    plain_hdr_opts.encrypt_header = false;
+    pack_directory(&src, &plain_hdr_path, &plain_hdr_opts).unwrap();
+
+    let target = SafeRelativePath::parse("media.bin").unwrap();
+    assert_eq!(list_file(&plain_hdr_path).unwrap().len(), 2);
+    assert!(matches!(
+        extract_file(
+            &plain_hdr_path,
+            &dir.path().join("plain_no_pw"),
+            ExtractionPolicy::default()
+        ),
+        Err(FastZipError::PasswordRequired)
+    ));
+    assert!(matches!(
+        extract_file_with_password(
+            &plain_hdr_path,
+            Some("wrong-pass"),
+            &dir.path().join("plain_bad_pw"),
+            ExtractionPolicy::default()
+        ),
+        Err(FastZipError::InvalidPassword)
+    ));
+    assert!(matches!(
+        extract_one_from_file_with_password(
+            &plain_hdr_path,
+            Some("wrong-pass"),
+            &target,
+            &dir.path().join("plain_one_bad"),
+            ExtractionPolicy::default()
+        ),
+        Err(FastZipError::InvalidPassword)
+    ));
 }
 
 #[test]
