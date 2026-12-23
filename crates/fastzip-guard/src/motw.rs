@@ -57,6 +57,17 @@ fn zone_identifier_path(path: &Path) -> std::path::PathBuf {
     std::path::PathBuf::from(os)
 }
 
+#[cfg(windows)]
+fn is_unsupported_ads_fs_error(err: &std::io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(1 | 50 | 87 | 123))
+}
+
+#[cfg(not(windows))]
+#[allow(dead_code)]
+fn is_unsupported_ads_fs_error(_err: &std::io::Error) -> bool {
+    false
+}
+
 /// Reads the Windows `Zone.Identifier` NTFS Alternate Data Stream if present.
 ///
 /// # Errors
@@ -69,8 +80,7 @@ pub fn read_motw(path: &Path) -> Result<Option<MotwTag>> {
     match std::fs::read_to_string(&ads_path) {
         Ok(content) => Ok(MotwTag::from_raw(content)),
         Err(err)
-            if err.kind() == std::io::ErrorKind::NotFound
-                || matches!(err.raw_os_error(), Some(1 | 50 | 87 | 123)) =>
+            if err.kind() == std::io::ErrorKind::NotFound || is_unsupported_ads_fs_error(&err) =>
         {
             Ok(None)
         }
@@ -116,15 +126,42 @@ pub fn write_motw(_target: &Path, _tag: &MotwTag) -> Result<()> {
 
 /// Propagates `tag` onto an extracted file. If writing MoTW fails for an executable,
 /// script, or nested archive, the extracted file is removed before returning `Err`.
+/// For non-executable files on filesystems that do not support NTFS ADS (FAT32/exFAT),
+/// logs a warning instead of aborting extraction.
 ///
 /// # Errors
 ///
-/// Returns [`FastZipError::MotwPropagationFailed`] if the stream cannot be written.
+/// Returns [`FastZipError::MotwPropagationFailed`] if the stream cannot be written on an
+/// ADS-capable filesystem or for any dangerous extension on an unsupported filesystem.
 pub fn propagate_motw(target: &Path, tag: &MotwTag, entry_path: &SafeRelativePath) -> Result<()> {
-    if let Err(err) = write_motw(target, tag) {
-        if is_dangerous_extension(entry_path)
-            && let Err(remove_err) = std::fs::remove_file(target)
-        {
+    propagate_motw_with(target, tag, entry_path, write_motw)
+}
+
+fn propagate_motw_with<F>(
+    target: &Path,
+    tag: &MotwTag,
+    entry_path: &SafeRelativePath,
+    writer: F,
+) -> Result<()>
+where
+    F: FnOnce(&Path, &MotwTag) -> Result<()>,
+{
+    if let Err(err) = writer(target, tag) {
+        let dangerous = is_dangerous_extension(entry_path);
+        let unsupported_fs = matches!(
+            &err,
+            fastzip_types::FastZipError::MotwPropagationFailed { source, .. }
+                if is_unsupported_ads_fs_error(source)
+        );
+        if !dangerous && unsupported_fs {
+            warn!(
+                path = %target.display(),
+                error = %err,
+                "target filesystem does not support Zone.Identifier ADS for non-executable file"
+            );
+            return Ok(());
+        }
+        if dangerous && let Err(remove_err) = std::fs::remove_file(target) {
             warn!(
                 path = %target.display(),
                 error = %remove_err,
@@ -134,4 +171,42 @@ pub fn propagate_motw(target: &Path, tag: &MotwTag, entry_path: &SafeRelativePat
         return Err(err);
     }
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsupported_fs_allows_safe_file_and_blocks_dangerous_file() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let tag = MotwTag::internet();
+
+        let safe_file = dir.path().join("readme.txt");
+        std::fs::write(&safe_file, b"hello").expect("write safe");
+        let safe_rel = SafeRelativePath::parse("readme.txt").expect("rel");
+        let res = propagate_motw_with(&safe_file, &tag, &safe_rel, |p, _| {
+            Err(FastZipError::MotwPropagationFailed {
+                path: p.to_path_buf(),
+                source: std::io::Error::from_raw_os_error(50),
+            })
+        });
+        assert!(res.is_ok(), "non-executable on FAT32/exFAT should succeed");
+        assert!(safe_file.exists());
+
+        let exe_file = dir.path().join("setup.exe");
+        std::fs::write(&exe_file, b"MZ").expect("write exe");
+        let exe_rel = SafeRelativePath::parse("setup.exe").expect("rel");
+        let err = propagate_motw_with(&exe_file, &tag, &exe_rel, |p, _| {
+            Err(FastZipError::MotwPropagationFailed {
+                path: p.to_path_buf(),
+                source: std::io::Error::from_raw_os_error(50),
+            })
+        });
+        assert!(matches!(
+            err,
+            Err(FastZipError::MotwPropagationFailed { .. })
+        ));
+        assert!(!exe_file.exists(), "dangerous file must be removed");
+    }
 }

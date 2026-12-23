@@ -1,10 +1,10 @@
 #[cfg(target_os = "linux")]
-mod linux;
+pub(crate) mod linux;
 #[cfg(windows)]
-mod windows;
+pub(crate) mod windows;
 
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use fastzip_types::Result;
 
@@ -13,6 +13,7 @@ use crate::ipc::{SandboxPolicy, SandboxStatus};
 pub struct SpawnedWorker {
     pub stdin: File,
     pub stdout: File,
+    pub inherited_handles: Vec<(PathBuf, u64)>,
     pub status: SandboxStatus,
     inner: PlatformWorker,
 }

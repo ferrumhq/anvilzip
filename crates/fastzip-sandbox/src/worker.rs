@@ -1,6 +1,6 @@
-use std::fs::File;
+use std::fs::{self, File};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use fastzip_formats::{seven_z, tar_gz, tar_xz, tar_zst, zip};
@@ -32,20 +32,29 @@ pub fn run_worker_stdio() -> Result<()> {
     let envelope: WorkerEnvelope = read_frame(&mut reader)?;
 
     let response = match apply_worker_sandbox(&envelope.sandbox) {
-        Ok(status) => dispatch_request(status, envelope.request),
+        Ok(status) => dispatch_request(status, &envelope.inherited_handles, envelope.request),
         Err(err) => WorkerResponse::from_error(&err),
     };
 
     write_frame(&mut writer, &response)
 }
 
-fn dispatch_request(status: SandboxStatus, request: WorkerRequest) -> WorkerResponse {
+fn dispatch_request(
+    status: SandboxStatus,
+    inherited_handles: &[(PathBuf, u64)],
+    request: WorkerRequest,
+) -> WorkerResponse {
     match request {
         WorkerRequest::List {
             archive_path,
             format,
             password,
-        } => match handle_list(&archive_path, format, password.as_deref()) {
+        } => match handle_list(
+            &archive_path,
+            inherited_handles,
+            format,
+            password.as_deref(),
+        ) {
             Ok(entries) => WorkerResponse::Entries(entries),
             Err(err) => WorkerResponse::from_error(&err),
         },
@@ -59,6 +68,7 @@ fn dispatch_request(status: SandboxStatus, request: WorkerRequest) -> WorkerResp
             source_motw_raw,
         } => match handle_extract(
             &archive_path,
+            inherited_handles,
             format,
             &dest_root,
             policy,
@@ -69,31 +79,49 @@ fn dispatch_request(status: SandboxStatus, request: WorkerRequest) -> WorkerResp
             Ok(summary) => WorkerResponse::Extracted(summary),
             Err(err) => WorkerResponse::from_error(&err),
         },
-        WorkerRequest::SelfTest { forbidden_path } => {
-            WorkerResponse::SelfTest(run_self_test(status, forbidden_path.as_deref()))
-        }
+        WorkerRequest::SelfTest {
+            forbidden_path,
+            allowed_write_dir,
+        } => WorkerResponse::SelfTest(run_self_test(
+            status,
+            forbidden_path.as_deref(),
+            allowed_write_dir.as_deref(),
+        )),
     }
+}
+
+#[cfg_attr(not(windows), allow(unused_variables))]
+fn open_archive_file(archive_path: &Path, inherited_handles: &[(PathBuf, u64)]) -> Result<File> {
+    #[cfg(windows)]
+    if let Some((_, raw)) = inherited_handles.iter().find(|(p, _)| p == archive_path) {
+        return crate::platform::windows::file_from_inherited_handle(*raw);
+    }
+    Ok(File::open(archive_path)?)
 }
 
 fn handle_list(
     archive_path: &Path,
+    inherited_handles: &[(PathBuf, u64)],
     format: ArchiveFormat,
     password: Option<&str>,
 ) -> Result<Vec<EntryMetadata>> {
+    let file = open_archive_file(archive_path, inherited_handles)?;
     match format {
-        ArchiveFormat::Zip => zip::list_file(archive_path),
-        ArchiveFormat::SevenZ => seven_z::list_file_with_password(archive_path, password),
-        ArchiveFormat::TarZst => tar_zst::list_file(archive_path),
-        ArchiveFormat::TarGz => tar_gz::list_file(archive_path),
-        ArchiveFormat::TarXz => tar_xz::list_file(archive_path),
+        ArchiveFormat::Zip => zip::list_reader(file),
+        ArchiveFormat::SevenZ => seven_z::list_reader_with_password(file, password),
+        ArchiveFormat::TarZst => tar_zst::list_reader(file),
+        ArchiveFormat::TarGz => tar_gz::list_reader(file),
+        ArchiveFormat::TarXz => tar_xz::list_reader(file),
         ArchiveFormat::Rar => Err(FastZipError::UnsupportedFormat(
             "RAR worker backend is not yet enabled".to_owned(),
         )),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_extract(
     archive_path: &Path,
+    inherited_handles: &[(PathBuf, u64)],
     format: ArchiveFormat,
     dest_root: &Path,
     policy_dto: ExtractionPolicyDto,
@@ -104,7 +132,7 @@ fn handle_extract(
     let policy = ExtractionPolicy::from(policy_dto);
     let motw = source_motw_raw.and_then(MotwTag::from_raw);
     let mut guard = GuardContext::new(dest_root, policy)?.with_motw(motw);
-    let file = File::open(archive_path)?;
+    let file = open_archive_file(archive_path, inherited_handles)?;
 
     if let Some(target_path) = target {
         let bytes_written = match format {
@@ -148,16 +176,29 @@ fn handle_extract(
     Ok(ExtractSummary::from(report))
 }
 
-fn run_self_test(status: SandboxStatus, forbidden_path: Option<&Path>) -> SandboxSelfTestReport {
+fn run_self_test(
+    status: SandboxStatus,
+    forbidden_path: Option<&Path>,
+    allowed_write_dir: Option<&Path>,
+) -> SandboxSelfTestReport {
     let child_process_blocked = probe_child_process_blocked();
     let network_socket_blocked = probe_network_socket_blocked();
     let forbidden_read_blocked = forbidden_path.map(|path| File::open(path).is_err());
+    let allowed_write_succeeded = allowed_write_dir.map(|dir| {
+        let probe = dir.join(".fastzip-sandbox-probe");
+        let wrote = fs::write(&probe, b"ok").is_ok();
+        if wrote && let Err(err) = fs::remove_file(&probe) {
+            tracing::warn!(error = %err, "failed to remove sandbox write probe");
+        }
+        wrote
+    });
 
     SandboxSelfTestReport {
         status,
         child_process_blocked,
         network_socket_blocked,
         forbidden_read_blocked,
+        allowed_write_succeeded,
     }
 }
 
@@ -187,5 +228,16 @@ fn probe_child_process_blocked() -> bool {
 }
 
 fn probe_network_socket_blocked() -> bool {
-    std::net::UdpSocket::bind("127.0.0.1:0").is_err()
+    let listener_blocked = match std::net::TcpListener::bind("127.0.0.1:0") {
+        Ok(_) => false,
+        Err(err) => err.kind() == io::ErrorKind::PermissionDenied,
+    };
+    if listener_blocked {
+        return true;
+    }
+    std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([192, 0, 2, 1], 80)),
+        std::time::Duration::from_millis(200),
+    )
+    .is_err_and(|err| err.kind() == io::ErrorKind::PermissionDenied)
 }

@@ -57,8 +57,31 @@ impl GuardContext {
     ///
     /// Returns [`FastZipError::Io`] if `dest_root` cannot be created or canonicalized.
     pub fn new(dest_root: &Path, policy: ExtractionPolicy) -> Result<Self> {
-        fs::create_dir_all(dest_root)?;
-        let canonical_root = fs::canonicalize(dest_root)?;
+        if !dest_root.is_dir() {
+            fs::create_dir_all(dest_root)?;
+        }
+        let canonical_root = match fs::canonicalize(dest_root) {
+            Ok(p) => p,
+            // Inside Windows AppContainer, `GetFinalPathNameByHandleW` fails with
+            // `PermissionDenied` when parent directories above `dest_root` are unreadable;
+            // accept an already-absolute, non-reparse-point directory provided by the broker.
+            #[cfg(windows)]
+            Err(err)
+                if err.kind() == io::ErrorKind::PermissionDenied && dest_root.is_absolute() =>
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                let meta = fs::symlink_metadata(dest_root)?;
+                if !meta.is_dir()
+                    || meta.file_type().is_symlink()
+                    || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                {
+                    return Err(FastZipError::Io(err));
+                }
+                dest_root.to_path_buf()
+            }
+            Err(err) => return Err(FastZipError::Io(err)),
+        };
         Ok(Self {
             canonical_root,
             policy,

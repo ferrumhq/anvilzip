@@ -106,14 +106,54 @@ impl SecureTempFile {
         &self.path
     }
 
-    /// Waits for an external viewer `child` process to exit, then unconditionally
-    /// overwrites the temporary file with zeroes and deletes it.
+    /// Waits for an external viewer `child` process (and on Windows its entire Job Object
+    /// process tree plus any single-instance handoff handle) to finish with the file, then
+    /// unconditionally overwrites the temporary file with zeroes and deletes it.
     ///
     /// # Errors
     ///
     /// Returns [`FastZipError::Io`] if waiting on `child` or shredding the file fails.
     pub fn watch_and_shred(mut self, mut child: Child) -> Result<std::process::ExitStatus> {
+        #[cfg(windows)]
+        let tracker = {
+            use std::os::windows::io::AsRawHandle;
+            match crate::platform::windows::job::ProcessTreeTracker::track_process(
+                child.as_raw_handle().cast(),
+            ) {
+                Ok(t) => Some(t),
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        "failed to attach viewer process to Job Object tracker; falling back to direct wait"
+                    );
+                    None
+                }
+            }
+        };
+
         let status_res = child.wait();
+
+        #[cfg(windows)]
+        {
+            if let Some(tracker) = tracker
+                && let Err(err) = tracker.wait_until_empty()
+            {
+                warn!(
+                    error = %err,
+                    "failed waiting for viewer Job Object process tree to exit"
+                );
+            }
+            if let Err(err) =
+                crate::platform::windows::job::wait_for_exclusive_file_access(&self.path)
+            {
+                warn!(
+                    path = %self.path.display(),
+                    error = %err,
+                    "timed out waiting for external viewer to release temp file handle"
+                );
+            }
+        }
+
         let shred_res = self.shred_inner();
         let status = status_res?;
         shred_res?;
@@ -200,7 +240,11 @@ fn create_private_dir(path: &Path) -> io::Result<()> {
         use std::os::unix::fs::DirBuilderExt;
         fs::DirBuilder::new().mode(0o700).create(path)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        crate::platform::windows::acl::create_owner_only_dir(path)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         fs::create_dir(path)
     }

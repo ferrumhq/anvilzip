@@ -69,13 +69,14 @@ impl Broker {
         password: Option<String>,
     ) -> Result<Vec<EntryMetadata>> {
         let canonical_archive = fs::canonicalize(archive_path)?;
-        let envelope = WorkerEnvelope {
+        let mut envelope = WorkerEnvelope {
             sandbox: SandboxPolicy {
                 memory_limit_bytes: self.config.memory_limit_bytes,
                 read_paths: vec![canonical_archive.clone()],
                 write_paths: Vec::new(),
                 allow_network: false,
             },
+            inherited_handles: Vec::new(),
             request: WorkerRequest::List {
                 archive_path: canonical_archive,
                 format,
@@ -83,7 +84,7 @@ impl Broker {
             },
         };
 
-        match self.execute(&envelope)? {
+        match self.execute(&mut envelope)? {
             WorkerResponse::Entries(entries) => Ok(entries),
             other => Err(unexpected_response("Entries", &other)),
         }
@@ -113,13 +114,14 @@ impl Broker {
             None
         };
 
-        let envelope = WorkerEnvelope {
+        let mut envelope = WorkerEnvelope {
             sandbox: SandboxPolicy {
                 memory_limit_bytes: self.config.memory_limit_bytes,
                 read_paths: vec![canonical_archive.clone()],
                 write_paths: vec![canonical_dest.clone()],
                 allow_network: false,
             },
+            inherited_handles: Vec::new(),
             request: WorkerRequest::Extract {
                 archive_path: canonical_archive,
                 format,
@@ -131,7 +133,7 @@ impl Broker {
             },
         };
 
-        match self.execute(&envelope)? {
+        match self.execute(&mut envelope)? {
             WorkerResponse::Extracted(summary) => Ok(ExtractReport::from(summary)),
             other => Err(unexpected_response("Extracted", &other)),
         }
@@ -162,13 +164,14 @@ impl Broker {
             None
         };
 
-        let envelope = WorkerEnvelope {
+        let mut envelope = WorkerEnvelope {
             sandbox: SandboxPolicy {
                 memory_limit_bytes: self.config.memory_limit_bytes,
                 read_paths: vec![canonical_archive.clone()],
                 write_paths: vec![canonical_dest.clone()],
                 allow_network: false,
             },
+            inherited_handles: Vec::new(),
             request: WorkerRequest::Extract {
                 archive_path: canonical_archive,
                 format,
@@ -180,7 +183,7 @@ impl Broker {
             },
         };
 
-        match self.execute(&envelope)? {
+        match self.execute(&mut envelope)? {
             WorkerResponse::Extracted(summary) => Ok(summary.bytes_written),
             other => Err(unexpected_response("Extracted", &other)),
         }
@@ -193,27 +196,63 @@ impl Broker {
     ///
     /// Returns sandbox, IPC, or I/O errors if the worker cannot be spawned or fails to reply.
     pub fn self_test(&self, forbidden_path: Option<&Path>) -> Result<SandboxSelfTestReport> {
-        let forbidden =
-            forbidden_path.map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
-        let envelope = WorkerEnvelope {
+        let forbidden = forbidden_path.map(fs::canonicalize).transpose()?;
+        let mut envelope = WorkerEnvelope {
             sandbox: SandboxPolicy {
                 memory_limit_bytes: self.config.memory_limit_bytes,
                 read_paths: Vec::new(),
                 write_paths: Vec::new(),
                 allow_network: false,
             },
+            inherited_handles: Vec::new(),
             request: WorkerRequest::SelfTest {
                 forbidden_path: forbidden,
+                allowed_write_dir: None,
             },
         };
 
-        match self.execute(&envelope)? {
+        match self.execute(&mut envelope)? {
             WorkerResponse::SelfTest(report) => Ok(report),
             other => Err(unexpected_response("SelfTest", &other)),
         }
     }
 
-    fn execute(&self, envelope: &WorkerEnvelope) -> Result<WorkerResponse> {
+    /// Spawns a worker configured with write access to `dest_root` (matching extraction mode)
+    /// and verifies it can write inside `dest_root` while remaining blocked from reading
+    /// `forbidden_path` outside `dest_root`, spawning processes, or opening network sockets.
+    ///
+    /// # Errors
+    ///
+    /// Returns sandbox, IPC, or I/O errors if the paths cannot be canonicalized or the worker fails.
+    pub fn self_test_extract_isolation(
+        &self,
+        dest_root: &Path,
+        forbidden_path: &Path,
+    ) -> Result<SandboxSelfTestReport> {
+        fs::create_dir_all(dest_root)?;
+        let canonical_dest = fs::canonicalize(dest_root)?;
+        let canonical_forbidden = fs::canonicalize(forbidden_path)?;
+        let mut envelope = WorkerEnvelope {
+            sandbox: SandboxPolicy {
+                memory_limit_bytes: self.config.memory_limit_bytes,
+                read_paths: Vec::new(),
+                write_paths: vec![canonical_dest.clone()],
+                allow_network: false,
+            },
+            inherited_handles: Vec::new(),
+            request: WorkerRequest::SelfTest {
+                forbidden_path: Some(canonical_forbidden),
+                allowed_write_dir: Some(canonical_dest),
+            },
+        };
+
+        match self.execute(&mut envelope)? {
+            WorkerResponse::SelfTest(report) => Ok(report),
+            other => Err(unexpected_response("SelfTest", &other)),
+        }
+    }
+
+    fn execute(&self, envelope: &mut WorkerEnvelope) -> Result<WorkerResponse> {
         let executable = match &self.config.worker_executable {
             Some(path) => path.clone(),
             None => std::env::current_exe()?,
@@ -221,6 +260,7 @@ impl Broker {
 
         let mut worker =
             spawn_sandboxed_worker(&executable, &self.config.worker_args, &envelope.sandbox)?;
+        envelope.inherited_handles = std::mem::take(&mut worker.inherited_handles);
 
         if let Err(err) = write_frame(&mut worker.stdin, envelope) {
             if let Err(wait_err) = worker.wait() {
