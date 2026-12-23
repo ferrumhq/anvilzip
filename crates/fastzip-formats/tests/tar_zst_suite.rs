@@ -333,3 +333,165 @@ fn propagates_windows_motw_on_tar_zst_full_and_single_extraction() {
         Some(tag)
     );
 }
+
+fn data_frames_slice(archive: &[u8]) -> Option<&[u8]> {
+    let marker = fastzip_formats::tar_zst::ZSTD_SEEK_TABLE_SKIPPABLE_MAGIC.to_le_bytes();
+    let pos = archive.windows(4).rposition(|w| w == marker)?;
+    Some(&archive[..pos])
+}
+
+fn pack_tar_zst_bytes(
+    src: &std::path::Path,
+    out: &std::path::Path,
+    level: i32,
+    adaptive_entropy: bool,
+) -> fastzip_types::Result<(fastzip_formats::PackReport, Vec<u8>)> {
+    let report = pack_directory(
+        src,
+        out,
+        &TarZstPackOptions {
+            frame_size: 64 * 1024,
+            compression_level: level,
+            threads: 1,
+            adaptive_entropy,
+            ..TarZstPackOptions::default()
+        },
+    )?;
+    let bytes = fs::read(out)?;
+    Ok((report, bytes))
+}
+
+#[test]
+fn adaptive_entropy_detects_png_magic_past_tar_header() {
+    let dir = TempDir::new().unwrap();
+    let png_src = dir.path().join("png_src");
+    fs::create_dir_all(&png_src).unwrap();
+
+    // PNG magic followed by zeroes: low Shannon entropy, must be classified by magic check
+    // on the file payload rather than being masked by the 512-byte TAR header.
+    let mut png_data = vec![
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+        b'R',
+    ];
+    png_data.resize(48 * 1024, 0);
+    fs::write(png_src.join("header_zero.png"), &png_data).unwrap();
+
+    let (report, adaptive_bytes) =
+        pack_tar_zst_bytes(&png_src, &dir.path().join("png_adaptive.tar.zst"), 19, true).unwrap();
+    let (_, fast_bytes) =
+        pack_tar_zst_bytes(&png_src, &dir.path().join("png_fast.tar.zst"), -5, false).unwrap();
+    let (_, high_bytes) =
+        pack_tar_zst_bytes(&png_src, &dir.path().join("png_high.tar.zst"), 19, false).unwrap();
+
+    assert_eq!(report.files_stored, 1);
+    assert_eq!(report.files_compressed, 0);
+    let adaptive_frames = data_frames_slice(&adaptive_bytes).unwrap();
+    assert_eq!(adaptive_frames, data_frames_slice(&fast_bytes).unwrap());
+    assert_ne!(adaptive_frames, data_frames_slice(&high_bytes).unwrap());
+}
+
+#[test]
+fn adaptive_entropy_selects_fast_level_for_mixed_incompressible_frame() {
+    let dir = TempDir::new().unwrap();
+    let mixed_src = dir.path().join("mixed_src");
+    fs::create_dir_all(&mixed_src).unwrap();
+
+    // 16 KiB repetitive text + 40 KiB pseudo-random (> 50% incompressible payload in one frame).
+    let text = "compressible tar.zst text payload line\n".repeat(420);
+    let rand_blob = pseudo_random(0xBEEF, 40 * 1024);
+    fs::write(mixed_src.join("a_text.txt"), &text).unwrap();
+    fs::write(mixed_src.join("b_blob.bin"), &rand_blob).unwrap();
+
+    let (mix_report, adaptive_bytes) = pack_tar_zst_bytes(
+        &mixed_src,
+        &dir.path().join("mix_adaptive.tar.zst"),
+        19,
+        true,
+    )
+    .unwrap();
+    let (_, fast_bytes) =
+        pack_tar_zst_bytes(&mixed_src, &dir.path().join("mix_fast.tar.zst"), -5, false).unwrap();
+    let (_, high_bytes) =
+        pack_tar_zst_bytes(&mixed_src, &dir.path().join("mix_high.tar.zst"), 19, false).unwrap();
+
+    assert_eq!(mix_report.files_compressed, 1);
+    assert_eq!(mix_report.files_stored, 1);
+    let adaptive_frames = data_frames_slice(&adaptive_bytes).unwrap();
+    assert_eq!(adaptive_frames, data_frames_slice(&fast_bytes).unwrap());
+    assert_ne!(adaptive_frames, data_frames_slice(&high_bytes).unwrap());
+}
+
+#[test]
+fn parallel_tar_zst_packing_matches_single_thread_and_supports_seek_extract() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(src.join("nested")).unwrap();
+
+    for i in 0..8u64 {
+        if i % 2 == 0 {
+            let text = format!("parallel frame text line {i}\n").repeat(2000);
+            fs::write(src.join(format!("nested/text_{i:02}.txt")), text).unwrap();
+        } else {
+            let blob = pseudo_random(0x4000 + i, 64 * 1024);
+            fs::write(src.join(format!("blob_{i:02}.bin")), blob).unwrap();
+        }
+    }
+    fs::write(src.join("z_last.txt"), b"parallel-seek-target").unwrap();
+
+    let single = dir.path().join("single.tar.zst");
+    let parallel = dir.path().join("parallel.tar.zst");
+
+    let r1 = pack_directory(
+        &src,
+        &single,
+        &TarZstPackOptions {
+            frame_size: 32 * 1024,
+            threads: 1,
+            ..TarZstPackOptions::default()
+        },
+    )
+    .unwrap();
+    let r4 = pack_directory(
+        &src,
+        &parallel,
+        &TarZstPackOptions {
+            frame_size: 32 * 1024,
+            threads: 4,
+            ..TarZstPackOptions::default()
+        },
+    )
+    .unwrap();
+
+    assert_eq!(r4, r1);
+    assert_eq!(r4.files_compressed, 5);
+    assert_eq!(r4.files_stored, 4);
+
+    let single_bytes = fs::read(&single).unwrap();
+    let parallel_bytes = fs::read(&parallel).unwrap();
+    assert_eq!(parallel_bytes, single_bytes);
+
+    let out_one = dir.path().join("out_one");
+    let mut guard = GuardContext::new(&out_one, ExtractionPolicy::default()).unwrap();
+    let mut reader = CountingReader::new(Cursor::new(&parallel_bytes));
+    let target = SafeRelativePath::parse("z_last.txt").unwrap();
+    let written = extract_one_from_reader(&mut reader, &target, &mut guard).unwrap();
+    assert_eq!(written, 20);
+    assert_eq!(
+        fs::read(out_one.join("z_last.txt")).unwrap(),
+        b"parallel-seek-target"
+    );
+    assert!(
+        reader.bytes_read < 64 * 1024,
+        "parallel extract_one read {} bytes out of {}; expected direct frame seek",
+        reader.bytes_read,
+        parallel_bytes.len()
+    );
+
+    let out_full = dir.path().join("out_full");
+    let ext = extract_file(&parallel, &out_full, ExtractionPolicy::default()).unwrap();
+    assert_eq!(ext.files_extracted, 9);
+    assert_eq!(
+        fs::read(out_full.join("z_last.txt")).unwrap(),
+        b"parallel-seek-target"
+    );
+}

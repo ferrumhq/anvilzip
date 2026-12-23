@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, Write};
+use std::io::{self, Seek, Write};
 use std::path::Path;
 
 use fastzip_entropy::{ClassifierConfig, DEFAULT_SAMPLE_SIZE, EntropyClassifier};
@@ -8,8 +8,9 @@ use sevenz_rust2::encoder_options::{AesEncoderOptions, Lzma2Options};
 use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderConfiguration, EncoderMethod, Password};
 use sevenz_rust2::{NtTime, SourceReader};
 
-use crate::common::{InputEntry, PackReport, collect_directory, read_prefix};
-use crate::seven_z::{default_threads, map_7z_error};
+use crate::common::{InputEntry, PackReport, collect_directory, read_modified_time, read_prefix};
+use crate::seven_z::{LazyFileReader, default_threads, map_7z_error};
+use tracing::warn;
 
 /// Default solid block cap (16 MiB) balancing LZMA2 ratio against fast random access.
 pub const DEFAULT_SOLID_BLOCK_SIZE: u64 = 16 * 1024 * 1024;
@@ -336,12 +337,21 @@ fn build_archive_entry(input: &InputEntry, is_dir: bool) -> Result<ArchiveEntry>
     };
 
     let meta = fs::symlink_metadata(&input.source_path)?;
-    if let Ok(modified) = meta.modified()
-        && let Ok(nt) = NtTime::try_from(modified)
-        && u64::from(nt) > 0
-    {
-        entry.last_modified_date = nt;
-        entry.has_last_modified_date = true;
+    if let Some(modified) = read_modified_time(&meta, &input.source_path) {
+        match NtTime::try_from(modified) {
+            Ok(nt) if u64::from(nt) > 0 => {
+                entry.last_modified_date = nt;
+                entry.has_last_modified_date = true;
+            }
+            Ok(_) => {}
+            Err(err) => {
+                warn!(
+                    path = %input.source_path.display(),
+                    error = ?err,
+                    "failed to convert modification time to 7z NtTime"
+                );
+            }
+        }
     }
 
     #[cfg(unix)]
@@ -363,40 +373,4 @@ fn extension_group_key(archive_path: &str) -> String {
         .and_then(|ext| ext.to_str())
         .map(str::to_ascii_lowercase)
         .unwrap_or_default()
-}
-
-/// Defers opening each source file until the solid encoder begins reading it,
-/// bounding open file descriptors to 1 per solid block regardless of entry count.
-struct LazyFileReader {
-    path: std::path::PathBuf,
-    file: Option<File>,
-    finished: bool,
-}
-
-impl LazyFileReader {
-    const fn new(path: std::path::PathBuf) -> Self {
-        Self {
-            path,
-            file: None,
-            finished: false,
-        }
-    }
-}
-
-impl Read for LazyFileReader {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.finished {
-            return Ok(0);
-        }
-        let file = match self.file.as_mut() {
-            Some(f) => f,
-            None => self.file.insert(File::open(&self.path)?),
-        };
-        let n = file.read(buf)?;
-        if n == 0 {
-            self.file = None;
-            self.finished = true;
-        }
-        Ok(n)
-    }
 }

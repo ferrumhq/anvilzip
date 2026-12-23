@@ -5,13 +5,71 @@ use std::io;
 
 use ::zip::CompressionMethod as ZipMethod;
 use ::zip::result::ZipError;
+use fastzip_entropy::ClassifierConfig;
 use fastzip_types::{CompressionMethod, FastZipError};
+
+use crate::common::default_worker_threads;
 
 pub use extract::{
     extract_file, extract_one_from_file, extract_one_from_reader, extract_reader, list_file,
     list_reader,
 };
-pub use pack::{ZipCompression, ZipPackOptions, pack_directory, pack_entries_to_writer};
+pub use pack::{pack_directory, pack_entries_to_writer};
+
+/// Compression policy for creating `.zip` archives.
+///
+/// [`ZipCompression::Auto`] is the default and uses only `Store` + SIMD `Deflate`
+/// (`zlib-rs`) so archives open natively in Windows 11 Explorer (`zipfldr.dll`).
+/// [`ZipCompression::Zstd`] writes ZIP method 93 (Zstandard), which requires a
+/// modern archiver and is not opened by Windows 11 Explorer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ZipCompression {
+    #[default]
+    Auto,
+    Store,
+    Deflate,
+    Zstd,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ZipPackOptions {
+    pub compression: ZipCompression,
+    pub compression_level: Option<i64>,
+    pub threads: usize,
+    pub entropy: ClassifierConfig,
+}
+
+impl Default for ZipPackOptions {
+    fn default() -> Self {
+        Self::compatible()
+    }
+}
+
+impl ZipPackOptions {
+    /// Returns the default Windows Explorer-compatible profile (`Store` + SIMD `Deflate`).
+    #[must_use]
+    pub fn compatible() -> Self {
+        Self {
+            compression: ZipCompression::Auto,
+            compression_level: None,
+            threads: default_worker_threads(),
+            entropy: ClassifierConfig::default(),
+        }
+    }
+
+    /// Enables opt-in Zstandard (ZIP method 93) with entropy-based `Store` routing.
+    ///
+    /// Archives produced with this option are not readable by Windows 11 Explorer (`zipfldr.dll`).
+    #[must_use]
+    pub fn with_zstd() -> Self {
+        Self {
+            compression: ZipCompression::Zstd,
+            compression_level: None,
+            threads: default_worker_threads(),
+            entropy: ClassifierConfig::default(),
+        }
+    }
+}
 
 pub(super) fn map_zip_error(err: ZipError) -> FastZipError {
     match err {
