@@ -8,16 +8,14 @@ use std::sync::{LazyLock, Mutex};
 
 use fastzip_types::{FastZipError, Result};
 use tracing::warn;
-use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HLOCAL, LocalFree};
+use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SUCCESS};
 use windows_sys::Win32::Security::Authorization::{
-    EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, NO_MULTIPLE_TRUSTEE, REVOKE_ACCESS,
-    SE_FILE_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN,
-    TRUSTEE_W,
+    EXPLICIT_ACCESS_W, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, SetEntriesInAclW, TRUSTEE_IS_SID,
+    TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::{
-    ACE_FLAGS, ACL, CreateWellKnownSid, DACL_SECURITY_INFORMATION, GetTokenInformation,
-    InitializeSecurityDescriptor, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
-    SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE,
+    ACL, CreateWellKnownSid, GetTokenInformation, InitializeSecurityDescriptor, NO_INHERITANCE,
+    PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE,
     SUB_CONTAINERS_AND_OBJECTS_INHERIT, SetSecurityDescriptorControl, SetSecurityDescriptorDacl,
     TOKEN_QUERY, TOKEN_USER, TokenUser, WinBuiltinAnyPackageSid,
 };
@@ -31,30 +29,28 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken}
 use super::appcontainer::AppContainerProfile;
 use super::{OwnedHandle, to_wide_null};
 
+mod dacl;
+use dacl::{
+    LocalMem, NamedDaclLock, apply_path_ace, dacl_grants_rights, modify_path_ace, read_path_dacl,
+};
+
 const EXEC_RIGHTS: u32 = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
 const WRITE_DIR_RIGHTS: u32 =
     FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE | FILE_DELETE_CHILD;
 
 static GRANTED_EXECUTABLES: LazyLock<Mutex<HashSet<PathBuf>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
-static DACL_MUTEX: Mutex<()> = Mutex::new(());
 
-struct LocalMem(HLOCAL);
-
-impl Drop for LocalMem {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: `self.0` was allocated by a Win32 security API requiring `LocalFree`.
-            unsafe {
-                LocalFree(self.0);
-            }
-        }
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AceEnsureOutcome {
+    AlreadyPresent,
+    Granted,
+    AccessDeniedIgnored,
 }
 
-/// Grants Read+Execute on `executable` to `ALL APPLICATION PACKAGES` (`S-1-15-2-1`) once
-/// so ephemeral per-session `AppContainer` profiles can launch the worker without mutating
-/// the binary DACL on every invocation.
+/// Ensures `ALL APPLICATION PACKAGES` (`S-1-15-2-1`) has Read+Execute on `executable`.
+/// Skips modifying the DACL when the ACE is already present (e.g. under `Program Files`)
+/// and degrades gracefully on `ERROR_ACCESS_DENIED` so `CreateProcessW` decides access.
 pub fn ensure_executable_ace(executable: &Path) -> Result<()> {
     let mut cache = GRANTED_EXECUTABLES
         .lock()
@@ -62,11 +58,47 @@ pub fn ensure_executable_ace(executable: &Path) -> Result<()> {
     if cache.contains(executable) {
         return Ok(());
     }
+    let outcome = ensure_executable_ace_uncached(executable)?;
+    if matches!(
+        outcome,
+        AceEnsureOutcome::AlreadyPresent | AceEnsureOutcome::Granted
+    ) {
+        cache.insert(executable.to_path_buf());
+    }
+    Ok(())
+}
+
+fn ensure_executable_ace_uncached(executable: &Path) -> Result<AceEnsureOutcome> {
+    ensure_executable_ace_with(executable, |wide, old_dacl, sid| {
+        apply_path_ace(wide, old_dacl, sid, EXEC_RIGHTS, NO_INHERITANCE, true)
+    })
+}
+
+fn ensure_executable_ace_with(
+    executable: &Path,
+    apply_fn: impl FnOnce(&mut [u16], *mut ACL, PSID) -> std::result::Result<(), u32>,
+) -> Result<AceEnsureOutcome> {
     let mut sid_buf = [0u8; SECURITY_MAX_SID_SIZE as usize];
     let sid = all_application_packages_sid(&mut sid_buf)?;
-    modify_path_ace(executable, sid, EXEC_RIGHTS, NO_INHERITANCE, true)?;
-    cache.insert(executable.to_path_buf());
-    Ok(())
+    let _dacl_lock = NamedDaclLock::acquire()?;
+    let mut wide = to_wide_null(executable.as_os_str());
+    let (old_dacl, _sd_guard) = read_path_dacl(wide.as_ptr())?;
+    if dacl_grants_rights(old_dacl, sid, EXEC_RIGHTS)? {
+        return Ok(AceEnsureOutcome::AlreadyPresent);
+    }
+    match apply_fn(&mut wide, old_dacl, sid) {
+        Ok(()) => Ok(AceEnsureOutcome::Granted),
+        Err(rc) if rc == ERROR_ACCESS_DENIED => {
+            warn!(
+                path = %executable.display(),
+                "cannot modify executable DACL (ERROR_ACCESS_DENIED); continuing worker launch"
+            );
+            Ok(AceEnsureOutcome::AccessDeniedIgnored)
+        }
+        Err(rc) => Err(FastZipError::Io(io::Error::from_raw_os_error(
+            rc.cast_signed(),
+        ))),
+    }
 }
 
 fn all_application_packages_sid(buf: &mut [u8; SECURITY_MAX_SID_SIZE as usize]) -> Result<PSID> {
@@ -125,85 +157,6 @@ impl Drop for TempAclGrant {
             );
         }
     }
-}
-
-fn modify_path_ace(
-    path: &Path,
-    sid: PSID,
-    rights: u32,
-    inheritance: ACE_FLAGS,
-    grant: bool,
-) -> Result<()> {
-    // Serialize DACL read-modify-write sequences so concurrent workers targeting the same
-    // directory do not clobber each other's ACEs.
-    let _dacl_lock = DACL_MUTEX
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut wide = to_wide_null(path.as_os_str());
-    let mut old_dacl: *mut ACL = null_mut();
-    let mut sd: PSECURITY_DESCRIPTOR = null_mut();
-
-    // SAFETY: `wide` is NUL-terminated; `sd` is freed via `LocalMem` below.
-    let rc = unsafe {
-        GetNamedSecurityInfoW(
-            wide.as_ptr(),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            null_mut(),
-            null_mut(),
-            &raw mut old_dacl,
-            null_mut(),
-            &raw mut sd,
-        )
-    };
-    if rc != ERROR_SUCCESS {
-        return Err(FastZipError::Io(io::Error::from_raw_os_error(
-            rc.cast_signed(),
-        )));
-    }
-    let _sd_guard = LocalMem(sd);
-
-    let ea = EXPLICIT_ACCESS_W {
-        grfAccessPermissions: rights,
-        grfAccessMode: if grant { GRANT_ACCESS } else { REVOKE_ACCESS },
-        grfInheritance: inheritance,
-        Trustee: TRUSTEE_W {
-            pMultipleTrustee: null_mut(),
-            MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
-            TrusteeForm: TRUSTEE_IS_SID,
-            TrusteeType: TRUSTEE_IS_UNKNOWN,
-            ptstrName: sid.cast(),
-        },
-    };
-
-    let mut new_dacl: *mut ACL = null_mut();
-    // SAFETY: `ea` points to a valid SID and `old_dacl` belongs to `sd` which stays live.
-    let acl_rc = unsafe { SetEntriesInAclW(1, &raw const ea, old_dacl, &raw mut new_dacl) };
-    if acl_rc != ERROR_SUCCESS {
-        return Err(FastZipError::Io(io::Error::from_raw_os_error(
-            acl_rc.cast_signed(),
-        )));
-    }
-    let _dacl_guard = LocalMem(new_dacl.cast());
-
-    // SAFETY: `wide` is NUL-terminated and `new_dacl` is a valid ACL owned by `_dacl_guard`.
-    let set_rc = unsafe {
-        SetNamedSecurityInfoW(
-            wide.as_mut_ptr(),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            null_mut(),
-            null_mut(),
-            new_dacl,
-            null_mut(),
-        )
-    };
-    if set_rc != ERROR_SUCCESS {
-        return Err(FastZipError::Io(io::Error::from_raw_os_error(
-            set_rc.cast_signed(),
-        )));
-    }
-    Ok(())
 }
 
 /// Creates a directory with a protected owner-only DACL (no inherited ACEs from parent).
@@ -283,4 +236,76 @@ pub fn create_owner_only_dir(path: &Path) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+    use std::fs;
+    use std::ptr::null;
+    use std::thread;
+
+    use tempfile::TempDir;
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::System::Threading::{CreateMutexW, INFINITE, WaitForSingleObject};
+
+    use super::*;
+
+    #[test]
+    fn ensure_executable_ace_handles_existing_ace_and_access_denied() {
+        let dir = TempDir::new().unwrap();
+        let worker = dir.path().join("worker.exe");
+        fs::write(&worker, b"stub").unwrap();
+
+        let denied = ensure_executable_ace_with(&worker, |_, _, _| Err(ERROR_ACCESS_DENIED))
+            .expect("ERROR_ACCESS_DENIED should degrade gracefully");
+        assert_eq!(denied, AceEnsureOutcome::AccessDeniedIgnored);
+
+        let granted = ensure_executable_ace_uncached(&worker).expect("grant ACE on temp file");
+        assert_eq!(granted, AceEnsureOutcome::Granted);
+
+        let present = ensure_executable_ace_with(&worker, |_, _, _| {
+            panic!("must not mutate DACL when ALL APPLICATION PACKAGES already has EXEC_RIGHTS");
+        })
+        .expect("check existing ACE");
+        assert_eq!(present, AceEnsureOutcome::AlreadyPresent);
+
+        let sys_bin = Path::new(r"C:\Windows\System32\cmd.exe");
+        if sys_bin.exists() {
+            assert_eq!(
+                ensure_executable_ace_uncached(sys_bin).expect("inspect protected system binary"),
+                AceEnsureOutcome::AlreadyPresent
+            );
+            ensure_executable_ace(sys_bin).expect("cache protected system binary");
+        }
+    }
+
+    #[test]
+    fn named_dacl_lock_recovers_from_abandoned_mutex() {
+        let name = format!(r"Local\FastZip.AclLockTest.{}", std::process::id());
+        let wide = to_wide_null(OsStr::new(&name));
+        // Keep a handle open in the main thread so the kernel mutex survives helper thread exit.
+        // SAFETY: `wide` is NUL-terminated for `CreateMutexW`.
+        let _keepalive = OwnedHandle::new(unsafe { CreateMutexW(null(), 0, wide.as_ptr()) })
+            .expect("create test mutex");
+
+        let helper_name = name.clone();
+        thread::spawn(move || {
+            let w = to_wide_null(OsStr::new(&helper_name));
+            // SAFETY: `w` is NUL-terminated for `CreateMutexW`.
+            let h = OwnedHandle::new(unsafe { CreateMutexW(null(), 0, w.as_ptr()) })
+                .expect("open test mutex in helper");
+            // SAFETY: `h` is a valid mutex handle owned by this thread.
+            let rc = unsafe { WaitForSingleObject(h.raw(), INFINITE) };
+            assert_eq!(rc, WAIT_OBJECT_0);
+            // Exit without calling ReleaseMutex to trigger WAIT_ABANDONED.
+        })
+        .join()
+        .expect("helper thread join");
+
+        let recovered = NamedDaclLock::acquire_named(&name).expect("recover abandoned mutex");
+        drop(recovered);
+        let reacquired = NamedDaclLock::acquire_named(&name).expect("reacquire after release");
+        drop(reacquired);
+    }
 }

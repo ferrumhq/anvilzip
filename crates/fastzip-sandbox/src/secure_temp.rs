@@ -156,6 +156,11 @@ impl SecureTempFile {
         &self.path
     }
 
+    #[must_use]
+    pub const fn is_shredded(&self) -> bool {
+        self.shredded
+    }
+
     /// Waits for an external viewer `child` process (and on Windows its entire Job Object
     /// process tree plus any single-instance handoff handle) to finish with the file using
     /// [`ViewerWatchOptions::default`], then overwrites the file with zeroes and deletes it.
@@ -163,7 +168,7 @@ impl SecureTempFile {
     /// # Errors
     ///
     /// Returns [`FastZipError::Io`] if waiting on `child` or shredding the file fails.
-    pub fn watch_and_shred(self, child: Child) -> Result<std::process::ExitStatus> {
+    pub fn watch_and_shred(&mut self, child: Child) -> Result<std::process::ExitStatus> {
         self.watch_and_shred_with_options(child, &ViewerWatchOptions::default())
     }
 
@@ -171,14 +176,16 @@ impl SecureTempFile {
     /// zeroes and deletes it once exclusive access is available.
     ///
     /// If waiting is cancelled or reaches `options.max_wait` while an external viewer still
-    /// holds the file open, this returns an error without destructively shredding the file.
+    /// holds the file open, this returns an error without shredding the file; the caller
+    /// retains ownership of [`SecureTempFile`] and can later call
+    /// [`SecureTempFile::shred_and_remove`] once the viewer closes it.
     ///
     /// # Errors
     ///
     /// Returns [`FastZipError::Io`] if waiting is interrupted/timed out, waiting on `child`
     /// fails, or shredding fails.
     pub fn watch_and_shred_with_options(
-        mut self,
+        &mut self,
         mut child: Child,
         options: &ViewerWatchOptions,
     ) -> Result<std::process::ExitStatus> {
@@ -221,11 +228,10 @@ impl SecureTempFile {
                 options.cancel.as_deref(),
             )
         {
-            self.shredded = true;
             warn!(
                 path = %self.path.display(),
                 error = %err,
-                "aborted viewer watch during handoff grace without shredding temp file"
+                "aborted viewer watch during handoff grace; file remains intact for caller"
             );
             return Err(FastZipError::Io(err));
         }
@@ -237,11 +243,10 @@ impl SecureTempFile {
             options.max_wait,
             options.cancel.as_deref(),
         ) {
-            self.shredded = true;
             warn!(
                 path = %self.path.display(),
                 error = %err,
-                "external viewer still holds temp file; skipping destructive shred"
+                "external viewer still holds temp file; leaving file intact for caller"
             );
             return Err(FastZipError::Io(err));
         }
@@ -265,8 +270,9 @@ impl SecureTempFile {
         if self.shredded {
             return Ok(());
         }
+        zeroize_and_remove_file(&self.path)?;
         self.shredded = true;
-        zeroize_and_remove_file(&self.path)
+        Ok(())
     }
 }
 
@@ -299,7 +305,16 @@ pub fn zeroize_and_remove_file(path: &Path) -> Result<()> {
     if meta.is_file() {
         let len = meta.len();
         if len > 0 {
-            let mut file = OpenOptions::new().write(true).open(path)?;
+            let mut opts = OpenOptions::new();
+            opts.write(true);
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                // Require exclusive access so an external viewer holding the file open
+                // fails with ERROR_SHARING_VIOLATION rather than having data overwritten.
+                opts.share_mode(0);
+            }
+            let mut file = opts.open(path)?;
             file.seek(SeekFrom::Start(0))?;
 
             let mut zeros = Zeroizing::new(vec![0u8; WIPE_CHUNK_SIZE]);
