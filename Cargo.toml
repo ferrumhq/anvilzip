@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/fastzip-types",
     "crates/fastzip-guard",
+    "crates/fastzip-entropy",
 ]
 
 [workspace.package]
