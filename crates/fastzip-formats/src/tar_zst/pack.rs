@@ -13,11 +13,9 @@ use crate::common::{
 };
 use crate::tar_zst::frame_writer::{FramedZstdWriter, PayloadTag, TaggingReader};
 use crate::tar_zst::toc::{
-    DEFAULT_FRAME_SIZE, TarZstToc, TocEntry, TocEntryKind, corrupt, write_toc_frame,
-    write_zstd_seek_table,
+    DEFAULT_FRAME_SIZE, MAX_FRAME_SIZE, TarZstToc, TocEntry, TocEntryKind, corrupt,
+    write_toc_frame, write_zstd_seek_table,
 };
-
-const MAX_FRAME_SIZE: usize = 128 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TarZstPackOptions {

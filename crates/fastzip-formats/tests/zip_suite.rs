@@ -80,6 +80,16 @@ fn compatible_profile_routes_incompressible_to_store_and_text_to_deflate() {
     assert_eq!(method_of("nested/doc.txt"), CompressionMethod::Deflate);
     assert_eq!(method_of("photo.jpg"), CompressionMethod::Store);
     assert_eq!(method_of("blob.bin"), CompressionMethod::Store);
+    for entry in &entries {
+        let mtime = entry
+            .modified_unix_secs
+            .expect("zip entry should populate modified_unix_secs");
+        assert!(
+            (315_532_800..=4_102_444_800).contains(&mtime),
+            "unexpected mtime {mtime} for {}",
+            entry.path
+        );
+    }
 
     let dest = dir.path().join("extracted");
     let ext = extract_file(&archive, &dest, ExtractionPolicy::default()).unwrap();
@@ -435,4 +445,21 @@ fn parallel_zip_streams_large_compressible_file_directly_in_order() {
     for (name, data, _) in fixtures {
         assert_eq!(fs::read(dest.join(name)).unwrap(), data);
     }
+}
+
+#[test]
+fn reads_exact_utc_modified_unix_secs_from_zip_entries() {
+    let mut buf = Cursor::new(Vec::new());
+    {
+        let mut w = zip::ZipWriter::new(&mut buf);
+        let dt = zip::DateTime::from_date_and_time(2024, 2, 29, 12, 34, 56).unwrap();
+        let opts = zip::write::SimpleFileOptions::default().last_modified_time(dt);
+        w.start_file("leap.txt", opts).unwrap();
+        w.write_all(b"leap year").unwrap();
+        w.finish().unwrap();
+    }
+
+    let entries = list_reader(Cursor::new(buf.get_ref())).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].modified_unix_secs, Some(1_709_210_096));
 }

@@ -5,6 +5,8 @@ use fastzip_types::{
 };
 
 pub const DEFAULT_FRAME_SIZE: usize = 4 * 1024 * 1024;
+const MAX_FRAME_SIZE_U32: u32 = 128 * 1024 * 1024;
+pub const MAX_FRAME_SIZE: usize = MAX_FRAME_SIZE_U32 as usize;
 pub const ZSTD_SEEK_TABLE_SKIPPABLE_MAGIC: u32 = 0x184D_2A5E;
 pub const ZSTD_SEEK_TABLE_FOOTER_MAGIC: u32 = 0x8F92_EAB1;
 pub const FASTZIP_TOC_SKIPPABLE_MAGIC: u32 = 0x184D_2A5F;
@@ -116,6 +118,7 @@ impl TarZstToc {
 
         let frame_count = cur.read_u32()? as usize;
         let mut frames = Vec::with_capacity(frame_count.min(MAX_PREALLOC_ITEMS));
+        let mut prev_comp_end = 0u64;
         let mut prev_decomp_end = 0u64;
         for _ in 0..frame_count {
             let compressed_offset = cur.read_u64()?;
@@ -123,6 +126,20 @@ impl TarZstToc {
             let decompressed_offset = cur.read_u64()?;
             let decompressed_size = cur.read_u32()?;
 
+            if compressed_size == 0 {
+                return Err(corrupt("empty compressed frame in tar.zst TOC"));
+            }
+            if decompressed_size == 0 || decompressed_size > MAX_FRAME_SIZE_U32 {
+                return Err(corrupt("invalid frame decompressed size in tar.zst TOC"));
+            }
+            if compressed_offset < prev_comp_end {
+                return Err(corrupt(
+                    "non-monotonic compressed frame offsets in tar.zst TOC",
+                ));
+            }
+            prev_comp_end = compressed_offset
+                .checked_add(u64::from(compressed_size))
+                .ok_or_else(|| corrupt("frame compressed offset overflow"))?;
             if decompressed_offset < prev_decomp_end {
                 return Err(corrupt("non-monotonic frame offsets in tar.zst TOC"));
             }
@@ -258,7 +275,8 @@ pub(crate) fn read_toc_from_reader<R: Read + Seek>(reader: &mut R) -> Result<Opt
         return Err(corrupt("tar.zst TOC frame length exceeds archive size"));
     }
 
-    reader.seek(SeekFrom::Start(file_len - total_frame_len))?;
+    let toc_start = file_len - total_frame_len;
+    reader.seek(SeekFrom::Start(toc_start))?;
     let mut header = [0u8; 8];
     reader.read_exact(&mut header)?;
     let magic = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
@@ -281,7 +299,18 @@ pub(crate) fn read_toc_from_reader<R: Read + Seek>(reader: &mut R) -> Result<Opt
         return Err(corrupt("decompressed tar.zst TOC size mismatch"));
     }
 
-    TarZstToc::decode(&raw).map(Some)
+    let toc = TarZstToc::decode(&raw)?;
+    for frame in &toc.frames {
+        let frame_end = frame
+            .compressed_offset
+            .checked_add(u64::from(frame.compressed_size))
+            .ok_or_else(|| corrupt("frame compressed offset overflow"))?;
+        if frame_end > toc_start {
+            return Err(corrupt("tar.zst TOC frame range extends past TOC start"));
+        }
+    }
+
+    Ok(Some(toc))
 }
 
 struct SliceCursor<'a> {

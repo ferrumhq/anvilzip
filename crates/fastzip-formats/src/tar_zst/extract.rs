@@ -1,9 +1,13 @@
+use std::cell::Cell;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::rc::Rc;
 
 use fastzip_guard::{ExtractionPolicy, GuardContext, extract_fastzip_error};
-use fastzip_types::{CompressionMethod, EntryMetadata, FastZipError, Result, SafeRelativePath};
+use fastzip_types::{
+    CompressionMethod, EntryMetadata, FastZipError, QuotaKind, Result, SafeRelativePath,
+};
 
 use crate::common::ExtractReport;
 use crate::tar_common::{
@@ -148,17 +152,26 @@ fn extract_one_via_toc<R: Read + Seek>(
         acc.saturating_add(u64::from(f.compressed_size))
     });
 
+    let policy = guard.policy().clone();
+    let max_total_remaining = policy
+        .max_total_bytes
+        .saturating_sub(guard.total_bytes_written());
     let mut guarded = guard.create_file(&meta)?;
     let mut cursor = entry.data_offset;
     let mut remaining = entry.uncompressed_size;
     let mut scratch = [0u8; 16 * 1024];
+    let compressed_read = Rc::new(Cell::new(0u64));
+    let mut total_decompressed = 0u64;
 
     for frame in covering_frames {
         if remaining == 0 {
             break;
         }
         reader.seek(SeekFrom::Start(frame.compressed_offset))?;
-        let bounded = reader.by_ref().take(u64::from(frame.compressed_size));
+        let bounded = CountingTakeReader {
+            inner: reader.by_ref().take(u64::from(frame.compressed_size)),
+            counter: Rc::clone(&compressed_read),
+        };
         let mut decoder = zstd::stream::read::Decoder::new(bounded)?;
 
         let mut to_skip = cursor
@@ -172,6 +185,13 @@ fn extract_one_via_toc<R: Read + Seek>(
             if n == 0 {
                 return Err(corrupt("unexpected EOF while skipping within zstd frame"));
             }
+            total_decompressed = total_decompressed.saturating_add(n as u64);
+            check_decode_quota(
+                &policy,
+                max_total_remaining,
+                total_decompressed,
+                compressed_read.get(),
+            )?;
             to_skip -= n as u64;
         }
 
@@ -189,6 +209,13 @@ fn extract_one_via_toc<R: Read + Seek>(
                     "unexpected EOF while reading entry from zstd frame",
                 ));
             }
+            total_decompressed = total_decompressed.saturating_add(n as u64);
+            check_decode_quota(
+                &policy,
+                max_total_remaining,
+                total_decompressed,
+                compressed_read.get(),
+            )?;
             guarded
                 .write_all(&scratch[..n])
                 .map_err(extract_fastzip_error)?;
@@ -228,4 +255,53 @@ fn find_covering_frames(
         last += 1;
     }
     Ok(&frames[first..last])
+}
+
+struct CountingTakeReader<R> {
+    inner: R,
+    counter: Rc<Cell<u64>>,
+}
+
+impl<R: Read> Read for CountingTakeReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.counter
+            .set(self.counter.get().saturating_add(n as u64));
+        Ok(n)
+    }
+}
+
+fn check_decode_quota(
+    policy: &ExtractionPolicy,
+    max_total_remaining: u64,
+    decompressed: u64,
+    compressed: u64,
+) -> Result<()> {
+    if decompressed > policy.max_entry_bytes {
+        return Err(FastZipError::QuotaExceeded {
+            kind: QuotaKind::EntryBytes,
+            limit: policy.max_entry_bytes,
+            observed: decompressed,
+        });
+    }
+    if decompressed > max_total_remaining {
+        return Err(FastZipError::QuotaExceeded {
+            kind: QuotaKind::TotalBytes,
+            limit: max_total_remaining,
+            observed: decompressed,
+        });
+    }
+    if let Some(max_ratio) = policy.max_compression_ratio
+        && decompressed >= policy.ratio_check_min_bytes
+    {
+        let ratio = decompressed / compressed.max(1);
+        if ratio > max_ratio {
+            return Err(FastZipError::QuotaExceeded {
+                kind: QuotaKind::CompressionRatio,
+                limit: max_ratio,
+                observed: ratio,
+            });
+        }
+    }
+    Ok(())
 }

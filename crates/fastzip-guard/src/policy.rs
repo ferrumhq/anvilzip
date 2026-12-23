@@ -125,6 +125,11 @@ impl GuardContext {
     }
 
     #[must_use]
+    pub const fn policy(&self) -> &ExtractionPolicy {
+        &self.policy
+    }
+
+    #[must_use]
     pub const fn total_bytes_written(&self) -> u64 {
         self.total_bytes_written
     }

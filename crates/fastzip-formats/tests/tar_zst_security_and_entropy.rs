@@ -1,9 +1,11 @@
 use std::fs;
 use std::io::{self, Cursor};
 
-use fastzip_formats::tar_zst::{TarZstPackOptions, extract_reader, pack_directory};
+use fastzip_formats::tar_zst::{
+    TarZstPackOptions, extract_one_from_reader, extract_reader, list_reader, pack_directory,
+};
 use fastzip_guard::{ExtractionPolicy, GuardContext};
-use fastzip_types::{FastZipError, QuotaKind};
+use fastzip_types::{FastZipError, QuotaKind, SafeRelativePath};
 use tempfile::TempDir;
 
 fn pseudo_random(seed: u64, len: usize) -> Vec<u8> {
@@ -229,4 +231,125 @@ fn adaptive_entropy_selects_fast_level_for_mixed_incompressible_frame() {
     let adaptive_frames = data_frames_slice(&adaptive_bytes).unwrap();
     assert_eq!(adaptive_frames, data_frames_slice(&fast_bytes).unwrap());
     assert_ne!(adaptive_frames, data_frames_slice(&high_bytes).unwrap());
+}
+
+fn craft_tar_zst_with_toc(
+    frame_data: &[u8],
+    frames: &[(u64, u32, u64, u32)],
+    entries: &[(&str, u64, u64)],
+) -> io::Result<Vec<u8>> {
+    let to_u32 = |n: usize| u32::try_from(n).map_err(|_| io::Error::other("length exceeds u32"));
+    let mut raw_toc = Vec::new();
+    raw_toc.extend_from_slice(&to_u32(frames.len())?.to_le_bytes());
+    for &(comp_off, comp_sz, decomp_off, decomp_sz) in frames {
+        raw_toc.extend_from_slice(&comp_off.to_le_bytes());
+        raw_toc.extend_from_slice(&comp_sz.to_le_bytes());
+        raw_toc.extend_from_slice(&decomp_off.to_le_bytes());
+        raw_toc.extend_from_slice(&decomp_sz.to_le_bytes());
+    }
+    raw_toc.extend_from_slice(&to_u32(entries.len())?.to_le_bytes());
+    for &(path, size, data_offset) in entries {
+        raw_toc.push(0u8);
+        raw_toc.push(0u8);
+        raw_toc.extend_from_slice(&to_u32(path.len())?.to_le_bytes());
+        raw_toc.extend_from_slice(path.as_bytes());
+        raw_toc.extend_from_slice(&size.to_le_bytes());
+        raw_toc.extend_from_slice(&data_offset.to_le_bytes());
+    }
+
+    let compressed_toc = zstd::bulk::compress(&raw_toc, 3)?;
+    let frame_payload_len = to_u32(compressed_toc.len() + 16)?;
+
+    let mut archive = frame_data.to_vec();
+    archive.extend_from_slice(&0x184D_2A5Fu32.to_le_bytes());
+    archive.extend_from_slice(&frame_payload_len.to_le_bytes());
+    archive.extend_from_slice(&compressed_toc);
+    archive.extend_from_slice(&to_u32(compressed_toc.len())?.to_le_bytes());
+    archive.extend_from_slice(&to_u32(raw_toc.len())?.to_le_bytes());
+    archive.extend_from_slice(b"FZTOC001");
+    Ok(archive)
+}
+
+#[test]
+fn extract_one_via_toc_enforces_quota_during_skip_and_removes_partial() {
+    let mut frame_raw = vec![0u8; 4 * 1024 * 1024];
+    frame_raw.extend_from_slice(b"tail_payload_123");
+    let compressed = zstd::bulk::compress(&frame_raw, 3).unwrap();
+    let archive = craft_tar_zst_with_toc(
+        &compressed,
+        &[(
+            0,
+            u32::try_from(compressed.len()).unwrap(),
+            0,
+            u32::try_from(frame_raw.len()).unwrap(),
+        )],
+        &[("sneaky.bin", 16, 4 * 1024 * 1024)],
+    )
+    .unwrap();
+    let target = SafeRelativePath::parse("sneaky.bin").unwrap();
+
+    let dir = TempDir::new().unwrap();
+    let ratio_dest = dir.path().join("ratio");
+    let ratio_policy = ExtractionPolicy {
+        max_entry_bytes: 16 * 1024 * 1024,
+        max_total_bytes: 16 * 1024 * 1024,
+        max_compression_ratio: Some(100),
+        ratio_check_min_bytes: 64 * 1024,
+        ..ExtractionPolicy::default()
+    };
+    let mut guard = GuardContext::new(&ratio_dest, ratio_policy).unwrap();
+    let err = extract_one_from_reader(Cursor::new(&archive), &target, &mut guard).unwrap_err();
+    assert!(matches!(
+        err,
+        FastZipError::QuotaExceeded {
+            kind: QuotaKind::CompressionRatio,
+            ..
+        }
+    ));
+    assert!(!ratio_dest.join("sneaky.bin").exists());
+
+    let size_dest = dir.path().join("size");
+    let size_policy = ExtractionPolicy {
+        max_entry_bytes: 128 * 1024,
+        max_total_bytes: 16 * 1024 * 1024,
+        max_compression_ratio: None,
+        ..ExtractionPolicy::default()
+    };
+    let mut guard2 = GuardContext::new(&size_dest, size_policy).unwrap();
+    let err2 = extract_one_from_reader(Cursor::new(&archive), &target, &mut guard2).unwrap_err();
+    assert!(matches!(
+        err2,
+        FastZipError::QuotaExceeded {
+            kind: QuotaKind::EntryBytes,
+            ..
+        }
+    ));
+    assert!(!size_dest.join("sneaky.bin").exists());
+}
+
+#[test]
+fn rejects_invalid_tar_zst_toc_frame_sizes_and_bounds() {
+    let compressed = zstd::bulk::compress(&[0u8; 64], 3).unwrap();
+    let comp_len = u32::try_from(compressed.len()).unwrap();
+
+    let zero_decomp = craft_tar_zst_with_toc(&compressed, &[(0, comp_len, 0, 0)], &[]).unwrap();
+    assert!(matches!(
+        list_reader(Cursor::new(&zero_decomp)),
+        Err(FastZipError::CorruptArchive { .. })
+    ));
+
+    let oversized =
+        craft_tar_zst_with_toc(&compressed, &[(0, comp_len, 0, 128 * 1024 * 1024 + 1)], &[])
+            .unwrap();
+    assert!(matches!(
+        list_reader(Cursor::new(&oversized)),
+        Err(FastZipError::CorruptArchive { .. })
+    ));
+
+    let overlaps_toc =
+        craft_tar_zst_with_toc(&compressed, &[(0, comp_len + 4, 0, 64)], &[]).unwrap();
+    assert!(matches!(
+        list_reader(Cursor::new(&overlaps_toc)),
+        Err(FastZipError::CorruptArchive { .. })
+    ));
 }
