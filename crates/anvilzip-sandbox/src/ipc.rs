@@ -29,6 +29,23 @@ pub struct SandboxPolicy {
     pub read_paths: Vec<PathBuf>,
     pub write_paths: Vec<PathBuf>,
     pub allow_network: bool,
+    #[serde(default)]
+    pub allow_degraded_sandbox: bool,
+}
+
+impl SandboxPolicy {
+    /// Resolves an unavailable OS sandbox mechanism according to `allow_degraded_sandbox`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AnvilZipError::SandboxUnavailable`] when `allow_degraded_sandbox` is `false`.
+    pub fn handle_unavailable(&self, reason: String) -> Result<Option<String>> {
+        if self.allow_degraded_sandbox {
+            Ok(Some(reason))
+        } else {
+            Err(AnvilZipError::SandboxUnavailable { reason })
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,6 +127,10 @@ pub struct SandboxStatus {
     pub low_integrity_active: bool,
     pub landlock_active: bool,
     pub seccomp_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landlock_detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seccomp_detail: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -396,5 +417,87 @@ mod tests {
         }
         let unmapped = AnvilZipError::Io(io::Error::new(K::BrokenPipe, "pipe closed"));
         assert!(matches!(roundtrip_error(&unmapped), AnvilZipError::Io(a) if a.kind() == K::Other));
+    }
+
+    #[test]
+    fn roundtrip_preserves_sandbox_unavailable() {
+        let reason =
+            "Landlock LSM unavailable (EOPNOTSUPP, errno 95: Operation not supported)".to_owned();
+        let err = AnvilZipError::SandboxUnavailable {
+            reason: reason.clone(),
+        };
+        match roundtrip_error(&err) {
+            AnvilZipError::SandboxUnavailable { reason: actual } => assert_eq!(actual, reason),
+            other => panic!("expected SandboxUnavailable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sandbox_policy_unavailable_fails_closed_unless_degraded_allowed() {
+        let strict = SandboxPolicy {
+            memory_limit_bytes: 0,
+            read_paths: Vec::new(),
+            write_paths: Vec::new(),
+            allow_network: false,
+            allow_degraded_sandbox: false,
+        };
+        let reason = "seccomp-bpf unavailable (EINVAL, errno 22: Invalid argument)".to_owned();
+        match strict.handle_unavailable(reason.clone()) {
+            Err(AnvilZipError::SandboxUnavailable { reason: actual }) => {
+                assert_eq!(actual, reason);
+            }
+            other => panic!("expected fail-closed SandboxUnavailable, got {other:?}"),
+        }
+
+        let degraded = SandboxPolicy {
+            allow_degraded_sandbox: true,
+            ..strict
+        };
+        assert_eq!(
+            degraded
+                .handle_unavailable(reason.clone())
+                .expect("degraded mode allows fallback"),
+            Some(reason)
+        );
+
+        let legacy_json =
+            r#"{"memory_limit_bytes":0,"read_paths":[],"write_paths":[],"allow_network":false}"#;
+        let parsed: SandboxPolicy =
+            serde_json::from_str(legacy_json).expect("deserialize legacy SandboxPolicy");
+        assert!(!parsed.allow_degraded_sandbox);
+    }
+
+    #[test]
+    fn sandbox_status_roundtrips_diagnostic_details() {
+        let minimal = SandboxStatus {
+            platform: "linux".to_owned(),
+            landlock_active: true,
+            seccomp_active: true,
+            ..SandboxStatus::default()
+        };
+        let minimal_json = serde_json::to_string(&minimal).expect("serialize minimal status");
+        assert!(!minimal_json.contains("landlock_detail"));
+        assert!(!minimal_json.contains("seccomp_detail"));
+
+        let degraded = SandboxStatus {
+            platform: "linux".to_owned(),
+            landlock_active: false,
+            seccomp_active: false,
+            landlock_detail: Some("Landlock LSM unavailable (ENOSYS, errno 38)".to_owned()),
+            seccomp_detail: Some("seccomp-bpf unavailable (EINVAL, errno 22)".to_owned()),
+            ..SandboxStatus::default()
+        };
+        let resp = WorkerResponse::SelfTest(SandboxSelfTestReport {
+            status: degraded.clone(),
+            ..SandboxSelfTestReport::default()
+        });
+        let mut buf = Vec::new();
+        write_frame(&mut buf, &resp).expect("serialize self-test response");
+        let mut cursor = Cursor::new(buf);
+        let decoded: WorkerResponse = read_frame(&mut cursor).expect("deserialize self-test");
+        match decoded {
+            WorkerResponse::SelfTest(report) => assert_eq!(report.status, degraded),
+            other => panic!("expected SelfTest response, got {other:?}"),
+        }
     }
 }

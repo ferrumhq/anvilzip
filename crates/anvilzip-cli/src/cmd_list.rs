@@ -21,6 +21,7 @@ pub fn run(args: &ListArgs) -> Result<()> {
     if let Some(mib) = args.memory_limit_mib {
         config.memory_limit_bytes = mib_to_bytes(mib, "--memory-limit-mib")?;
     }
+    config.allow_degraded_sandbox = args.allow_degraded_sandbox;
 
     let cancel = CancelHandle::new();
     install_broker_cancel(&cancel);

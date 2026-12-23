@@ -379,3 +379,51 @@ fn verify_security_plain_and_json_pass() {
     assert_eq!(parsed["passed"], serde_json::Value::Bool(true));
     assert!(parsed["checks"].as_array().is_some_and(|a| !a.is_empty()));
 }
+
+#[test]
+fn allow_degraded_sandbox_flag_accepted_by_list_unpack_and_extract_one() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    seed_sample_dir(&src);
+    let archive = dir.path().join("sample.zip");
+    let archive_s = archive.to_str().unwrap();
+
+    assert_ok(
+        &anvilzip(&["pack", archive_s, src.to_str().unwrap(), "--quiet"]),
+        "pack sample.zip",
+    );
+
+    let list_out = anvilzip(&["list", archive_s, "--allow-degraded-sandbox", "--json"]);
+    assert_ok(&list_out, "list --allow-degraded-sandbox");
+    let entries: Vec<EntryMetadata> = serde_json::from_slice(&list_out.stdout).unwrap();
+    assert!(entries.iter().any(|e| e.path.as_str() == "docs/readme.txt"));
+
+    let out_one = dir.path().join("out_one");
+    assert_ok(
+        &anvilzip(&[
+            "extract-one",
+            archive_s,
+            "docs/readme.txt",
+            "-o",
+            out_one.to_str().unwrap(),
+            "--allow-degraded-sandbox",
+            "--quiet",
+        ]),
+        "extract-one --allow-degraded-sandbox",
+    );
+    assert!(out_one.join("docs/readme.txt").is_file());
+
+    let out_all = dir.path().join("out_all");
+    assert_ok(
+        &anvilzip(&[
+            "unpack",
+            archive_s,
+            "-o",
+            out_all.to_str().unwrap(),
+            "--allow-degraded-sandbox",
+            "--quiet",
+        ]),
+        "unpack --allow-degraded-sandbox",
+    );
+    assert!(out_all.join("bin/random.bin").is_file());
+}

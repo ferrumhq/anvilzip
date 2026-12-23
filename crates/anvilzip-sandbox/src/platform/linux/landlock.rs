@@ -54,7 +54,7 @@ struct LandlockPathBeneathAttr {
     parent_fd: i32,
 }
 
-pub fn apply_landlock(policy: &SandboxPolicy) -> Result<bool> {
+pub fn apply_landlock(policy: &SandboxPolicy) -> Result<(bool, Option<String>)> {
     // SAFETY: Querying Landlock ABI version with NULL attr, size 0, and VERSION flag is
     // documented Linux Landlock UAPI behavior.
     let abi = unsafe {
@@ -67,9 +67,22 @@ pub fn apply_landlock(policy: &SandboxPolicy) -> Result<bool> {
     };
     if abi < 0 {
         let err = io::Error::last_os_error();
-        if matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EOPNOTSUPP)) {
-            warn!(error = %err, "Landlock LSM unavailable in running kernel");
-            return Ok(false);
+        if let Some(code) = err.raw_os_error()
+            && matches!(code, libc::ENOSYS | libc::EOPNOTSUPP)
+        {
+            let errno_name = if code == libc::ENOSYS {
+                "ENOSYS"
+            } else {
+                "EOPNOTSUPP"
+            };
+            let reason = format!("Landlock LSM unavailable ({errno_name}, errno {code}: {err})");
+            let detail = policy.handle_unavailable(reason)?;
+            warn!(
+                error = %err,
+                errno = code,
+                "Landlock LSM unavailable; continuing in degraded sandbox mode"
+            );
+            return Ok((false, detail));
         }
         return Err(AnvilZipError::Io(err));
     }
@@ -114,7 +127,7 @@ pub fn apply_landlock(policy: &SandboxPolicy) -> Result<bool> {
     if rc != 0 {
         return Err(AnvilZipError::Io(io::Error::last_os_error()));
     }
-    Ok(true)
+    Ok((true, None))
 }
 
 fn add_landlock_path_rule(

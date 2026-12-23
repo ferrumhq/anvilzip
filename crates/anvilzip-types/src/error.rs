@@ -56,6 +56,9 @@ pub enum AnvilZipError {
     #[error("invalid password for encrypted archive")]
     InvalidPassword,
 
+    #[error("OS sandbox unavailable: {reason}")]
+    SandboxUnavailable { reason: String },
+
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
 }

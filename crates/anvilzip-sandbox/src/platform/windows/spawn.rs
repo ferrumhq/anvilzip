@@ -185,6 +185,8 @@ pub fn spawn_sandboxed_worker(
             low_integrity_active: true,
             landlock_active: false,
             seccomp_active: false,
+            landlock_detail: None,
+            seccomp_detail: None,
         },
         inner: WindowsWorkerHandle {
             _job: job,

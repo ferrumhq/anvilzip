@@ -80,6 +80,9 @@ pub enum WorkerErrorKind {
     CorruptArchive,
     PasswordRequired,
     InvalidPassword,
+    SandboxUnavailable {
+        reason: String,
+    },
     Io {
         #[serde(default)]
         io_kind: IpcIoErrorKind,
@@ -121,6 +124,9 @@ impl WorkerErrorKind {
             AnvilZipError::CorruptArchive { .. } => Self::CorruptArchive,
             AnvilZipError::PasswordRequired => Self::PasswordRequired,
             AnvilZipError::InvalidPassword => Self::InvalidPassword,
+            AnvilZipError::SandboxUnavailable { reason } => Self::SandboxUnavailable {
+                reason: reason.clone(),
+            },
             AnvilZipError::Io(source) => Self::Io {
                 io_kind: IpcIoErrorKind::from(source.kind()),
             },
@@ -159,6 +165,7 @@ impl WorkerErrorKind {
             Self::CorruptArchive => AnvilZipError::CorruptArchive { context: message },
             Self::PasswordRequired => AnvilZipError::PasswordRequired,
             Self::InvalidPassword => AnvilZipError::InvalidPassword,
+            Self::SandboxUnavailable { reason } => AnvilZipError::SandboxUnavailable { reason },
             Self::Io { io_kind } => {
                 AnvilZipError::Io(io::Error::new(io::ErrorKind::from(io_kind), message))
             }

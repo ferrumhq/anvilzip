@@ -32,6 +32,7 @@ pub struct SandboxConfig {
     pub worker_args: Vec<String>,
     pub memory_limit_bytes: u64,
     pub max_list_entries: usize,
+    pub allow_degraded_sandbox: bool,
 }
 
 impl Default for SandboxConfig {
@@ -41,6 +42,7 @@ impl Default for SandboxConfig {
             worker_args: vec![WORKER_FLAG.to_owned()],
             memory_limit_bytes: DEFAULT_WORKER_MEMORY_LIMIT_BYTES,
             max_list_entries: MAX_IPC_LIST_ENTRIES,
+            allow_degraded_sandbox: false,
         }
     }
 }
@@ -102,6 +104,7 @@ impl Broker {
                 read_paths: vec![canonical_archive.clone()],
                 write_paths: Vec::new(),
                 allow_network: false,
+                allow_degraded_sandbox: self.config.allow_degraded_sandbox,
             },
             inherited_handles: Vec::new(),
             request: WorkerRequest::List {
@@ -276,6 +279,7 @@ impl Broker {
                 read_paths: vec![canonical_archive.clone()],
                 write_paths: vec![staging_path.clone()],
                 allow_network: false,
+                allow_degraded_sandbox: self.config.allow_degraded_sandbox,
             },
             inherited_handles: Vec::new(),
             request: WorkerRequest::Extract {
@@ -316,6 +320,7 @@ impl Broker {
                 read_paths: Vec::new(),
                 write_paths: Vec::new(),
                 allow_network: false,
+                allow_degraded_sandbox: true,
             },
             inherited_handles: Vec::new(),
             request: WorkerRequest::SelfTest {
@@ -351,6 +356,7 @@ impl Broker {
                 read_paths: Vec::new(),
                 write_paths: vec![canonical_dest.clone()],
                 allow_network: false,
+                allow_degraded_sandbox: true,
             },
             inherited_handles: Vec::new(),
             request: WorkerRequest::SelfTest {

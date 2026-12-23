@@ -99,15 +99,27 @@ fn evaluate_checks(
 
     #[cfg(target_os = "linux")]
     {
+        let landlock_detail = mechanism_check_detail(
+            status.landlock_active,
+            status.landlock_detail.as_deref(),
+            "Landlock LSM active",
+            "Landlock LSM inactive",
+        );
         checks.push(check(
             "linux.landlock",
             status.landlock_active,
-            "Landlock LSM active",
+            &landlock_detail,
         ));
+        let seccomp_detail = mechanism_check_detail(
+            status.seccomp_active,
+            status.seccomp_detail.as_deref(),
+            "seccomp-bpf filter active",
+            "seccomp-bpf filter inactive",
+        );
         checks.push(check(
             "linux.seccomp_bpf",
             status.seccomp_active,
-            "seccomp-bpf filter active",
+            &seccomp_detail,
         ));
     }
 
@@ -169,8 +181,14 @@ fn print_report(report: &VerifySecurityReport) {
         println!("  Restricted Token: {}", yes_no(s.restricted_token_active));
         println!("  Low Integrity:    {}", yes_no(s.low_integrity_active));
     } else if s.platform == "linux" {
-        println!("  Landlock LSM:     {}", yes_no(s.landlock_active));
-        println!("  seccomp-bpf:      {}", yes_no(s.seccomp_active));
+        println!(
+            "  Landlock LSM:     {}",
+            format_mechanism_line(s.landlock_active, s.landlock_detail.as_deref())
+        );
+        println!(
+            "  seccomp-bpf:      {}",
+            format_mechanism_line(s.seccomp_active, s.seccomp_detail.as_deref())
+        );
     }
 
     println!("\nChecks:");
@@ -181,6 +199,62 @@ fn print_report(report: &VerifySecurityReport) {
     println!("\nOverall: {}", if report.passed { "PASS" } else { "FAIL" });
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn mechanism_check_detail(
+    active: bool,
+    detail: Option<&str>,
+    active_label: &str,
+    inactive_label: &str,
+) -> String {
+    if active {
+        active_label.to_owned()
+    } else {
+        detail.unwrap_or(inactive_label).to_owned()
+    }
+}
+
+fn format_mechanism_line(active: bool, detail: Option<&str>) -> String {
+    match (active, detail) {
+        (true, _) => "active".to_owned(),
+        (false, Some(reason)) => format!("inactive ({reason})"),
+        (false, None) => "inactive".to_owned(),
+    }
+}
+
 const fn yes_no(active: bool) -> &'static str {
     if active { "active" } else { "inactive" }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mechanism_formatting_includes_diagnostic_detail_when_inactive() {
+        assert_eq!(format_mechanism_line(true, None), "active");
+        assert_eq!(format_mechanism_line(true, Some("ignored")), "active");
+        assert_eq!(format_mechanism_line(false, None), "inactive");
+        assert_eq!(
+            format_mechanism_line(false, Some("Landlock LSM unavailable (ENOSYS)")),
+            "inactive (Landlock LSM unavailable (ENOSYS))"
+        );
+
+        assert_eq!(
+            mechanism_check_detail(true, None, "Landlock LSM active", "Landlock LSM inactive"),
+            "Landlock LSM active"
+        );
+        assert_eq!(
+            mechanism_check_detail(
+                false,
+                Some("Landlock LSM unavailable (EOPNOTSUPP)"),
+                "Landlock LSM active",
+                "Landlock LSM inactive"
+            ),
+            "Landlock LSM unavailable (EOPNOTSUPP)"
+        );
+        assert_eq!(
+            mechanism_check_detail(false, None, "Landlock LSM active", "Landlock LSM inactive"),
+            "Landlock LSM inactive"
+        );
+    }
 }

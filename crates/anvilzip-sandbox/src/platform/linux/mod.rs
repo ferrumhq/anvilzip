@@ -124,6 +124,8 @@ pub fn spawn_sandboxed_worker(
             low_integrity_active: false,
             landlock_active: false,
             seccomp_active: false,
+            landlock_detail: None,
+            seccomp_detail: None,
         },
         inner: LinuxWorkerHandle { child: Some(child) },
     })
@@ -133,8 +135,8 @@ pub fn apply_worker_sandbox(policy: &SandboxPolicy) -> Result<SandboxStatus> {
     disable_core_dumps()?;
     apply_address_space_limit(policy.memory_limit_bytes)?;
     set_no_new_privs()?;
-    let landlock_active = landlock::apply_landlock(policy)?;
-    let seccomp_active = seccomp::apply_seccomp(policy)?;
+    let (landlock_active, landlock_detail) = landlock::apply_landlock(policy)?;
+    let (seccomp_active, seccomp_detail) = seccomp::apply_seccomp(policy)?;
 
     Ok(SandboxStatus {
         platform: "linux".to_owned(),
@@ -144,6 +146,8 @@ pub fn apply_worker_sandbox(policy: &SandboxPolicy) -> Result<SandboxStatus> {
         low_integrity_active: false,
         landlock_active,
         seccomp_active,
+        landlock_detail,
+        seccomp_detail,
     })
 }
 

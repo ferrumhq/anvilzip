@@ -154,6 +154,8 @@ pub fn apply_worker_sandbox(_policy: &SandboxPolicy) -> SandboxStatus {
         low_integrity_active,
         landlock_active: false,
         seccomp_active: false,
+        landlock_detail: None,
+        seccomp_detail: None,
     }
 }
 
