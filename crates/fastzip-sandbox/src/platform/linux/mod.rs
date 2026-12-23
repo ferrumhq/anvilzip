@@ -29,6 +29,19 @@ impl LinuxWorkerHandle {
         let status = child.wait()?;
         Ok(status.code().unwrap_or(-1))
     }
+
+    pub fn terminate_and_wait(mut self) -> Result<i32> {
+        let Some(mut child) = self.child.take() else {
+            return Ok(0);
+        };
+        if let Err(err) = child.kill()
+            && err.kind() != io::ErrorKind::InvalidInput
+        {
+            warn!(error = %err, "failed to terminate sandbox worker");
+        }
+        let status = child.wait()?;
+        Ok(status.code().unwrap_or(-1))
+    }
 }
 
 impl Drop for LinuxWorkerHandle {
