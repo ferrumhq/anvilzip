@@ -144,6 +144,8 @@ pub enum WorkerRequest {
         password: Option<String>,
         target: Option<SafeRelativePath>,
         source_motw_raw: Option<String>,
+        #[serde(default)]
+        report_progress: bool,
     },
     SelfTest {
         forbidden_path: Option<PathBuf>,
@@ -158,6 +160,7 @@ pub enum WorkerResponse {
         entries: Vec<EntryMetadata>,
         done: bool,
     },
+    Progress(ExtractSummary),
     Extracted(ExtractSummary),
     SelfTest(SandboxSelfTestReport),
     Error {
@@ -361,19 +364,27 @@ mod tests {
     }
 
     #[test]
-    fn roundtrip_preserves_io_error_kinds() {
-        let kinds = [
-            io::ErrorKind::NotFound,
-            io::ErrorKind::PermissionDenied,
-            io::ErrorKind::AlreadyExists,
-            io::ErrorKind::InvalidInput,
-            io::ErrorKind::InvalidData,
-            io::ErrorKind::TimedOut,
-            io::ErrorKind::Interrupted,
-            io::ErrorKind::UnexpectedEof,
-            io::ErrorKind::Other,
-        ];
-        for expected in kinds {
+    fn roundtrip_preserves_password_and_io_errors() {
+        use io::ErrorKind as K;
+        assert!(matches!(
+            roundtrip_error(&FastZipError::PasswordRequired),
+            FastZipError::PasswordRequired
+        ));
+        assert!(matches!(
+            roundtrip_error(&FastZipError::InvalidPassword),
+            FastZipError::InvalidPassword
+        ));
+        for expected in [
+            K::NotFound,
+            K::PermissionDenied,
+            K::AlreadyExists,
+            K::InvalidInput,
+            K::InvalidData,
+            K::TimedOut,
+            K::Interrupted,
+            K::UnexpectedEof,
+            K::Other,
+        ] {
             let err = FastZipError::Io(io::Error::new(expected, "worker io failure"));
             match roundtrip_error(&err) {
                 FastZipError::Io(actual) => {
@@ -383,10 +394,7 @@ mod tests {
                 other => panic!("expected Io({expected:?}), got {other:?}"),
             }
         }
-        let unmapped = FastZipError::Io(io::Error::new(io::ErrorKind::BrokenPipe, "pipe closed"));
-        match roundtrip_error(&unmapped) {
-            FastZipError::Io(actual) => assert_eq!(actual.kind(), io::ErrorKind::Other),
-            other => panic!("expected Io(Other), got {other:?}"),
-        }
+        let unmapped = FastZipError::Io(io::Error::new(K::BrokenPipe, "pipe closed"));
+        assert!(matches!(roundtrip_error(&unmapped), FastZipError::Io(a) if a.kind() == K::Other));
     }
 }

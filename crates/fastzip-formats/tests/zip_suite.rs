@@ -668,19 +668,18 @@ fn aes_encrypted_zip_extract_and_extract_one_with_password() {
     assert!(listed.iter().all(|e| e.encrypted));
 
     let no_pw_dest = dir.path().join("no_pw");
-    assert!(extract_file(&archive_path, &no_pw_dest, ExtractionPolicy::default()).is_err());
+    let pol = ExtractionPolicy::default();
+    assert!(matches!(
+        extract_file(&archive_path, &no_pw_dest, pol.clone()),
+        Err(FastZipError::PasswordRequired)
+    ));
     assert!(!no_pw_dest.join("docs/secret.txt").exists());
 
     let bad_pw_dest = dir.path().join("bad_pw");
-    assert!(
-        extract_file_with_password(
-            &archive_path,
-            Some("wrong-pass"),
-            &bad_pw_dest,
-            ExtractionPolicy::default(),
-        )
-        .is_err()
-    );
+    for bad in ["wrong-pass", ""] {
+        let err = extract_file_with_password(&archive_path, Some(bad), &bad_pw_dest, pol.clone());
+        assert!(matches!(err, Err(FastZipError::InvalidPassword)));
+    }
     assert!(!bad_pw_dest.join("docs/secret.txt").exists());
 
     let ok_dest = dir.path().join("ok_all");
@@ -688,7 +687,7 @@ fn aes_encrypted_zip_extract_and_extract_one_with_password() {
         &archive_path,
         Some("fastzip-aes-pass"),
         &ok_dest,
-        ExtractionPolicy::default(),
+        pol.clone(),
     )
     .unwrap();
     assert_eq!(report.files_extracted, 2);
@@ -697,26 +696,20 @@ fn aes_encrypted_zip_extract_and_extract_one_with_password() {
 
     let target = SafeRelativePath::parse("bin/key.bin").unwrap();
     let one_bad = dir.path().join("one_bad");
-    assert!(
+    assert!(matches!(
         extract_one_from_file_with_password(
             &archive_path,
             Some("wrong-pass"),
             &target,
             &one_bad,
-            ExtractionPolicy::default(),
-        )
-        .is_err()
-    );
-    assert!(
-        extract_one_from_file_with_password(
-            &archive_path,
-            None,
-            &target,
-            &one_bad,
-            ExtractionPolicy::default(),
-        )
-        .is_err()
-    );
+            pol.clone()
+        ),
+        Err(FastZipError::InvalidPassword)
+    ));
+    assert!(matches!(
+        extract_one_from_file_with_password(&archive_path, None, &target, &one_bad, pol),
+        Err(FastZipError::PasswordRequired)
+    ));
 
     let one_ok = dir.path().join("one_ok");
     let written = extract_one_from_file_with_password(

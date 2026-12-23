@@ -93,6 +93,7 @@ pub fn extract_reader_with_password<R: Read + Seek + Send + 'static>(
     password: Option<&str>,
     guard: &mut GuardContext,
 ) -> Result<ExtractReport> {
+    let has_password = password.is_some();
     let mut archive = open_archive(reader, password)?;
     let entries: Vec<EntryMetadata> = archive
         .entries()
@@ -101,7 +102,7 @@ pub fn extract_reader_with_password<R: Read + Seek + Send + 'static>(
 
     let mut report = ExtractReport::default();
     for (idx, meta) in entries.iter().enumerate() {
-        extract_member(&mut archive, idx, meta, guard, &mut report)?;
+        extract_member(&mut archive, idx, meta, has_password, guard, &mut report)?;
     }
     Ok(report)
 }
@@ -160,6 +161,7 @@ pub fn extract_one_from_reader_with_password<R: Read + Seek + Send + 'static>(
     target: &SafeRelativePath,
     guard: &mut GuardContext,
 ) -> Result<u64> {
+    let has_password = password.is_some();
     let mut archive = open_archive(reader, password)?;
     let mut matched = None;
     for (idx, member) in archive.entries().enumerate() {
@@ -178,7 +180,7 @@ pub fn extract_one_from_reader_with_password<R: Read + Seek + Send + 'static>(
     })?;
 
     let mut report = ExtractReport::default();
-    extract_member(&mut archive, idx, &meta, guard, &mut report)?;
+    extract_member(&mut archive, idx, &meta, has_password, guard, &mut report)?;
     Ok(report.bytes_written)
 }
 
@@ -218,11 +220,12 @@ fn open_archive<R: Read + Seek + Send + 'static>(
     reader: R,
     password: Option<&str>,
 ) -> Result<RarArchive> {
+    let has_password = password.is_some();
     let res = match password {
         Some(pw) if !pw.is_empty() => RarArchive::open_with_password(reader, pw),
         _ => RarArchive::open(reader),
     };
-    res.map_err(map_rar_error)
+    res.map_err(|err| map_rar_error(err, has_password))
 }
 
 fn member_to_metadata(member: &MemberInfo) -> Result<EntryMetadata> {
@@ -272,6 +275,7 @@ fn extract_member(
     archive: &mut RarArchive,
     idx: usize,
     meta: &EntryMetadata,
+    has_password: bool,
     guard: &mut GuardContext,
     report: &mut ExtractReport,
 ) -> Result<()> {
@@ -284,9 +288,9 @@ fn extract_member(
             let mut guarded = guard.create_file(meta)?;
             archive
                 .by_index(idx)
-                .map_err(map_rar_error)?
+                .map_err(|err| map_rar_error(err, has_password))?
                 .copy_to(&mut guarded)
-                .map_err(map_rar_error)?;
+                .map_err(|err| map_rar_error(err, has_password))?;
             let written = guarded.finish()?;
             report.files_extracted += 1;
             report.bytes_written = report.bytes_written.saturating_add(written);
@@ -309,9 +313,17 @@ fn extract_member(
     Ok(())
 }
 
-fn map_rar_error(err: RarError) -> FastZipError {
+fn map_rar_error(err: RarError, has_password: bool) -> FastZipError {
     match err {
         RarError::Io(io_err) => extract_fastzip_error(io_err),
+        RarError::EncryptedArchive | RarError::EncryptedMember { .. } => {
+            if has_password {
+                FastZipError::InvalidPassword
+            } else {
+                FastZipError::PasswordRequired
+            }
+        }
+        RarError::InvalidPassword | RarError::WrongPassword { .. } => FastZipError::InvalidPassword,
         err @ (RarError::UnsupportedFormat { .. }
         | RarError::UnsupportedCompression { .. }
         | RarError::UnsupportedEncryption { .. }

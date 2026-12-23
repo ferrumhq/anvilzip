@@ -80,6 +80,13 @@ pub struct WindowsWorkerHandle {
 }
 
 impl WindowsWorkerHandle {
+    #[allow(clippy::unnecessary_wraps)]
+    pub(crate) const fn killer(&self) -> Option<WorkerKiller> {
+        Some(WorkerKiller {
+            process: self.process.raw(),
+        })
+    }
+
     pub fn wait(self) -> Result<i32> {
         // SAFETY: `self.process` is a valid Win32 process handle owned by `self`.
         let wait_res = unsafe { WaitForSingleObject(self.process.raw(), INFINITE) };
@@ -106,6 +113,27 @@ impl WindowsWorkerHandle {
             }
         }
         self.wait()
+    }
+}
+
+pub(crate) struct WorkerKiller {
+    process: HANDLE,
+}
+
+// SAFETY: Win32 process handles are process-global kernel objects valid across threads,
+// and `CancelHandle` clears `WorkerKiller` before `WindowsWorkerHandle` closes the handle.
+unsafe impl Send for WorkerKiller {}
+
+impl WorkerKiller {
+    pub(crate) fn kill(&self) {
+        // SAFETY: `self.process` remains valid and unclosed while held under `CancelHandle`'s mutex.
+        let terminated = unsafe { TerminateProcess(self.process, 1) };
+        if terminated == 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(i32::try_from(ERROR_ACCESS_DENIED).unwrap_or(5)) {
+                warn!(error = %err, "TerminateProcess failed on cancelled sandbox worker");
+            }
+        }
     }
 }
 

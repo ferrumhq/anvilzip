@@ -1,13 +1,15 @@
 pub mod broker;
+pub mod cancel;
 pub mod ipc;
 pub mod platform;
 pub mod secure_temp;
 pub mod worker;
 
 pub use broker::{Broker, SandboxConfig};
+pub use cancel::CancelHandle;
 pub use ipc::{
-    ExtractionPolicyDto, SandboxSelfTestReport, SandboxStatus, WorkerErrorKind, WorkerRequest,
-    WorkerResponse,
+    ExtractSummary, ExtractionPolicyDto, SandboxSelfTestReport, SandboxStatus, WorkerErrorKind,
+    WorkerRequest, WorkerResponse,
 };
 pub use secure_temp::{SecureTempDir, SecureTempFile, ViewerWatchOptions};
 pub use worker::run_worker_stdio;

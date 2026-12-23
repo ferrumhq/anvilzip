@@ -50,6 +50,12 @@ pub enum FastZipError {
     #[error("corrupt archive: {context}")]
     CorruptArchive { context: String },
 
+    #[error("archive is encrypted and requires a password")]
+    PasswordRequired,
+
+    #[error("invalid password for encrypted archive")]
+    InvalidPassword,
+
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
 }

@@ -8,7 +8,8 @@ use sevenz_rust2::{Archive, BlockDecoder, Password};
 
 use crate::common::{ExtractReport, copy_to_guarded, skip_reader_with_quota};
 use crate::seven_z::{
-    block_packed_size, collect_metadata, default_threads, entry_metadata, map_7z_error,
+    block_packed_size, collect_metadata, default_threads, entry_metadata, map_7z_block_error,
+    map_7z_open_error, map_block_method, map_encrypted_decode_error,
 };
 
 const MAX_SYMLINK_TARGET_BYTES: u64 = 4096;
@@ -32,7 +33,8 @@ pub fn list_reader_with_password<R: Read + Seek>(
     password: Option<&str>,
 ) -> Result<Vec<EntryMetadata>> {
     let pw = to_password(password);
-    let archive = Archive::read(&mut reader, &pw).map_err(map_7z_error)?;
+    let archive = Archive::read(&mut reader, &pw)
+        .map_err(|err| map_7z_open_error(err, password.is_some()))?;
     collect_metadata(&archive)
 }
 
@@ -81,8 +83,10 @@ pub fn extract_reader_with_password<R: Read + Seek>(
     password: Option<&str>,
     guard: &mut GuardContext,
 ) -> Result<ExtractReport> {
+    let has_password = password.is_some();
     let pw = to_password(password);
-    let archive = Archive::read(&mut reader, &pw).map_err(map_7z_error)?;
+    let archive =
+        Archive::read(&mut reader, &pw).map_err(|err| map_7z_open_error(err, has_password))?;
     let metadata = collect_metadata(&archive)?;
     let threads = default_threads();
     let mut report = ExtractReport::default();
@@ -94,6 +98,7 @@ pub fn extract_reader_with_password<R: Read + Seek>(
     }
 
     for block_index in 0..archive.blocks.len() {
+        let (_, block_encrypted) = map_block_method(&archive.blocks[block_index]);
         let start = archive.stream_map.block_first_file_index[block_index];
         let mut file_idx = start;
         let mut callback_err: Option<FastZipError> = None;
@@ -109,7 +114,11 @@ pub fn extract_reader_with_password<R: Read + Seek>(
             if let Err(err) =
                 extract_streamed_entry(&metadata[current], entry_reader, guard, &mut report)
             {
-                callback_err = Some(err);
+                callback_err = Some(map_encrypted_decode_error(
+                    err,
+                    metadata[current].encrypted || block_encrypted,
+                    has_password,
+                ));
                 return Ok(false);
             }
             Ok(true)
@@ -118,7 +127,7 @@ pub fn extract_reader_with_password<R: Read + Seek>(
         if let Some(err) = callback_err {
             return Err(err);
         }
-        decode_res.map_err(map_7z_error)?;
+        decode_res.map_err(|err| map_7z_block_error(err, block_encrypted, has_password))?;
     }
 
     Ok(report)
@@ -179,36 +188,13 @@ pub fn extract_one_from_reader_with_password<R: Read + Seek>(
     target: &SafeRelativePath,
     guard: &mut GuardContext,
 ) -> Result<u64> {
+    let has_password = password.is_some();
     let pw = to_password(password);
-    let archive = Archive::read(&mut reader, &pw).map_err(map_7z_error)?;
+    let archive =
+        Archive::read(&mut reader, &pw).map_err(|err| map_7z_open_error(err, has_password))?;
 
     let policy = guard.policy().clone();
-    let base_entries_seen = guard.entries_seen();
-    let mut entries_scanned = 0u64;
-    let mut target_idx = None;
-    for (idx, entry) in archive.files.iter().enumerate() {
-        entries_scanned = entries_scanned.saturating_add(1);
-        let observed = base_entries_seen.saturating_add(entries_scanned);
-        if observed > policy.max_entries {
-            return Err(FastZipError::QuotaExceeded {
-                kind: QuotaKind::EntryCount,
-                limit: policy.max_entries,
-                observed,
-            });
-        }
-        if SafeRelativePath::parse(entry.name())? == *target {
-            target_idx = Some(idx);
-            break;
-        }
-    }
-
-    let target_idx = target_idx.ok_or_else(|| {
-        FastZipError::Io(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("entry `{target}` not found in 7z archive"),
-        ))
-    })?;
-
+    let target_idx = find_target_entry_index(&archive, target, guard.entries_seen(), &policy)?;
     let target_meta = entry_metadata(&archive, target_idx)?;
     let mut report = ExtractReport::default();
 
@@ -227,6 +213,7 @@ pub fn extract_one_from_reader_with_password<R: Read + Seek>(
             context: format!("7z entry `{target}` has stream flag without a block"),
         })?;
 
+    let (_, block_encrypted) = map_block_method(&archive.blocks[block_index]);
     let start = archive.stream_map.block_first_file_index[block_index];
     let mut file_idx = start;
     let mut callback_err: Option<FastZipError> = None;
@@ -250,7 +237,11 @@ pub fn extract_one_from_reader_with_password<R: Read + Seek>(
                     || block_compressed,
                 )
             {
-                callback_err = Some(err);
+                callback_err = Some(map_encrypted_decode_error(
+                    err,
+                    block_encrypted,
+                    has_password,
+                ));
                 return Ok(false);
             }
             return Ok(true);
@@ -271,7 +262,11 @@ pub fn extract_one_from_reader_with_password<R: Read + Seek>(
             }
             if let Err(err) = extract_streamed_entry(&target_meta, entry_reader, guard, &mut report)
             {
-                callback_err = Some(err);
+                callback_err = Some(map_encrypted_decode_error(
+                    err,
+                    target_meta.encrypted || block_encrypted,
+                    has_password,
+                ));
             }
             return Ok(false);
         }
@@ -282,8 +277,35 @@ pub fn extract_one_from_reader_with_password<R: Read + Seek>(
     if let Some(err) = callback_err {
         return Err(err);
     }
-    decode_res.map_err(map_7z_error)?;
+    decode_res.map_err(|err| map_7z_block_error(err, block_encrypted, has_password))?;
     Ok(report.bytes_written)
+}
+
+fn find_target_entry_index(
+    archive: &Archive,
+    target: &SafeRelativePath,
+    base_entries_seen: u64,
+    policy: &ExtractionPolicy,
+) -> Result<usize> {
+    let mut entries_scanned = 0u64;
+    for (idx, entry) in archive.files.iter().enumerate() {
+        entries_scanned = entries_scanned.saturating_add(1);
+        let observed = base_entries_seen.saturating_add(entries_scanned);
+        if observed > policy.max_entries {
+            return Err(FastZipError::QuotaExceeded {
+                kind: QuotaKind::EntryCount,
+                limit: policy.max_entries,
+                observed,
+            });
+        }
+        if SafeRelativePath::parse(entry.name())? == *target {
+            return Ok(idx);
+        }
+    }
+    Err(FastZipError::Io(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("entry `{target}` not found in 7z archive"),
+    )))
 }
 
 /// Extracts a single entry matching `target` from a `.7z` file on disk, inheriting

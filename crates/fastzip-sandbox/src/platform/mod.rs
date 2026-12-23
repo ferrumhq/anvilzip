@@ -19,6 +19,10 @@ pub struct SpawnedWorker {
 }
 
 impl SpawnedWorker {
+    pub(crate) fn killer(&self) -> Option<WorkerKiller> {
+        self.inner.killer()
+    }
+
     /// Waits for the sandboxed worker process to terminate and returns its exit code.
     ///
     /// # Errors
@@ -97,15 +101,31 @@ pub fn apply_worker_sandbox(policy: &SandboxPolicy) -> Result<SandboxStatus> {
 
 #[cfg(windows)]
 type PlatformWorker = windows::WindowsWorkerHandle;
+#[cfg(windows)]
+pub(crate) use windows::WorkerKiller;
 
 #[cfg(target_os = "linux")]
 type PlatformWorker = linux::LinuxWorkerHandle;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::WorkerKiller;
 
 #[cfg(not(any(windows, target_os = "linux")))]
 struct PlatformWorker;
 
 #[cfg(not(any(windows, target_os = "linux")))]
+pub(crate) struct WorkerKiller;
+
+#[cfg(not(any(windows, target_os = "linux")))]
+impl WorkerKiller {
+    pub(crate) fn kill(&self) {}
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 impl PlatformWorker {
+    fn killer(&self) -> Option<WorkerKiller> {
+        None
+    }
+
     fn wait(self) -> Result<i32> {
         Ok(0)
     }

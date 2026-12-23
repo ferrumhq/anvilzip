@@ -78,6 +78,8 @@ pub enum WorkerErrorKind {
     },
     UnsupportedFormat,
     CorruptArchive,
+    PasswordRequired,
+    InvalidPassword,
     Io {
         #[serde(default)]
         io_kind: IpcIoErrorKind,
@@ -117,6 +119,8 @@ impl WorkerErrorKind {
             },
             FastZipError::UnsupportedFormat(_) => Self::UnsupportedFormat,
             FastZipError::CorruptArchive { .. } => Self::CorruptArchive,
+            FastZipError::PasswordRequired => Self::PasswordRequired,
+            FastZipError::InvalidPassword => Self::InvalidPassword,
             FastZipError::Io(source) => Self::Io {
                 io_kind: IpcIoErrorKind::from(source.kind()),
             },
@@ -153,6 +157,8 @@ impl WorkerErrorKind {
             },
             Self::UnsupportedFormat => FastZipError::UnsupportedFormat(message),
             Self::CorruptArchive => FastZipError::CorruptArchive { context: message },
+            Self::PasswordRequired => FastZipError::PasswordRequired,
+            Self::InvalidPassword => FastZipError::InvalidPassword,
             Self::Io { io_kind } => {
                 FastZipError::Io(io::Error::new(io::ErrorKind::from(io_kind), message))
             }
