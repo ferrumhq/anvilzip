@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 pub mod common;
+#[cfg(feature = "rar")]
+pub mod rar;
 pub mod seven_z;
 mod tar_common;
 pub mod tar_gz;

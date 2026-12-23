@@ -8,6 +8,10 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[features]
+default = []
+rar = ["fastzip-formats/rar"]
+
 [dependencies]
 fastzip-formats.workspace = true
 fastzip-guard.workspace = true

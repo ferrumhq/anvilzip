@@ -21,6 +21,7 @@ FastZip is an open-source, security-first archiver written in Rust for Windows a
   - **`.7z`:** Chunked solid `LZMA2` blocks (16 MiB default, grouped by extension) with `Copy`/`Store` routing for incompressible data and optional AES-256 encryption.
   - **`.tar.zst`:** Single-pass parallel framed Zstandard (4 MiB frames) with per-payload entropy classification, RFC 8878 skippable seek table, and trailing `FZTOC001` index for O(1) listing and single-file extraction while staying readable by standard `tar --zstd`.
   - **`.tar.gz` / `.tar.xz`:** Streaming list, full extraction, and single-file extraction guarded by `fastzip-guard`.
+  - **`.rar` (opt-in read-only):** Disabled by default so the default build remains strictly `MIT OR Apache-2.0`. Enabling the `rar` Cargo feature adds read-only `.rar` listing and sandboxed extraction via `unrar-rs` under UnRAR license terms (no RAR creation or compression).
 
 ## Workspace Layout
 
@@ -29,7 +30,7 @@ FastZip is an open-source, security-first archiver written in Rust for Windows a
 | `crates/fastzip-types` | Shared error types (`FastZipError`), archive/entry metadata, and `SafeRelativePath` validation. |
 | `crates/fastzip-guard` | Extraction policy enforcement: symlink/hardlink blocking, root-containment checks, streaming zip-bomb quotas, and Windows Mark-of-the-Web (`Zone.Identifier`) propagation. |
 | `crates/fastzip-entropy` | 16 KiB magic-byte and Shannon entropy classifier for adaptive `Store` vs `Compress` routing. |
-| `crates/fastzip-formats` | Format engines for `.zip`, `.7z`, seekable `.tar.zst`, `.tar.gz`, and `.tar.xz`, integrated with `fastzip-guard` and `fastzip-entropy`. |
+| `crates/fastzip-formats` | Format engines for `.zip`, `.7z`, seekable `.tar.zst`, `.tar.gz`, `.tar.xz`, and opt-in read-only `.rar` (`rar` feature), integrated with `fastzip-guard` and `fastzip-entropy`. |
 | `crates/fastzip-sandbox` | Broker/Worker OS sandbox runtime (`fastzip-worker` binary), Windows `AppContainer`/`JobObject` and Linux `Landlock`/`seccomp-bpf` isolation, and zeroizing `SecureTemp`. |
 
 ## Platform Support
@@ -58,3 +59,5 @@ Dual-licensed under either of:
 - MIT License ([LICENSE-MIT](LICENSE-MIT))
 
 at your option.
+
+When built with the optional `rar` Cargo feature (`--features rar` / `--all-features`), read-only RAR decompression is subject to the UnRAR license restriction prohibiting use of UnRAR code to create RAR-compatible archivers or re-create the proprietary RAR compression algorithm. Default builds do not include `unrar-rs`.
