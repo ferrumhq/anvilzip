@@ -1,24 +1,46 @@
 # FastZip
 
-FastZip is an open-source, security-first archiver written in Rust, focused on fast, standards-compatible `.zip`, `.7z`, and seekable `.tar.zst` archives.
+FastZip is an open-source, security-first archiver written in Rust for Windows and Linux, focused on standards-compatible `.zip`, `.7z`, seekable `.tar.zst`, and `.tar.gz`/`.tar.xz` archives.
 
-> **Status:** Early active development. Core crates are being built incrementally in modular PRs.
+> **Status:** Active core development. Library crates and the OS-sandboxed worker runtime are built incrementally; CLI and GUI frontends are not yet published.
 
 ## Architecture Principles
 
-- **Memory-safe core:** Container parsing, validation, and policy crates enforce `#![forbid(unsafe_code)]` and zero panics in library code.
-- **Defense-in-depth security:** Deterministic path validation (`SafeRelativePath`), symlink/hardlink escape prevention, streaming decompression quotas, Windows Mark-of-the-Web (`Zone.Identifier`) propagation, and OS-level process sandboxing for untrusted archive workers.
-- **Standards compatibility first:**
-  - `.zip` defaults to `Store` + `Deflate` for full compatibility with Windows Explorer (`zipfldr.dll`).
-  - `.7z` uses chunked solid blocks with automatic `Copy`/`Store` routing for incompressible data.
-  - `.tar.zst` uses single-pass seekable Zstandard frames (RFC 8878) that remain readable by standard `tar --zstd`.
+- **Memory-safe core:** All parsing, validation, entropy, and format crates enforce `#![forbid(unsafe_code)]`, typed `Result<T, FastZipError>` returns, and zero panics in library code. `unsafe` is restricted strictly to OS sandboxing FFI calls inside `fastzip-sandbox`.
+- **Two-process privilege separation:** Untrusted archives are never parsed or extracted in the host process. `fastzip-sandbox` spawns an isolated `fastzip-worker` process per operation over length-prefixed JSON IPC:
+  - **Windows:** `AppContainer` with zero capabilities, `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` limiting inherited handles to IPC pipes and a read-only archive `HANDLE`, `JobObject` memory/process limits, and RAII-scoped ACL grants on the target directory.
+  - **Linux:** `Landlock` filesystem restriction, `seccomp-bpf` syscall filtering (blocking network sockets, child exec, and `io_uring`), `PR_SET_NO_NEW_PRIVS`, and `RLIMIT_AS` memory bounds.
+- **Defense-in-depth extraction guards:**
+  - Every archive entry path is validated through `SafeRelativePath` before touching the filesystem (rejecting absolute/UNC/drive paths, `..` traversal, Windows reserved device names, NTFS ADS streams, control characters, and Unicode bidi/padding spoofing).
+  - Symlinks and hardlinks are blocked by default.
+  - Streaming decompression quotas (`QuotaReader` / `QuotaWriter`) count actual bytes written and abort zip-bombs (byte limits, entry count limits, and abnormal compression ratios) with automatic partial-file cleanup.
+  - On Windows, Mark-of-the-Web (`Zone.Identifier`) is inherited onto extracted files (including nested archives); failing to apply MoTW to a dangerous extension aborts extraction and deletes the file.
+  - Temporary files opened for inspection (`SecureTemp`) use owner-only permissions, OS child-process tracking, and zeroization (`zeroize`) before deletion.
+- **Standards compatibility and adaptive compression:**
+  - **`.zip`:** Defaults to `Store` + parallel SIMD `Deflate` (`zlib-rs`) for full compatibility with Windows 11 Explorer (`zipfldr.dll`). Zstandard (ZIP method 93) is opt-in only.
+  - **`.7z`:** Chunked solid `LZMA2` blocks (16 MiB default, grouped by extension) with `Copy`/`Store` routing for incompressible data and optional AES-256 encryption.
+  - **`.tar.zst`:** Single-pass parallel framed Zstandard (4 MiB frames) with per-payload entropy classification, RFC 8878 skippable seek table, and trailing `FZTOC001` index for O(1) listing and single-file extraction while staying readable by standard `tar --zstd`.
+  - **`.tar.gz` / `.tar.xz`:** Streaming list, full extraction, and single-file extraction guarded by `fastzip-guard`.
 
 ## Workspace Layout
 
-- `crates/fastzip-types` — Shared error types, archive metadata types, and `SafeRelativePath` validation.
-- `crates/fastzip-guard` — Extraction security guards: symlink/hardlink blocking, root-escape checks, streaming zip-bomb quotas, and Windows Mark-of-the-Web (`Zone.Identifier`) propagation.
-- `crates/fastzip-entropy` — Fast 16 KiB magic-byte and Shannon entropy classifier for adaptive `Store` vs `Compress` routing.
-- `crates/fastzip-formats` — Archive format engines (`.zip` with `Store` + `zlib-rs` SIMD `Deflate` default and opt-in `Zstd`, and single-pass seekable `.tar.zst` with RFC 8878 skippable TOC) integrated with `fastzip-guard` and `fastzip-entropy`.
+| Crate | Role |
+| --- | --- |
+| `crates/fastzip-types` | Shared error types (`FastZipError`), archive/entry metadata, and `SafeRelativePath` validation. |
+| `crates/fastzip-guard` | Extraction policy enforcement: symlink/hardlink blocking, root-containment checks, streaming zip-bomb quotas, and Windows Mark-of-the-Web (`Zone.Identifier`) propagation. |
+| `crates/fastzip-entropy` | 16 KiB magic-byte and Shannon entropy classifier for adaptive `Store` vs `Compress` routing. |
+| `crates/fastzip-formats` | Format engines for `.zip`, `.7z`, seekable `.tar.zst`, `.tar.gz`, and `.tar.xz`, integrated with `fastzip-guard` and `fastzip-entropy`. |
+| `crates/fastzip-sandbox` | Broker/Worker OS sandbox runtime (`fastzip-worker` binary), Windows `AppContainer`/`JobObject` and Linux `Landlock`/`seccomp-bpf` isolation, and zeroizing `SecureTemp`. |
+
+## Platform Support
+
+- **Tier 1 (CI-verified):** Windows (`windows-latest`) and Linux (`ubuntu-latest`).
+
+## Threat Model Boundaries
+
+- OS sandboxing mitigates parser bugs and malicious archive content by confining the worker to the read-only archive handle and the target extraction directory with no network or subprocess access.
+- On non-NTFS Windows volumes where `Zone.Identifier` ADS is unsupported, safe file types log a warning while dangerous executable/script extensions are blocked and removed.
+- Protecting against compromised host OS kernels or physical memory inspection outside the process model is out of scope.
 
 ## Development Checks
 
