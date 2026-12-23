@@ -4,10 +4,12 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use anvilzip_formats::zip::{ZipPackOptions, pack_directory as pack_zip};
-use anvilzip_guard::{ConflictPolicy, ExtractionPolicy};
+use anvilzip_formats::zip::{
+    ZipPackOptions, extract_file as extract_zip_file, pack_directory as pack_zip,
+};
+use anvilzip_guard::{ConflictPolicy, DiskReservePolicy, ExtractionPolicy};
 use anvilzip_sandbox::{Broker, SandboxConfig};
-use anvilzip_types::{AnvilZipError, ArchiveFormat, SafeRelativePath};
+use anvilzip_types::{AnvilZipError, ArchiveFormat, QuotaKind, SafeRelativePath};
 use tempfile::TempDir;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod as ZipMethod, ZipWriter};
@@ -210,7 +212,7 @@ fn broker_extract_failure_cleans_up_staging_dir_completely() {
     fs::write(&untouched, b"must-remain-untouched").unwrap();
 
     let strict_policy = ExtractionPolicy {
-        max_total_bytes: 4096,
+        max_total_bytes: Some(4096),
         ..ExtractionPolicy::default()
     };
     let err = test_broker()
@@ -403,4 +405,97 @@ fn broker_extract_duplicate_entry_in_single_zip_respects_conflict_policy() {
         b"other-content"
     );
     assert!(!has_staging_leftover(&overwrite_dest));
+}
+
+#[test]
+fn global_ratio_blocks_multi_small_entry_zip_bomb_directly_and_in_sandbox() {
+    let dir = TempDir::new().unwrap();
+    let archive = dir.path().join("many_small_zeros.zip");
+    {
+        let mut zw = ZipWriter::new(fs::File::create(&archive).unwrap());
+        let opts = SimpleFileOptions::default().compression_method(ZipMethod::Deflated);
+        let zeros = vec![0u8; 512 * 1024];
+        // 40 entries * 512 KiB = 20 MiB (> 16 MiB global threshold), each < 1 MiB per-entry threshold.
+        for i in 0..40 {
+            zw.start_file(format!("zero_{i:02}.bin"), opts).unwrap();
+            zw.write_all(&zeros).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+
+    // Direct extraction via GuardContext::for_archive.
+    let direct_dest = dir.path().join("direct_dest");
+    let direct_err =
+        extract_zip_file(&archive, &direct_dest, ExtractionPolicy::default()).unwrap_err();
+    assert!(
+        matches!(
+            direct_err,
+            AnvilZipError::QuotaExceeded {
+                kind: QuotaKind::CompressionRatio,
+                limit: 200,
+                ..
+            }
+        ),
+        "expected CompressionRatio from direct extract_file, got {direct_err:?}"
+    );
+
+    // Sandboxed extraction via Broker -> worker.
+    let broker_dest = dir.path().join("broker_dest");
+    let broker_err = test_broker()
+        .extract(
+            &archive,
+            ArchiveFormat::Zip,
+            &broker_dest,
+            &ExtractionPolicy::default(),
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            broker_err,
+            AnvilZipError::QuotaExceeded {
+                kind: QuotaKind::CompressionRatio,
+                limit: 200,
+                ..
+            }
+        ),
+        "expected CompressionRatio from broker extract, got {broker_err:?}"
+    );
+    assert!(!has_staging_leftover(&broker_dest));
+}
+
+#[test]
+fn broker_enforces_disk_space_reserve_inside_sandbox_and_cleans_staging() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("hello.txt"), b"reserve-check-payload").unwrap();
+
+    let archive = dir.path().join("reserve.zip");
+    pack_zip(&src, &archive, &ZipPackOptions::default()).unwrap();
+
+    let dest_root = dir.path().join("dest");
+    let impossible_reserve = u64::MAX / 2;
+    let policy = ExtractionPolicy {
+        disk_reserve: DiskReservePolicy::FixedBytes(impossible_reserve),
+        ..ExtractionPolicy::default()
+    };
+
+    let err = test_broker()
+        .extract(&archive, ArchiveFormat::Zip, &dest_root, &policy, None)
+        .unwrap_err();
+    match err {
+        AnvilZipError::QuotaExceeded {
+            kind: QuotaKind::DiskSpaceReserve,
+            limit,
+            observed,
+        } => {
+            assert_eq!(limit, impossible_reserve);
+            assert!(observed > 0, "expected real volume free space > 0");
+            assert!(observed < limit);
+        }
+        other => panic!("expected QuotaExceeded(DiskSpaceReserve), got {other:?}"),
+    }
+    assert!(!dest_root.join("hello.txt").exists());
+    assert!(!has_staging_leftover(&dest_root));
 }

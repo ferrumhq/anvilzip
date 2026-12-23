@@ -16,7 +16,7 @@ use crate::ipc::{
     ExtractSummary, ExtractionPolicyDto, SandboxSelfTestReport, SandboxStatus, WorkerEnvelope,
     WorkerRequest, WorkerResponse, read_frame, write_entries_chunks, write_frame,
 };
-use crate::platform::apply_worker_sandbox;
+use crate::platform::{apply_worker_sandbox, query_volume_space};
 
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -78,6 +78,7 @@ fn dispatch_request(
             password,
             target,
             source_motw_raw,
+            min_free_bytes,
             report_progress,
         } => {
             let response = match handle_extract(
@@ -89,6 +90,7 @@ fn dispatch_request(
                 password.as_deref(),
                 target.as_ref(),
                 source_motw_raw,
+                min_free_bytes,
                 report_progress,
             ) {
                 Ok(summary) => WorkerResponse::Extracted(summary),
@@ -153,11 +155,22 @@ fn handle_extract(
     password: Option<&str>,
     target: Option<&SafeRelativePath>,
     source_motw_raw: Option<String>,
+    min_free_bytes: Option<u64>,
     report_progress: bool,
 ) -> Result<ExtractSummary> {
     let policy = ExtractionPolicy::from(policy_dto);
     let motw = source_motw_raw.and_then(MotwTag::from_raw);
-    let mut guard = GuardContext::new(dest_root, policy)?.with_motw(motw);
+    let file = open_archive_file(archive_path, inherited_handles)?;
+    let archive_bytes = file.metadata()?.len();
+    let mut guard = GuardContext::new(dest_root, policy)?
+        .with_motw(motw)
+        .with_archive_size(Some(archive_bytes));
+    if let Some(min_free) = min_free_bytes {
+        let probe_root = dest_root.to_path_buf();
+        guard = guard.with_free_space_check(min_free, move || {
+            query_volume_space(&probe_root).map(|s| s.available_bytes)
+        });
+    }
     if report_progress {
         let mut last_emit = Instant::now()
             .checked_sub(PROGRESS_EMIT_INTERVAL)
@@ -179,7 +192,6 @@ fn handle_extract(
             }
         });
     }
-    let file = open_archive_file(archive_path, inherited_handles)?;
 
     if let Some(target_path) = target {
         let bytes_written = match format {

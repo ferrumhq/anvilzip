@@ -135,28 +135,44 @@ pub fn copy_to_guarded<R: Read>(reader: &mut R, mut guarded: GuardedFile<'_>) ->
 
 pub(crate) fn check_decompressed_quota(
     policy: &ExtractionPolicy,
+    archive_bytes: Option<u64>,
     base_total_bytes: u64,
-    max_total_remaining: u64,
+    max_total_remaining: Option<u64>,
     decompressed: u64,
     compressed: u64,
 ) -> Result<()> {
-    if decompressed > max_total_remaining {
+    if let (Some(limit), Some(remaining)) = (policy.max_total_bytes, max_total_remaining)
+        && decompressed > remaining
+    {
         return Err(AnvilZipError::QuotaExceeded {
             kind: QuotaKind::TotalBytes,
-            limit: policy.max_total_bytes,
+            limit,
             observed: base_total_bytes.saturating_add(decompressed),
         });
     }
-    if let Some(max_ratio) = policy.max_compression_ratio
-        && decompressed >= policy.ratio_check_min_bytes
-    {
-        let ratio = decompressed / compressed.max(1);
-        if ratio > max_ratio {
-            return Err(AnvilZipError::QuotaExceeded {
-                kind: QuotaKind::CompressionRatio,
-                limit: max_ratio,
-                observed: ratio,
-            });
+    if let Some(max_ratio) = policy.max_compression_ratio {
+        if decompressed >= policy.ratio_check_min_bytes {
+            let ratio = decompressed / compressed.max(1);
+            if ratio > max_ratio {
+                return Err(AnvilZipError::QuotaExceeded {
+                    kind: QuotaKind::CompressionRatio,
+                    limit: max_ratio,
+                    observed: ratio,
+                });
+            }
+        }
+        if let Some(archive_size) = archive_bytes {
+            let cumulative = base_total_bytes.saturating_add(decompressed);
+            if cumulative >= policy.global_ratio_min_bytes() {
+                let ratio = cumulative / archive_size.max(1);
+                if ratio > max_ratio {
+                    return Err(AnvilZipError::QuotaExceeded {
+                        kind: QuotaKind::CompressionRatio,
+                        limit: max_ratio,
+                        observed: ratio,
+                    });
+                }
+            }
         }
     }
     Ok(())
@@ -165,8 +181,9 @@ pub(crate) fn check_decompressed_quota(
 pub(crate) fn skip_reader_with_quota<R: Read + ?Sized>(
     reader: &mut R,
     policy: &ExtractionPolicy,
+    archive_bytes: Option<u64>,
     base_total_bytes: u64,
-    max_total_remaining: u64,
+    max_total_remaining: Option<u64>,
     decompressed: &mut u64,
     compressed_bytes: impl Fn() -> u64,
 ) -> Result<()> {
@@ -181,6 +198,7 @@ pub(crate) fn skip_reader_with_quota<R: Read + ?Sized>(
         *decompressed = decompressed.saturating_add(n as u64);
         check_decompressed_quota(
             policy,
+            archive_bytes,
             base_total_bytes,
             max_total_remaining,
             *decompressed,

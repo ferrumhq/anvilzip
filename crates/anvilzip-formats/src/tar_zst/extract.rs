@@ -151,8 +151,11 @@ fn extract_one_via_toc<R: Read + Seek>(
     });
 
     let policy = guard.policy().clone();
+    let archive_bytes = guard.archive_bytes();
     let base_total_bytes = guard.total_bytes_written();
-    let max_total_remaining = policy.max_total_bytes.saturating_sub(base_total_bytes);
+    let max_total_remaining = policy
+        .max_total_bytes
+        .map(|limit| limit.saturating_sub(base_total_bytes));
     let mut guarded = guard.create_file(&meta)?;
     let mut cursor = entry.data_offset;
     let mut remaining = entry.uncompressed_size;
@@ -174,54 +177,40 @@ fn extract_one_via_toc<R: Read + Seek>(
         let mut to_skip = cursor
             .checked_sub(frame.decompressed_offset)
             .ok_or_else(|| corrupt("tar.zst frame range gap"))?;
-        while to_skip > 0 {
-            let step = usize::try_from(to_skip)
-                .unwrap_or(scratch.len())
-                .min(scratch.len());
-            let n = decoder.read(&mut scratch[..step])?;
-            if n == 0 {
-                return Err(corrupt("unexpected EOF while skipping within zstd frame"));
-            }
-            total_decompressed = total_decompressed.saturating_add(n as u64);
-            check_decompressed_quota(
-                &policy,
-                base_total_bytes,
-                max_total_remaining,
-                total_decompressed,
-                compressed_read.get(),
-            )?;
-            to_skip -= n as u64;
-        }
+        copy_or_skip_frame_bytes(
+            &mut decoder,
+            &mut scratch,
+            &mut to_skip,
+            None,
+            &policy,
+            archive_bytes,
+            base_total_bytes,
+            max_total_remaining,
+            &mut total_decompressed,
+            &compressed_read,
+            "unexpected EOF while skipping within zstd frame",
+        )?;
 
         let frame_avail = u64::from(frame.decompressed_size)
             .checked_sub(cursor - frame.decompressed_offset)
             .ok_or_else(|| corrupt("tar.zst frame size underflow"))?;
         let mut to_copy = remaining.min(frame_avail);
-        while to_copy > 0 {
-            let step = usize::try_from(to_copy)
-                .unwrap_or(scratch.len())
-                .min(scratch.len());
-            let n = decoder.read(&mut scratch[..step])?;
-            if n == 0 {
-                return Err(corrupt(
-                    "unexpected EOF while reading entry from zstd frame",
-                ));
-            }
-            total_decompressed = total_decompressed.saturating_add(n as u64);
-            check_decompressed_quota(
-                &policy,
-                base_total_bytes,
-                max_total_remaining,
-                total_decompressed,
-                compressed_read.get(),
-            )?;
-            guarded
-                .write_all(&scratch[..n])
-                .map_err(extract_anvilzip_error)?;
-            cursor = cursor.saturating_add(n as u64);
-            remaining -= n as u64;
-            to_copy -= n as u64;
-        }
+        let copied = to_copy;
+        copy_or_skip_frame_bytes(
+            &mut decoder,
+            &mut scratch,
+            &mut to_copy,
+            Some(&mut guarded),
+            &policy,
+            archive_bytes,
+            base_total_bytes,
+            max_total_remaining,
+            &mut total_decompressed,
+            &compressed_read,
+            "unexpected EOF while reading entry from zstd frame",
+        )?;
+        cursor = cursor.saturating_add(copied);
+        remaining -= copied;
     }
 
     if remaining != 0 {
@@ -231,6 +220,47 @@ fn extract_one_via_toc<R: Read + Seek>(
     }
 
     guarded.finish()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_or_skip_frame_bytes<R: Read>(
+    decoder: &mut R,
+    scratch: &mut [u8],
+    bytes_left: &mut u64,
+    mut out: Option<&mut anvilzip_guard::GuardedFile<'_>>,
+    policy: &ExtractionPolicy,
+    archive_bytes: Option<u64>,
+    base_total_bytes: u64,
+    max_total_remaining: Option<u64>,
+    total_decompressed: &mut u64,
+    compressed_read: &Cell<u64>,
+    eof_context: &str,
+) -> Result<()> {
+    while *bytes_left > 0 {
+        let step = usize::try_from(*bytes_left)
+            .unwrap_or(scratch.len())
+            .min(scratch.len());
+        let n = decoder.read(&mut scratch[..step])?;
+        if n == 0 {
+            return Err(corrupt(eof_context));
+        }
+        *total_decompressed = total_decompressed.saturating_add(n as u64);
+        check_decompressed_quota(
+            policy,
+            archive_bytes,
+            base_total_bytes,
+            max_total_remaining,
+            *total_decompressed,
+            compressed_read.get(),
+        )?;
+        if let Some(writer) = out.as_deref_mut() {
+            writer
+                .write_all(&scratch[..n])
+                .map_err(extract_anvilzip_error)?;
+        }
+        *bytes_left -= n as u64;
+    }
+    Ok(())
 }
 
 fn find_covering_frames(

@@ -386,8 +386,8 @@ fn aborts_7z_zip_bomb_and_removes_partial_output() {
 
     let dir = TempDir::new().unwrap();
     let policy = ExtractionPolicy {
-        max_entry_bytes: 16 * 1024 * 1024,
-        max_total_bytes: 16 * 1024 * 1024,
+        max_entry_bytes: Some(16 * 1024 * 1024),
+        max_total_bytes: Some(16 * 1024 * 1024),
         max_compression_ratio: Some(100),
         ratio_check_min_bytes: 64 * 1024,
         ..ExtractionPolicy::default()
@@ -427,8 +427,8 @@ fn extract_one_7z_enforces_skip_quotas_in_solid_block() {
 
     let ratio_dest = dir.path().join("ratio");
     let ratio_policy = ExtractionPolicy {
-        max_entry_bytes: 16 * 1024 * 1024,
-        max_total_bytes: 16 * 1024 * 1024,
+        max_entry_bytes: Some(16 * 1024 * 1024),
+        max_total_bytes: Some(16 * 1024 * 1024),
         max_compression_ratio: Some(100),
         ratio_check_min_bytes: 64 * 1024,
         ..ExtractionPolicy::default()
@@ -446,8 +446,8 @@ fn extract_one_7z_enforces_skip_quotas_in_solid_block() {
 
     let size_dest = dir.path().join("size");
     let size_policy = ExtractionPolicy {
-        max_entry_bytes: 16 * 1024 * 1024,
-        max_total_bytes: 128 * 1024,
+        max_entry_bytes: Some(16 * 1024 * 1024),
+        max_total_bytes: Some(128 * 1024),
         max_compression_ratio: None,
         ..ExtractionPolicy::default()
     };
@@ -480,7 +480,7 @@ fn extract_one_7z_enforces_max_entries_quota() {
 
     let blocked_dest = dir.path().join("blocked");
     let strict_policy = ExtractionPolicy {
-        max_entries: 5,
+        max_entries: Some(5),
         ..ExtractionPolicy::default()
     };
     let mut g_blocked = GuardContext::new(&blocked_dest, strict_policy).unwrap();
@@ -497,7 +497,7 @@ fn extract_one_7z_enforces_max_entries_quota() {
 
     let ok_dest = dir.path().join("ok");
     let ok_policy = ExtractionPolicy {
-        max_entries: 10,
+        max_entries: Some(10),
         ..ExtractionPolicy::default()
     };
     let mut g_ok = GuardContext::new(&ok_dest, ok_policy).unwrap();

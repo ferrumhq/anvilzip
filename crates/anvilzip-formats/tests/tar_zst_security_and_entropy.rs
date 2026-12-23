@@ -94,8 +94,8 @@ fn blocks_traversal_symlinks_hardlinks_and_zip_bombs_in_tar_zst() {
     let bomb =
         build_raw_tar_zst_entry(b"bomb.bin", tar::EntryType::Regular, None, &bomb_payload).unwrap();
     let policy = ExtractionPolicy {
-        max_entry_bytes: 16 * 1024 * 1024,
-        max_total_bytes: 16 * 1024 * 1024,
+        max_entry_bytes: Some(16 * 1024 * 1024),
+        max_total_bytes: Some(16 * 1024 * 1024),
         max_compression_ratio: Some(100),
         ratio_check_min_bytes: 64 * 1024,
         ..ExtractionPolicy::default()
@@ -291,8 +291,8 @@ fn extract_one_via_toc_enforces_quota_during_skip_and_removes_partial() {
     let dir = TempDir::new().unwrap();
     let ratio_dest = dir.path().join("ratio");
     let ratio_policy = ExtractionPolicy {
-        max_entry_bytes: 16 * 1024 * 1024,
-        max_total_bytes: 16 * 1024 * 1024,
+        max_entry_bytes: Some(16 * 1024 * 1024),
+        max_total_bytes: Some(16 * 1024 * 1024),
         max_compression_ratio: Some(100),
         ratio_check_min_bytes: 64 * 1024,
         ..ExtractionPolicy::default()
@@ -310,8 +310,8 @@ fn extract_one_via_toc_enforces_quota_during_skip_and_removes_partial() {
 
     let size_dest = dir.path().join("size");
     let size_policy = ExtractionPolicy {
-        max_entry_bytes: 16 * 1024 * 1024,
-        max_total_bytes: 128 * 1024,
+        max_entry_bytes: Some(16 * 1024 * 1024),
+        max_total_bytes: Some(128 * 1024),
         max_compression_ratio: None,
         ..ExtractionPolicy::default()
     };
@@ -348,8 +348,8 @@ fn extract_one_via_toc_allows_small_tail_file_under_entry_limit() {
     let bytes = fs::read(&archive).unwrap();
 
     let policy = ExtractionPolicy {
-        max_entry_bytes: 64 * 1024,
-        max_total_bytes: 4 * 1024 * 1024,
+        max_entry_bytes: Some(64 * 1024),
+        max_total_bytes: Some(4 * 1024 * 1024),
         ..ExtractionPolicy::default()
     };
     let out = dir.path().join("out");

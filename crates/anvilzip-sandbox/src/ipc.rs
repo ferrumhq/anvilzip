@@ -2,7 +2,7 @@ use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
 use anvilzip_formats::ExtractReport;
-use anvilzip_guard::{ConflictPolicy, ExtractionPolicy};
+use anvilzip_guard::{ConflictPolicy, DiskReservePolicy, ExtractionPolicy};
 use anvilzip_types::{AnvilZipError, ArchiveFormat, EntryMetadata, Result, SafeRelativePath};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -50,11 +50,13 @@ impl SandboxPolicy {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtractionPolicyDto {
-    pub max_entry_bytes: u64,
-    pub max_total_bytes: u64,
-    pub max_entries: u64,
+    pub max_entry_bytes: Option<u64>,
+    pub max_total_bytes: Option<u64>,
+    pub max_entries: Option<u64>,
     pub max_compression_ratio: Option<u64>,
     pub ratio_check_min_bytes: u64,
+    #[serde(default)]
+    pub disk_reserve: DiskReservePolicy,
     pub allow_symlinks: bool,
     pub allow_hardlinks: bool,
     pub propagate_motw: bool,
@@ -70,6 +72,7 @@ impl From<&ExtractionPolicy> for ExtractionPolicyDto {
             max_entries: policy.max_entries,
             max_compression_ratio: policy.max_compression_ratio,
             ratio_check_min_bytes: policy.ratio_check_min_bytes,
+            disk_reserve: policy.disk_reserve,
             allow_symlinks: policy.allow_symlinks,
             allow_hardlinks: policy.allow_hardlinks,
             propagate_motw: policy.propagate_motw,
@@ -86,6 +89,7 @@ impl From<ExtractionPolicyDto> for ExtractionPolicy {
             max_entries: dto.max_entries,
             max_compression_ratio: dto.max_compression_ratio,
             ratio_check_min_bytes: dto.ratio_check_min_bytes,
+            disk_reserve: dto.disk_reserve,
             allow_symlinks: dto.allow_symlinks,
             allow_hardlinks: dto.allow_hardlinks,
             propagate_motw: dto.propagate_motw,
@@ -169,6 +173,8 @@ pub enum WorkerRequest {
         password: Option<String>,
         target: Option<SafeRelativePath>,
         source_motw_raw: Option<String>,
+        #[serde(default)]
+        min_free_bytes: Option<u64>,
         #[serde(default)]
         report_progress: bool,
     },
@@ -462,6 +468,20 @@ mod tests {
                 serde_json::from_slice(&encoded).expect("deserialize policy dto");
             assert_eq!(ExtractionPolicy::from(decoded), policy);
         }
+
+        let disk_err = AnvilZipError::QuotaExceeded {
+            kind: anvilzip_types::QuotaKind::DiskSpaceReserve,
+            limit: 1024 * 1024 * 1024,
+            observed: 512 * 1024,
+        };
+        assert!(matches!(
+            roundtrip_error(&disk_err),
+            AnvilZipError::QuotaExceeded {
+                kind: anvilzip_types::QuotaKind::DiskSpaceReserve,
+                limit: 1_073_741_824,
+                observed: 524_288,
+            }
+        ));
     }
 
     #[test]

@@ -176,8 +176,8 @@ fn broker_worker_blocks_zip_bomb_quota() {
     }
 
     let policy = ExtractionPolicy {
-        max_entry_bytes: 256 * 1024,
-        max_total_bytes: 256 * 1024,
+        max_entry_bytes: Some(256 * 1024),
+        max_total_bytes: Some(256 * 1024),
         ..ExtractionPolicy::default()
     };
     let out = dir.path().join("out_bomb");

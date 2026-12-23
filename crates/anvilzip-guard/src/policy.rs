@@ -15,6 +15,10 @@ use crate::quota::{QuotaConfig, QuotaWriter, extract_anvilzip_error};
 
 const GIB: u64 = 1024 * 1024 * 1024;
 const MIB: u64 = 1024 * 1024;
+const GLOBAL_RATIO_MIN_BYTES: u64 = 16 * MIB;
+const MIN_ADAPTIVE_RESERVE_BYTES: u64 = 256 * MIB;
+const MAX_ADAPTIVE_RESERVE_BYTES: u64 = 4 * GIB;
+const DISK_SPACE_CHECK_STRIDE_BYTES: u64 = 16 * MIB;
 const PROGRESS_WRITE_STRIDE_BYTES: u64 = 256 * 1024;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -25,6 +29,14 @@ pub struct ProgressSnapshot {
 }
 
 type ProgressCallback = Box<dyn FnMut(ProgressSnapshot) + Send + 'static>;
+type FreeSpaceProbe = Box<dyn Fn() -> io::Result<u64> + Send + 'static>;
+
+struct FreeSpaceGuard {
+    min_free_bytes: u64,
+    probe: FreeSpaceProbe,
+    checked_initial: bool,
+    bytes_since_check: u64,
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConflictPolicy {
@@ -34,13 +46,42 @@ pub enum ConflictPolicy {
     Overwrite,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DiskReservePolicy {
+    #[default]
+    Auto,
+    FixedBytes(u64),
+    Disabled,
+}
+
+/// Computes the adaptive minimum free space reserve for a volume of `total_volume_bytes`:
+/// 1% of the volume clamped to `[256 MiB, 4 GiB]`, capped at 10% for small volumes.
+#[must_use]
+pub const fn compute_adaptive_reserve(total_volume_bytes: u64) -> u64 {
+    let one_percent = total_volume_bytes / 100;
+    let clamped = if one_percent < MIN_ADAPTIVE_RESERVE_BYTES {
+        MIN_ADAPTIVE_RESERVE_BYTES
+    } else if one_percent > MAX_ADAPTIVE_RESERVE_BYTES {
+        MAX_ADAPTIVE_RESERVE_BYTES
+    } else {
+        one_percent
+    };
+    let ten_percent = total_volume_bytes / 10;
+    if clamped < ten_percent {
+        clamped
+    } else {
+        ten_percent
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtractionPolicy {
-    pub max_entry_bytes: u64,
-    pub max_total_bytes: u64,
-    pub max_entries: u64,
+    pub max_entry_bytes: Option<u64>,
+    pub max_total_bytes: Option<u64>,
+    pub max_entries: Option<u64>,
     pub max_compression_ratio: Option<u64>,
     pub ratio_check_min_bytes: u64,
+    pub disk_reserve: DiskReservePolicy,
     pub allow_symlinks: bool,
     pub allow_hardlinks: bool,
     pub propagate_motw: bool,
@@ -50,15 +91,43 @@ pub struct ExtractionPolicy {
 impl Default for ExtractionPolicy {
     fn default() -> Self {
         Self {
-            max_entry_bytes: 4 * GIB,
-            max_total_bytes: 64 * GIB,
-            max_entries: 1_000_000,
+            max_entry_bytes: None,
+            max_total_bytes: None,
+            max_entries: Some(1_000_000),
             max_compression_ratio: Some(200),
             ratio_check_min_bytes: MIB,
+            disk_reserve: DiskReservePolicy::Auto,
             allow_symlinks: false,
             allow_hardlinks: false,
             propagate_motw: true,
             conflict_policy: ConflictPolicy::Fail,
+        }
+    }
+}
+
+impl ExtractionPolicy {
+    #[must_use]
+    pub const fn strict() -> Self {
+        Self {
+            max_entry_bytes: Some(128 * MIB),
+            max_total_bytes: Some(512 * MIB),
+            max_entries: Some(10_000),
+            max_compression_ratio: Some(50),
+            ratio_check_min_bytes: MIB,
+            disk_reserve: DiskReservePolicy::Auto,
+            allow_symlinks: false,
+            allow_hardlinks: false,
+            propagate_motw: true,
+            conflict_policy: ConflictPolicy::Fail,
+        }
+    }
+
+    #[must_use]
+    pub const fn global_ratio_min_bytes(&self) -> u64 {
+        if self.ratio_check_min_bytes > GLOBAL_RATIO_MIN_BYTES {
+            self.ratio_check_min_bytes
+        } else {
+            GLOBAL_RATIO_MIN_BYTES
         }
     }
 }
@@ -73,8 +142,10 @@ pub struct GuardContext {
     dirs_created: u64,
     total_bytes_written: u64,
     total_bytes_processed: u64,
+    archive_bytes: Option<u64>,
     source_motw: Option<MotwTag>,
     progress_cb: Option<ProgressCallback>,
+    free_space: Option<FreeSpaceGuard>,
 }
 
 impl fmt::Debug for GuardContext {
@@ -87,8 +158,13 @@ impl fmt::Debug for GuardContext {
             .field("dirs_created", &self.dirs_created)
             .field("total_bytes_written", &self.total_bytes_written)
             .field("total_bytes_processed", &self.total_bytes_processed)
+            .field("archive_bytes", &self.archive_bytes)
             .field("source_motw", &self.source_motw)
             .field("progress_cb", &self.progress_cb.as_ref().map(|_| ".."))
+            .field(
+                "free_space_min_bytes",
+                &self.free_space.as_ref().map(|g| g.min_free_bytes),
+            )
             .finish()
     }
 }
@@ -133,26 +209,49 @@ impl GuardContext {
             dirs_created: 0,
             total_bytes_written: 0,
             total_bytes_processed: 0,
+            archive_bytes: None,
             source_motw: None,
             progress_cb: None,
+            free_space: None,
         })
     }
 
-    /// Initializes a guard and captures any Mark-of-the-Web tag from `source_archive`.
+    /// Initializes a guard and captures archive size and any Mark-of-the-Web tag from `source_archive`.
     ///
     /// # Errors
     ///
-    /// Returns an error if `dest_root` cannot be prepared or reading `source_archive` MoTW fails.
+    /// Returns an error if `dest_root` cannot be prepared or reading `source_archive` metadata/MoTW fails.
     pub fn for_archive(
         dest_root: &Path,
         source_archive: &Path,
         policy: ExtractionPolicy,
     ) -> Result<Self> {
         let mut ctx = Self::new(dest_root, policy)?;
+        ctx.archive_bytes = Some(fs::metadata(source_archive)?.len());
         if ctx.policy.propagate_motw {
             ctx.source_motw = read_motw(source_archive)?;
         }
         Ok(ctx)
+    }
+
+    #[must_use]
+    pub const fn with_archive_size(mut self, archive_bytes: Option<u64>) -> Self {
+        self.archive_bytes = archive_bytes;
+        self
+    }
+
+    #[must_use]
+    pub fn with_free_space_check<F>(mut self, min_free_bytes: u64, probe: F) -> Self
+    where
+        F: Fn() -> io::Result<u64> + Send + 'static,
+    {
+        self.free_space = (min_free_bytes > 0).then(|| FreeSpaceGuard {
+            min_free_bytes,
+            probe: Box::new(probe),
+            checked_initial: false,
+            bytes_since_check: 0,
+        });
+        self
     }
 
     #[must_use]
@@ -205,6 +304,35 @@ impl GuardContext {
         self.entries_seen
     }
 
+    #[must_use]
+    pub const fn archive_bytes(&self) -> Option<u64> {
+        self.archive_bytes
+    }
+
+    fn check_free_space(&mut self, newly_written: u64, force_initial: bool) -> Result<()> {
+        let Some(guard) = self.free_space.as_mut() else {
+            return Ok(());
+        };
+        guard.bytes_since_check = guard.bytes_since_check.saturating_add(newly_written);
+        let should_check = (force_initial && !guard.checked_initial)
+            || guard.bytes_since_check >= DISK_SPACE_CHECK_STRIDE_BYTES;
+        if !should_check {
+            return Ok(());
+        }
+        guard.checked_initial = true;
+        guard.bytes_since_check = 0;
+
+        let available = (guard.probe)()?;
+        if available < guard.min_free_bytes {
+            return Err(AnvilZipError::QuotaExceeded {
+                kind: QuotaKind::DiskSpaceReserve,
+                limit: guard.min_free_bytes,
+                observed: available,
+            });
+        }
+        Ok(())
+    }
+
     /// Validates an entry's kind, link policy, declared size quotas, and destination path.
     ///
     /// # Errors
@@ -213,10 +341,12 @@ impl GuardContext {
     /// [`AnvilZipError::QuotaExceeded`], [`AnvilZipError::RootEscape`], or [`AnvilZipError::Io`].
     pub fn validate_entry(&mut self, entry: &EntryMetadata) -> Result<PathBuf> {
         self.entries_seen = self.entries_seen.saturating_add(1);
-        if self.entries_seen > self.policy.max_entries {
+        if let Some(max_entries) = self.policy.max_entries
+            && self.entries_seen > max_entries
+        {
             return Err(AnvilZipError::QuotaExceeded {
                 kind: QuotaKind::EntryCount,
-                limit: self.policy.max_entries,
+                limit: max_entries,
                 observed: self.entries_seen,
             });
         }
@@ -237,26 +367,27 @@ impl GuardContext {
             _ => {}
         }
 
-        if entry.uncompressed_size > self.policy.max_entry_bytes {
+        if let Some(max_entry_bytes) = self.policy.max_entry_bytes
+            && entry.uncompressed_size > max_entry_bytes
+        {
             return Err(AnvilZipError::QuotaExceeded {
                 kind: QuotaKind::EntryBytes,
-                limit: self.policy.max_entry_bytes,
+                limit: max_entry_bytes,
                 observed: entry.uncompressed_size,
             });
         }
 
-        let remaining = self
-            .policy
-            .max_total_bytes
-            .saturating_sub(self.total_bytes_processed);
-        if entry.uncompressed_size > remaining {
-            return Err(AnvilZipError::QuotaExceeded {
-                kind: QuotaKind::TotalBytes,
-                limit: self.policy.max_total_bytes,
-                observed: self
-                    .total_bytes_processed
-                    .saturating_add(entry.uncompressed_size),
-            });
+        if let Some(max_total_bytes) = self.policy.max_total_bytes {
+            let remaining = max_total_bytes.saturating_sub(self.total_bytes_processed);
+            if entry.uncompressed_size > remaining {
+                return Err(AnvilZipError::QuotaExceeded {
+                    kind: QuotaKind::TotalBytes,
+                    limit: max_total_bytes,
+                    observed: self
+                        .total_bytes_processed
+                        .saturating_add(entry.uncompressed_size),
+                });
+            }
         }
 
         resolve_within_root(&self.canonical_root, &entry.path)
@@ -291,6 +422,7 @@ impl GuardContext {
     /// policy, quota, root-escape, or filesystem I/O errors.
     pub fn create_file(&mut self, entry: &EntryMetadata) -> Result<GuardedFile<'_>> {
         self.validate_entry(entry)?;
+        self.check_free_space(0, true)?;
         let dest_path = ensure_parent_dirs(&self.canonical_root, &entry.path)?;
 
         let (target_writer, skipped) = match self.policy.conflict_policy {
@@ -331,10 +463,13 @@ impl GuardContext {
             max_total_remaining: self
                 .policy
                 .max_total_bytes
-                .saturating_sub(self.total_bytes_processed),
+                .map(|limit| limit.saturating_sub(self.total_bytes_processed)),
             compressed_bytes_hint: (entry.compressed_size > 0).then_some(entry.compressed_size),
             max_compression_ratio: self.policy.max_compression_ratio,
             ratio_check_min_bytes: self.policy.ratio_check_min_bytes,
+            archive_bytes: self.archive_bytes,
+            prior_total_bytes: self.total_bytes_processed,
+            global_ratio_min_bytes: self.policy.global_ratio_min_bytes(),
         };
 
         Ok(GuardedFile {
@@ -436,13 +571,16 @@ impl Write for GuardedFile<'_> {
                 ));
             }
         };
-        if !self.skipped
-            && let Some(writer) = self.writer.as_ref()
-        {
-            let current = writer.bytes_written();
-            if current.saturating_sub(self.last_reported_bytes) >= PROGRESS_WRITE_STRIDE_BYTES {
-                self.last_reported_bytes = current;
-                self.ctx.notify_progress(current);
+        if !self.skipped {
+            self.ctx
+                .check_free_space(written as u64, false)
+                .map_err(io::Error::other)?;
+            if let Some(writer) = self.writer.as_ref() {
+                let current = writer.bytes_written();
+                if current.saturating_sub(self.last_reported_bytes) >= PROGRESS_WRITE_STRIDE_BYTES {
+                    self.last_reported_bytes = current;
+                    self.ctx.notify_progress(current);
+                }
             }
         }
         Ok(written)

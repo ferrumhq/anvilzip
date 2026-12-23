@@ -219,8 +219,11 @@ pub fn extract_one_from_reader_with_password<R: Read + Seek>(
     let start = archive.stream_map.block_first_file_index[block_index];
     let mut file_idx = start;
     let mut callback_err: Option<AnvilZipError> = None;
+    let archive_bytes = guard.archive_bytes();
     let base_total_bytes = guard.total_bytes_written();
-    let max_total_remaining = policy.max_total_bytes.saturating_sub(base_total_bytes);
+    let max_total_remaining = policy
+        .max_total_bytes
+        .map(|limit| limit.saturating_sub(base_total_bytes));
     let block_compressed = block_packed_size(&archive, block_index).max(1);
     let mut skipped_bytes = 0u64;
     let decoder = BlockDecoder::new(default_threads(), block_index, &archive, &pw, &mut reader);
@@ -233,6 +236,7 @@ pub fn extract_one_from_reader_with_password<R: Read + Seek>(
                 && let Err(err) = skip_reader_with_quota(
                     entry_reader,
                     &policy,
+                    archive_bytes,
                     base_total_bytes,
                     max_total_remaining,
                     &mut skipped_bytes,
@@ -251,11 +255,13 @@ pub fn extract_one_from_reader_with_password<R: Read + Seek>(
 
         if current == target_idx {
             if matches!(target_meta.kind, EntryKind::File)
-                && skipped_bytes.saturating_add(target_meta.uncompressed_size) > max_total_remaining
+                && let (Some(limit), Some(remaining)) =
+                    (policy.max_total_bytes, max_total_remaining)
+                && skipped_bytes.saturating_add(target_meta.uncompressed_size) > remaining
             {
                 callback_err = Some(AnvilZipError::QuotaExceeded {
                     kind: QuotaKind::TotalBytes,
-                    limit: policy.max_total_bytes,
+                    limit,
                     observed: base_total_bytes
                         .saturating_add(skipped_bytes)
                         .saturating_add(target_meta.uncompressed_size),
@@ -293,10 +299,12 @@ fn find_target_entry_index(
     for (idx, entry) in archive.files.iter().enumerate() {
         entries_scanned = entries_scanned.saturating_add(1);
         let observed = base_entries_seen.saturating_add(entries_scanned);
-        if observed > policy.max_entries {
+        if let Some(max_entries) = policy.max_entries
+            && observed > max_entries
+        {
             return Err(AnvilZipError::QuotaExceeded {
                 kind: QuotaKind::EntryCount,
-                limit: policy.max_entries,
+                limit: max_entries,
                 observed,
             });
         }
