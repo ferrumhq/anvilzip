@@ -1,0 +1,305 @@
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use fastzip_types::{EntryKind, EntryMetadata, FastZipError, QuotaKind, Result, SafeRelativePath};
+use tracing::warn;
+
+use crate::fs_guard::{ensure_parent_dirs, resolve_within_root};
+use crate::motw::{MotwTag, propagate_motw, read_motw};
+use crate::quota::{QuotaConfig, QuotaWriter, extract_fastzip_error};
+
+const GIB: u64 = 1024 * 1024 * 1024;
+const MIB: u64 = 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractionPolicy {
+    pub max_entry_bytes: u64,
+    pub max_total_bytes: u64,
+    pub max_entries: u64,
+    pub max_compression_ratio: Option<u64>,
+    pub ratio_check_min_bytes: u64,
+    pub allow_symlinks: bool,
+    pub allow_hardlinks: bool,
+    pub propagate_motw: bool,
+}
+
+impl Default for ExtractionPolicy {
+    fn default() -> Self {
+        Self {
+            max_entry_bytes: 4 * GIB,
+            max_total_bytes: 64 * GIB,
+            max_entries: 1_000_000,
+            max_compression_ratio: Some(200),
+            ratio_check_min_bytes: MIB,
+            allow_symlinks: false,
+            allow_hardlinks: false,
+            propagate_motw: true,
+        }
+    }
+}
+
+/// Stateful extraction guard enforcing entry policy, root containment, streaming quotas,
+/// and Mark-of-the-Web propagation across a single extraction session.
+#[derive(Debug)]
+pub struct GuardContext {
+    canonical_root: PathBuf,
+    policy: ExtractionPolicy,
+    entries_seen: u64,
+    total_bytes_written: u64,
+    source_motw: Option<MotwTag>,
+}
+
+impl GuardContext {
+    /// Initializes a guard rooted at `dest_root`, creating the directory if needed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FastZipError::Io`] if `dest_root` cannot be created or canonicalized.
+    pub fn new(dest_root: &Path, policy: ExtractionPolicy) -> Result<Self> {
+        fs::create_dir_all(dest_root)?;
+        let canonical_root = fs::canonicalize(dest_root)?;
+        Ok(Self {
+            canonical_root,
+            policy,
+            entries_seen: 0,
+            total_bytes_written: 0,
+            source_motw: None,
+        })
+    }
+
+    /// Initializes a guard and captures any Mark-of-the-Web tag from `source_archive`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `dest_root` cannot be prepared or reading `source_archive` MoTW fails.
+    pub fn for_archive(
+        dest_root: &Path,
+        source_archive: &Path,
+        policy: ExtractionPolicy,
+    ) -> Result<Self> {
+        let mut ctx = Self::new(dest_root, policy)?;
+        if ctx.policy.propagate_motw {
+            ctx.source_motw = read_motw(source_archive)?;
+        }
+        Ok(ctx)
+    }
+
+    #[must_use]
+    pub fn with_motw(mut self, tag: Option<MotwTag>) -> Self {
+        self.source_motw = tag;
+        self
+    }
+
+    #[must_use]
+    pub fn canonical_root(&self) -> &Path {
+        &self.canonical_root
+    }
+
+    #[must_use]
+    pub fn source_motw(&self) -> Option<&MotwTag> {
+        self.source_motw.as_ref()
+    }
+
+    #[must_use]
+    pub const fn total_bytes_written(&self) -> u64 {
+        self.total_bytes_written
+    }
+
+    #[must_use]
+    pub const fn entries_seen(&self) -> u64 {
+        self.entries_seen
+    }
+
+    /// Validates an entry's kind, link policy, declared size quotas, and destination path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FastZipError::SymlinkBlocked`], [`FastZipError::HardlinkBlocked`],
+    /// [`FastZipError::QuotaExceeded`], [`FastZipError::RootEscape`], or [`FastZipError::Io`].
+    pub fn validate_entry(&mut self, entry: &EntryMetadata) -> Result<PathBuf> {
+        self.entries_seen = self.entries_seen.saturating_add(1);
+        if self.entries_seen > self.policy.max_entries {
+            return Err(FastZipError::QuotaExceeded {
+                kind: QuotaKind::EntryCount,
+                limit: self.policy.max_entries,
+                observed: self.entries_seen,
+            });
+        }
+
+        match &entry.kind {
+            EntryKind::Symlink { target } if !self.policy.allow_symlinks => {
+                return Err(FastZipError::SymlinkBlocked {
+                    path: entry.path.as_str().to_owned(),
+                    target: target.clone(),
+                });
+            }
+            EntryKind::Hardlink { target } if !self.policy.allow_hardlinks => {
+                return Err(FastZipError::HardlinkBlocked {
+                    path: entry.path.as_str().to_owned(),
+                    target: target.clone(),
+                });
+            }
+            _ => {}
+        }
+
+        if entry.uncompressed_size > self.policy.max_entry_bytes {
+            return Err(FastZipError::QuotaExceeded {
+                kind: QuotaKind::EntryBytes,
+                limit: self.policy.max_entry_bytes,
+                observed: entry.uncompressed_size,
+            });
+        }
+
+        let remaining = self
+            .policy
+            .max_total_bytes
+            .saturating_sub(self.total_bytes_written);
+        if entry.uncompressed_size > remaining {
+            return Err(FastZipError::QuotaExceeded {
+                kind: QuotaKind::TotalBytes,
+                limit: self.policy.max_total_bytes,
+                observed: self
+                    .total_bytes_written
+                    .saturating_add(entry.uncompressed_size),
+            });
+        }
+
+        resolve_within_root(&self.canonical_root, &entry.path)
+    }
+}
+
+impl GuardContext {
+    /// Validates and creates a directory entry within the extraction root.
+    ///
+    /// # Errors
+    ///
+    /// Returns policy, root-escape, or filesystem I/O errors.
+    pub fn create_directory(&mut self, entry: &EntryMetadata) -> Result<PathBuf> {
+        self.validate_entry(entry)?;
+        let target = ensure_parent_dirs(&self.canonical_root, &entry.path)?;
+        match fs::create_dir(&target) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(FastZipError::Io(err)),
+        }
+        resolve_within_root(&self.canonical_root, &entry.path)
+    }
+
+    /// Validates `entry`, prepares parent directories without following symlinks, and
+    /// returns a quota-enforced [`GuardedFile`] writer.
+    ///
+    /// # Errors
+    ///
+    /// Returns policy, quota, root-escape, or filesystem I/O errors.
+    pub fn create_file(&mut self, entry: &EntryMetadata) -> Result<GuardedFile<'_>> {
+        self.validate_entry(entry)?;
+        let dest_path = ensure_parent_dirs(&self.canonical_root, &entry.path)?;
+
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&dest_path)?;
+
+        let quota = QuotaConfig {
+            max_entry_bytes: self.policy.max_entry_bytes,
+            max_total_remaining: self
+                .policy
+                .max_total_bytes
+                .saturating_sub(self.total_bytes_written),
+            compressed_bytes_hint: (entry.compressed_size > 0).then_some(entry.compressed_size),
+            max_compression_ratio: self.policy.max_compression_ratio,
+            ratio_check_min_bytes: self.policy.ratio_check_min_bytes,
+        };
+
+        Ok(GuardedFile {
+            ctx: self,
+            entry_path: entry.path.clone(),
+            dest_path,
+            writer: Some(QuotaWriter::new(file, quota)),
+            committed: false,
+        })
+    }
+}
+
+/// Quota-checked output file handle. Removes the partial file on drop unless
+/// [`GuardedFile::finish`] completes successfully.
+pub struct GuardedFile<'a> {
+    ctx: &'a mut GuardContext,
+    entry_path: SafeRelativePath,
+    dest_path: PathBuf,
+    writer: Option<QuotaWriter<File>>,
+    committed: bool,
+}
+
+impl GuardedFile<'_> {
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.dest_path
+    }
+
+    /// Flushes the file, closes the handle, records bytes written against the session
+    /// quota, and propagates Mark-of-the-Web metadata if present.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FastZipError::QuotaExceeded`], [`FastZipError::MotwPropagationFailed`],
+    /// or [`FastZipError::Io`].
+    pub fn finish(mut self) -> Result<u64> {
+        let written = if let Some(mut writer) = self.writer.take() {
+            writer.flush().map_err(extract_fastzip_error)?;
+            let bytes = writer.bytes_written();
+            drop(writer);
+            bytes
+        } else {
+            0
+        };
+
+        if self.ctx.policy.propagate_motw
+            && let Some(motw) = self.ctx.source_motw.clone()
+        {
+            propagate_motw(&self.dest_path, &motw, &self.entry_path)?;
+        }
+
+        self.ctx.total_bytes_written = self.ctx.total_bytes_written.saturating_add(written);
+        self.committed = true;
+        Ok(written)
+    }
+}
+
+impl Write for GuardedFile<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self.writer.as_mut() {
+            Some(writer) => writer.write(buf),
+            None => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "guarded file already finalized",
+            )),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self.writer.as_mut() {
+            Some(writer) => writer.flush(),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for GuardedFile<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            drop(self.writer.take());
+            if let Err(err) = fs::remove_file(&self.dest_path)
+                && err.kind() != io::ErrorKind::NotFound
+            {
+                warn!(
+                    path = %self.dest_path.display(),
+                    error = %err,
+                    "failed to remove uncommitted guarded file"
+                );
+            }
+        }
+    }
+}

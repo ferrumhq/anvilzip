@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/fastzip-types",
+    "crates/fastzip-guard",
 ]
 
 [workspace.package]
@@ -13,8 +14,11 @@ repository = "https://github.com/ferrumhq/fastzip"
 authors = ["FerrumHQ Contributors"]
 
 [workspace.dependencies]
+fastzip-types = { path = "crates/fastzip-types" }
 serde = { version = "1.0.230", features = ["derive"] }
+tempfile = "3.27.0"
 thiserror = "2.0.23"
+tracing = "0.1.45"
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
