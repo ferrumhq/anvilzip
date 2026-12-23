@@ -1,12 +1,12 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/fastzip-types",
-    "crates/fastzip-guard",
-    "crates/fastzip-entropy",
-    "crates/fastzip-formats",
-    "crates/fastzip-sandbox",
-    "crates/fastzip-cli",
+    "crates/anvilzip-types",
+    "crates/anvilzip-guard",
+    "crates/anvilzip-entropy",
+    "crates/anvilzip-formats",
+    "crates/anvilzip-sandbox",
+    "crates/anvilzip-cli",
 ]
 
 [workspace.package]
@@ -14,17 +14,17 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.93"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/ferrumhq/fastzip"
+repository = "https://github.com/ferrumhq/anvilzip"
 authors = ["FerrumHQ Contributors"]
 
 [workspace.dependencies]
 clap = { version = "4.5", features = ["derive"] }
 ctrlc = "3.4"
-fastzip-entropy = { path = "crates/fastzip-entropy" }
-fastzip-formats = { path = "crates/fastzip-formats" }
-fastzip-guard = { path = "crates/fastzip-guard" }
-fastzip-sandbox = { path = "crates/fastzip-sandbox" }
-fastzip-types = { path = "crates/fastzip-types" }
+anvilzip-entropy = { path = "crates/anvilzip-entropy" }
+anvilzip-formats = { path = "crates/anvilzip-formats" }
+anvilzip-guard = { path = "crates/anvilzip-guard" }
+anvilzip-sandbox = { path = "crates/anvilzip-sandbox" }
+anvilzip-types = { path = "crates/anvilzip-types" }
 flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
 indicatif = "0.18"
 libc = "0.2.192"

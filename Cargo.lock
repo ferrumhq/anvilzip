@@ -71,6 +71,84 @@ dependencies = [
 ]
 
 [[package]]
+name = "anvilzip-cli"
+version = "0.1.0"
+dependencies = [
+ "anvilzip-formats",
+ "anvilzip-guard",
+ "anvilzip-sandbox",
+ "anvilzip-types",
+ "clap",
+ "ctrlc",
+ "indicatif",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "zip",
+]
+
+[[package]]
+name = "anvilzip-entropy"
+version = "0.1.0"
+dependencies = [
+ "anvilzip-types",
+ "tempfile",
+]
+
+[[package]]
+name = "anvilzip-formats"
+version = "0.1.0"
+dependencies = [
+ "anvilzip-entropy",
+ "anvilzip-guard",
+ "anvilzip-types",
+ "flate2",
+ "lzma-rust2",
+ "sevenz-rust2",
+ "tar",
+ "tempfile",
+ "time",
+ "tracing",
+ "unrar-rs",
+ "zip",
+ "zstd",
+]
+
+[[package]]
+name = "anvilzip-guard"
+version = "0.1.0"
+dependencies = [
+ "anvilzip-types",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
+name = "anvilzip-sandbox"
+version = "0.1.0"
+dependencies = [
+ "anvilzip-formats",
+ "anvilzip-guard",
+ "anvilzip-types",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tracing",
+ "windows-sys 0.101.0",
+ "zeroize",
+ "zip",
+]
+
+[[package]]
+name = "anvilzip-types"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "thiserror",
+]
+
+[[package]]
 name = "arrayvec"
 version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -433,84 +511,6 @@ name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
-
-[[package]]
-name = "fastzip-cli"
-version = "0.1.0"
-dependencies = [
- "clap",
- "ctrlc",
- "fastzip-formats",
- "fastzip-guard",
- "fastzip-sandbox",
- "fastzip-types",
- "indicatif",
- "serde",
- "serde_json",
- "tempfile",
- "zip",
-]
-
-[[package]]
-name = "fastzip-entropy"
-version = "0.1.0"
-dependencies = [
- "fastzip-types",
- "tempfile",
-]
-
-[[package]]
-name = "fastzip-formats"
-version = "0.1.0"
-dependencies = [
- "fastzip-entropy",
- "fastzip-guard",
- "fastzip-types",
- "flate2",
- "lzma-rust2",
- "sevenz-rust2",
- "tar",
- "tempfile",
- "time",
- "tracing",
- "unrar-rs",
- "zip",
- "zstd",
-]
-
-[[package]]
-name = "fastzip-guard"
-version = "0.1.0"
-dependencies = [
- "fastzip-types",
- "tempfile",
- "tracing",
-]
-
-[[package]]
-name = "fastzip-sandbox"
-version = "0.1.0"
-dependencies = [
- "fastzip-formats",
- "fastzip-guard",
- "fastzip-types",
- "libc",
- "serde",
- "serde_json",
- "tempfile",
- "tracing",
- "windows-sys 0.101.0",
- "zeroize",
- "zip",
-]
-
-[[package]]
-name = "fastzip-types"
-version = "0.1.0"
-dependencies = [
- "serde",
- "thiserror",
-]
 
 [[package]]
 name = "filetime"
