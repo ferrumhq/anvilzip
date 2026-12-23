@@ -1,0 +1,266 @@
+use std::fs;
+use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
+
+use fastzip_formats::zip::{
+    ZipPackOptions, extract_file, extract_one_from_reader, extract_reader, list_file, list_reader,
+    pack_directory,
+};
+use fastzip_guard::{ExtractionPolicy, GuardContext};
+use fastzip_types::{CompressionMethod, FastZipError, QuotaKind, SafeRelativePath};
+use tempfile::TempDir;
+
+fn pseudo_random(len: usize) -> Vec<u8> {
+    let mut state: u64 = 0xD1B5_4A32_D192_ED03;
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        out.push((state >> 56) as u8);
+    }
+    out
+}
+
+struct CountingReader<R> {
+    inner: R,
+    bytes_read: u64,
+}
+
+impl<R> CountingReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            bytes_read: 0,
+        }
+    }
+}
+
+impl<R: Read> Read for CountingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.bytes_read += n as u64;
+        Ok(n)
+    }
+}
+
+impl<R: Seek> Seek for CountingReader<R> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+#[test]
+fn compatible_profile_routes_incompressible_to_store_and_text_to_deflate() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(src.join("nested")).unwrap();
+
+    let text_payload = "FastZip compatible Deflate payload\n".repeat(1024);
+    let mut jpeg_payload = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+    jpeg_payload.extend_from_slice(&pseudo_random(32 * 1024));
+    let random_payload = pseudo_random(32 * 1024);
+
+    fs::write(src.join("nested/doc.txt"), &text_payload).unwrap();
+    fs::write(src.join("photo.jpg"), &jpeg_payload).unwrap();
+    fs::write(src.join("blob.bin"), &random_payload).unwrap();
+
+    let archive = dir.path().join("out.zip");
+    let report = pack_directory(&src, &archive, &ZipPackOptions::compatible()).unwrap();
+    assert_eq!(report.files_compressed, 1);
+    assert_eq!(report.files_stored, 2);
+
+    let entries = list_file(&archive).unwrap();
+    let method_of = |name: &str| {
+        entries
+            .iter()
+            .find(|e| e.path.as_str() == name)
+            .expect("entry missing")
+            .method
+    };
+    assert_eq!(method_of("nested/doc.txt"), CompressionMethod::Deflate);
+    assert_eq!(method_of("photo.jpg"), CompressionMethod::Store);
+    assert_eq!(method_of("blob.bin"), CompressionMethod::Store);
+
+    let dest = dir.path().join("extracted");
+    let ext = extract_file(&archive, &dest, ExtractionPolicy::default()).unwrap();
+    assert_eq!(ext.files_extracted, 3);
+    assert_eq!(
+        fs::read_to_string(dest.join("nested/doc.txt")).unwrap(),
+        text_payload
+    );
+    assert_eq!(fs::read(dest.join("photo.jpg")).unwrap(), jpeg_payload);
+    assert_eq!(fs::read(dest.join("blob.bin")).unwrap(), random_payload);
+}
+
+#[test]
+fn opt_in_zstd_mode_uses_method_93_for_compressible_files() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+
+    let code = "pub fn fastzip() -> u32 { 42 }\n".repeat(2048);
+    let random = pseudo_random(24 * 1024);
+    fs::write(src.join("lib.rs"), &code).unwrap();
+    fs::write(src.join("enc.dat"), &random).unwrap();
+
+    let archive = dir.path().join("zstd.zip");
+    pack_directory(&src, &archive, &ZipPackOptions::with_zstd()).unwrap();
+
+    let entries = list_file(&archive).unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .find(|e| e.path.as_str() == "lib.rs")
+            .unwrap()
+            .method,
+        CompressionMethod::Zstd
+    );
+    assert_eq!(
+        entries
+            .iter()
+            .find(|e| e.path.as_str() == "enc.dat")
+            .unwrap()
+            .method,
+        CompressionMethod::Store
+    );
+
+    let dest = dir.path().join("out");
+    extract_file(&archive, &dest, ExtractionPolicy::default()).unwrap();
+    assert_eq!(fs::read_to_string(dest.join("lib.rs")).unwrap(), code);
+    assert_eq!(fs::read(dest.join("enc.dat")).unwrap(), random);
+}
+
+#[test]
+fn extract_one_seeks_directly_without_reading_unrelated_entries() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+
+    // Two large incompressible entries (512 KiB each) plus a small target entry at the end.
+    fs::write(src.join("a_big.bin"), pseudo_random(512 * 1024)).unwrap();
+    fs::write(src.join("b_big.bin"), pseudo_random(512 * 1024)).unwrap();
+    fs::write(src.join("z_target.txt"), b"hello single file").unwrap();
+
+    let archive_path = dir.path().join("random_access.zip");
+    pack_directory(&src, &archive_path, &ZipPackOptions::compatible()).unwrap();
+    let archive_bytes = fs::read(&archive_path).unwrap();
+
+    let dest = dir.path().join("out");
+    let mut guard = GuardContext::new(&dest, ExtractionPolicy::default()).unwrap();
+    let mut reader = CountingReader::new(Cursor::new(archive_bytes));
+    let target = SafeRelativePath::parse("z_target.txt").unwrap();
+
+    let written = extract_one_from_reader(&mut reader, &target, &mut guard).unwrap();
+    assert_eq!(written, 17);
+    assert_eq!(
+        fs::read(dest.join("z_target.txt")).unwrap(),
+        b"hello single file"
+    );
+    assert!(!dest.join("a_big.bin").exists());
+    assert!(
+        reader.bytes_read < 64 * 1024,
+        "extract_one read {} bytes; expected direct Central Directory seek",
+        reader.bytes_read
+    );
+}
+
+#[test]
+fn rejects_zip_slip_and_symlink_entries() {
+    // Craft a ZIP containing a traversal entry.
+    let mut buf = Cursor::new(Vec::new());
+    {
+        let mut w = zip::ZipWriter::new(&mut buf);
+        w.start_file("../escape.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        w.write_all(b"pwned").unwrap();
+        w.finish().unwrap();
+    }
+
+    assert!(matches!(
+        list_reader(Cursor::new(buf.get_ref())),
+        Err(FastZipError::InvalidPath(_))
+    ));
+
+    let dir = TempDir::new().unwrap();
+    let mut guard = GuardContext::new(dir.path(), ExtractionPolicy::default()).unwrap();
+    assert!(matches!(
+        extract_reader(Cursor::new(buf.get_ref()), &mut guard),
+        Err(FastZipError::InvalidPath(_))
+    ));
+
+    // Craft a ZIP containing a Unix symlink entry.
+    let mut sym_buf = Cursor::new(Vec::new());
+    {
+        let mut w = zip::ZipWriter::new(&mut sym_buf);
+        w.add_symlink(
+            "link",
+            "../../../etc/passwd",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        w.finish().unwrap();
+    }
+
+    let mut guard2 = GuardContext::new(dir.path(), ExtractionPolicy::default()).unwrap();
+    assert!(matches!(
+        extract_reader(Cursor::new(sym_buf.get_ref()), &mut guard2),
+        Err(FastZipError::SymlinkBlocked { .. })
+    ));
+}
+
+#[test]
+fn aborts_zip_bomb_and_removes_partial_output() {
+    // 4 MiB of zeroes compresses to ~4 KiB (> 1000x ratio).
+    let mut bomb_buf = Cursor::new(Vec::new());
+    {
+        let mut w = zip::ZipWriter::new(&mut bomb_buf);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        w.start_file("bomb.bin", opts).unwrap();
+        let chunk = vec![0u8; 64 * 1024];
+        for _ in 0..64 {
+            w.write_all(&chunk).unwrap();
+        }
+        w.finish().unwrap();
+    }
+
+    let dir = TempDir::new().unwrap();
+    let policy = ExtractionPolicy {
+        max_entry_bytes: 16 * 1024 * 1024,
+        max_total_bytes: 16 * 1024 * 1024,
+        max_compression_ratio: Some(100),
+        ratio_check_min_bytes: 64 * 1024,
+        ..ExtractionPolicy::default()
+    };
+    let mut guard = GuardContext::new(dir.path(), policy).unwrap();
+    let err = extract_reader(Cursor::new(bomb_buf.get_ref()), &mut guard).unwrap_err();
+    assert!(matches!(
+        err,
+        FastZipError::QuotaExceeded {
+            kind: QuotaKind::CompressionRatio,
+            ..
+        }
+    ));
+    assert!(!dir.path().join("bomb.bin").exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn propagates_windows_motw_on_zip_extraction() {
+    use fastzip_guard::{MotwTag, read_motw, write_motw};
+
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("tool.exe"), b"MZ\x90\x00test").unwrap();
+
+    let archive = dir.path().join("downloaded.zip");
+    pack_directory(&src, &archive, &ZipPackOptions::compatible()).unwrap();
+
+    let tag = MotwTag::internet();
+    write_motw(&archive, &tag).unwrap();
+
+    let dest = dir.path().join("out");
+    extract_file(&archive, &dest, ExtractionPolicy::default()).unwrap();
+    assert_eq!(read_motw(&dest.join("tool.exe")).unwrap(), Some(tag));
+}

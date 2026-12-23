@@ -1,0 +1,22 @@
+[package]
+name = "fastzip-formats"
+description = "Archive format engines (.zip, seekable .tar.zst, .7z) integrated with fastzip-guard and fastzip-entropy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+fastzip-entropy.workspace = true
+fastzip-guard.workspace = true
+fastzip-types.workspace = true
+tracing.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
