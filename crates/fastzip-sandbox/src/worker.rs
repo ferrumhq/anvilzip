@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -13,15 +13,15 @@ use fastzip_types::{ArchiveFormat, EntryMetadata, Result, SafeRelativePath};
 
 use crate::ipc::{
     ExtractSummary, ExtractionPolicyDto, SandboxSelfTestReport, SandboxStatus, WorkerEnvelope,
-    WorkerRequest, WorkerResponse, read_frame, write_frame,
+    WorkerRequest, WorkerResponse, read_frame, write_entries_chunks, write_frame,
 };
 use crate::platform::apply_worker_sandbox;
 
 /// Entry point executed inside the isolated worker process.
 ///
 /// Reads a single [`WorkerEnvelope`] from `stdin`, enforces OS sandbox restrictions before
-/// touching any archive path, executes the requested operation, and writes the
-/// [`WorkerResponse`] frame to `stdout`.
+/// touching any archive path, executes the requested operation, and writes one or more
+/// [`WorkerResponse`] frames to `stdout`.
 ///
 /// # Errors
 ///
@@ -35,19 +35,25 @@ pub fn run_worker_stdio() -> Result<()> {
 
     let envelope: WorkerEnvelope = read_frame(&mut reader)?;
 
-    let response = match apply_worker_sandbox(&envelope.sandbox) {
-        Ok(status) => dispatch_request(status, &envelope.inherited_handles, envelope.request),
-        Err(err) => WorkerResponse::from_error(&err),
+    let status = match apply_worker_sandbox(&envelope.sandbox) {
+        Ok(status) => status,
+        Err(err) => return write_frame(&mut writer, &WorkerResponse::from_error(&err)),
     };
 
-    write_frame(&mut writer, &response)
+    dispatch_request(
+        status,
+        &envelope.inherited_handles,
+        envelope.request,
+        &mut writer,
+    )
 }
 
-fn dispatch_request(
+fn dispatch_request<W: Write>(
     status: SandboxStatus,
     inherited_handles: &[(PathBuf, u64)],
     request: WorkerRequest,
-) -> WorkerResponse {
+    writer: &mut W,
+) -> Result<()> {
     match request {
         WorkerRequest::List {
             archive_path,
@@ -59,8 +65,8 @@ fn dispatch_request(
             format,
             password.as_deref(),
         ) {
-            Ok(entries) => WorkerResponse::Entries(entries),
-            Err(err) => WorkerResponse::from_error(&err),
+            Ok(entries) => write_entries_chunks(writer, &entries),
+            Err(err) => write_frame(writer, &WorkerResponse::from_error(&err)),
         },
         WorkerRequest::Extract {
             archive_path,
@@ -70,27 +76,33 @@ fn dispatch_request(
             password,
             target,
             source_motw_raw,
-        } => match handle_extract(
-            &archive_path,
-            inherited_handles,
-            format,
-            &dest_root,
-            policy,
-            password.as_deref(),
-            target.as_ref(),
-            source_motw_raw,
-        ) {
-            Ok(summary) => WorkerResponse::Extracted(summary),
-            Err(err) => WorkerResponse::from_error(&err),
-        },
+        } => {
+            let response = match handle_extract(
+                &archive_path,
+                inherited_handles,
+                format,
+                &dest_root,
+                policy,
+                password.as_deref(),
+                target.as_ref(),
+                source_motw_raw,
+            ) {
+                Ok(summary) => WorkerResponse::Extracted(summary),
+                Err(err) => WorkerResponse::from_error(&err),
+            };
+            write_frame(writer, &response)
+        }
         WorkerRequest::SelfTest {
             forbidden_path,
             allowed_write_dir,
-        } => WorkerResponse::SelfTest(run_self_test(
-            status,
-            forbidden_path.as_deref(),
-            allowed_write_dir.as_deref(),
-        )),
+        } => write_frame(
+            writer,
+            &WorkerResponse::SelfTest(run_self_test(
+                status,
+                forbidden_path.as_deref(),
+                allowed_write_dir.as_deref(),
+            )),
+        ),
     }
 }
 
@@ -255,4 +267,126 @@ fn probe_network_socket_blocked() -> bool {
         std::time::Duration::from_millis(200),
     )
     .is_err_and(|err| err.kind() == io::ErrorKind::PermissionDenied)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use ::zip::write::SimpleFileOptions;
+    use ::zip::{CompressionMethod, ZipWriter};
+    use fastzip_types::FastZipError;
+
+    use super::*;
+    use crate::broker::{WorkerOutcome, read_list_stream};
+    use crate::ipc::{MAX_LIST_CHUNK_ENTRIES, write_entries_chunks_with_limits};
+
+    fn make_zip_entries(names: &[String]) -> Vec<EntryMetadata> {
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zw = ZipWriter::new(&mut cursor);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            for name in names {
+                zw.start_file(name, opts).expect("start zip entry");
+            }
+            zw.finish().expect("finish zip");
+        }
+        cursor.set_position(0);
+        zip::list_reader(cursor).expect("list in-memory zip")
+    }
+
+    fn decode_all_chunks(buf: &[u8]) -> Vec<(usize, bool, usize)> {
+        let mut cursor = Cursor::new(buf);
+        let mut stats = Vec::new();
+        while usize::try_from(cursor.position()).expect("pos") < buf.len() {
+            let start = usize::try_from(cursor.position()).expect("pos");
+            let WorkerResponse::EntriesChunk { entries, done } =
+                read_frame::<_, WorkerResponse>(&mut cursor).expect("decode chunk")
+            else {
+                panic!("expected EntriesChunk");
+            };
+            let end = usize::try_from(cursor.position()).expect("pos");
+            stats.push((entries.len(), done, end - start - 4));
+        }
+        stats
+    }
+
+    fn read_ok(buf: &[u8], max_entries: usize) -> Vec<EntryMetadata> {
+        match read_list_stream(Cursor::new(buf), max_entries).expect("read list stream") {
+            WorkerOutcome::Ok(entries) => entries,
+            _ => panic!("expected WorkerOutcome::Ok"),
+        }
+    }
+
+    #[test]
+    fn list_chunking_handles_empty_large_and_long_path_streams() {
+        let mut empty_buf = Vec::new();
+        write_entries_chunks(&mut empty_buf, &[]).expect("write empty");
+        let empty_stats = decode_all_chunks(&empty_buf);
+        assert_eq!(empty_stats.len(), 1);
+        assert!(empty_stats[0].1);
+        assert_eq!(read_ok(&empty_buf, 10).len(), 0);
+
+        let names: Vec<String> = (0..2_500).map(|i| format!("entry_{i:04}.txt")).collect();
+        let mut large_buf = Vec::new();
+        write_entries_chunks(&mut large_buf, &make_zip_entries(&names)).expect("write large");
+        let stats = decode_all_chunks(&large_buf);
+        assert_eq!(
+            stats.iter().map(|&(n, d, _)| (n, d)).collect::<Vec<_>>(),
+            vec![
+                (MAX_LIST_CHUNK_ENTRIES, false),
+                (MAX_LIST_CHUNK_ENTRIES, false),
+                (2_500 - 2 * MAX_LIST_CHUNK_ENTRIES, true),
+            ]
+        );
+        let decoded = read_ok(&large_buf, 2_500);
+        assert_eq!(decoded.len(), 2_500);
+        assert_eq!(decoded[0].path.as_str(), "entry_0000.txt");
+        assert_eq!(decoded[2_499].path.as_str(), "entry_2499.txt");
+
+        let seg = "a".repeat(200);
+        let long_names: Vec<String> = (0..64)
+            .map(|i| format!("{seg}/{seg}/{seg}/{seg}/f_{i:03}.txt"))
+            .collect();
+        let target_bytes = 8 * 1024;
+        let mut long_buf = Vec::new();
+        write_entries_chunks_with_limits(
+            &mut long_buf,
+            &make_zip_entries(&long_names),
+            MAX_LIST_CHUNK_ENTRIES,
+            target_bytes,
+        )
+        .expect("write long paths");
+        let long_stats = decode_all_chunks(&long_buf);
+        assert!(long_stats.len() > 1);
+        assert!(long_stats.iter().all(|(_, _, b)| *b <= target_bytes));
+        assert!(long_stats.last().is_some_and(|(_, done, _)| *done));
+        assert_eq!(read_ok(&long_buf, 64).len(), 64);
+    }
+
+    #[test]
+    fn broker_stream_rejects_excess_entries_and_empty_non_final_chunk() {
+        let names: Vec<String> = (0..12).map(|i| format!("f_{i:02}.txt")).collect();
+        let mut buf = Vec::new();
+        write_entries_chunks_with_limits(&mut buf, &make_zip_entries(&names), 5, 64 * 1024)
+            .expect("write chunks");
+        assert!(matches!(
+            read_list_stream(Cursor::new(buf), 8).expect("read stream"),
+            WorkerOutcome::ProtocolError(FastZipError::CorruptArchive { .. })
+        ));
+
+        let mut bad_buf = Vec::new();
+        write_frame(
+            &mut bad_buf,
+            &WorkerResponse::EntriesChunk {
+                entries: Vec::new(),
+                done: false,
+            },
+        )
+        .expect("write bad chunk");
+        assert!(matches!(
+            read_list_stream(Cursor::new(bad_buf), 100).expect("read bad stream"),
+            WorkerOutcome::ProtocolError(FastZipError::CorruptArchive { .. })
+        ));
+    }
 }
