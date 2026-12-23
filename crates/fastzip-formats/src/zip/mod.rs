@@ -12,7 +12,9 @@ use fastzip_types::{CompressionMethod, FastZipError};
 use crate::common::default_worker_threads;
 
 pub use extract::{
-    extract_file, extract_one_from_file, extract_one_from_reader, extract_reader, list_file,
+    extract_file, extract_file_with_password, extract_one_from_file,
+    extract_one_from_file_with_password, extract_one_from_reader,
+    extract_one_from_reader_with_password, extract_reader, extract_reader_with_password, list_file,
     list_reader,
 };
 pub use pack::{pack_directory, pack_entries_to_writer};
@@ -83,6 +85,9 @@ pub(super) fn map_zip_error(err: ZipError) -> FastZipError {
             io::ErrorKind::NotFound,
             "entry not found in zip archive",
         )),
+        ZipError::InvalidPassword => FastZipError::CorruptArchive {
+            context: "invalid password for encrypted zip archive".to_owned(),
+        },
         other => FastZipError::CorruptArchive {
             context: other.to_string(),
         },

@@ -155,7 +155,9 @@ fn handle_extract(
 
     if let Some(target_path) = target {
         let bytes_written = match format {
-            ArchiveFormat::Zip => zip::extract_one_from_reader(file, target_path, &mut guard)?,
+            ArchiveFormat::Zip => {
+                zip::extract_one_from_reader_with_password(file, password, target_path, &mut guard)?
+            }
             ArchiveFormat::SevenZ => seven_z::extract_one_from_reader_with_password(
                 file,
                 password,
@@ -186,7 +188,7 @@ fn handle_extract(
     }
 
     let report = match format {
-        ArchiveFormat::Zip => zip::extract_reader(file, &mut guard)?,
+        ArchiveFormat::Zip => zip::extract_reader_with_password(file, password, &mut guard)?,
         ArchiveFormat::SevenZ => seven_z::extract_reader_with_password(file, password, &mut guard)?,
         ArchiveFormat::TarZst => tar_zst::extract_reader(file, &mut guard)?,
         ArchiveFormat::TarGz => tar_gz::extract_reader(file, &mut guard)?,

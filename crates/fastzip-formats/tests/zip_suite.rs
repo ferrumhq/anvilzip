@@ -2,8 +2,9 @@ use std::fs;
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 
 use fastzip_formats::zip::{
-    ZipPackOptions, extract_file, extract_one_from_reader, extract_reader, list_file, list_reader,
-    pack_directory,
+    ZipPackOptions, extract_file, extract_file_with_password, extract_one_from_file_with_password,
+    extract_one_from_reader, extract_one_from_reader_with_password, extract_reader,
+    extract_reader_with_password, list_file, list_reader, pack_directory,
 };
 use fastzip_guard::{ExtractionPolicy, GuardContext};
 use fastzip_types::{CompressionMethod, FastZipError, QuotaKind, SafeRelativePath};
@@ -562,4 +563,271 @@ fn parallel_batch_packs_250_small_files_in_order_and_extracts_intact() {
     for (name, payload) in &expected {
         assert_eq!(fs::read(dest.join(name)).unwrap(), *payload);
     }
+}
+
+#[test]
+fn nested_dirs_mixed_compressible_stored_and_empty_files_pack_and_extract() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(src.join("d1/sub")).unwrap();
+    fs::create_dir_all(src.join("d2/deep/leaf")).unwrap();
+    fs::create_dir_all(src.join("d3/empty_dir")).unwrap();
+
+    let fixtures: [(&str, Vec<u8>, CompressionMethod); 8] = [
+        (
+            "d1/01_text.txt",
+            "compressible line\n".repeat(400).into_bytes(),
+            CompressionMethod::Deflate,
+        ),
+        ("d1/02_empty.bin", Vec::new(), CompressionMethod::Store),
+        (
+            "d1/sub/03_rand.bin",
+            pseudo_random(12 * 1024),
+            CompressionMethod::Store,
+        ),
+        (
+            "d1/sub/04_small.txt",
+            "short repeatable text ".repeat(32).into_bytes(),
+            CompressionMethod::Deflate,
+        ),
+        (
+            "d2/01_rand_large_sample.bin",
+            pseudo_random(96 * 1024),
+            CompressionMethod::Store,
+        ),
+        (
+            "d2/deep/leaf/02_code.rs",
+            "fn main() { println!(\"fastzip\"); }\n"
+                .repeat(600)
+                .into_bytes(),
+            CompressionMethod::Deflate,
+        ),
+        (
+            "d2/deep/leaf/03_zero.dat",
+            Vec::new(),
+            CompressionMethod::Store,
+        ),
+        (
+            "root_notes.md",
+            "markdown payload\n".repeat(300).into_bytes(),
+            CompressionMethod::Deflate,
+        ),
+    ];
+    for (rel, data, _) in &fixtures {
+        fs::write(src.join(rel), data).unwrap();
+    }
+
+    let archive = dir.path().join("nested_mixed.zip");
+    let opts = ZipPackOptions {
+        threads: 4,
+        ..ZipPackOptions::compatible()
+    };
+    let report = pack_directory(&src, &archive, &opts).unwrap();
+    assert_eq!((report.files_compressed, report.files_stored), (4, 4));
+
+    let listed = list_file(&archive).unwrap();
+    for (rel, _, expected_method) in &fixtures {
+        let entry = listed
+            .iter()
+            .find(|e| e.path.as_str() == *rel)
+            .expect("entry missing");
+        assert_eq!(entry.method, *expected_method, "method mismatch for {rel}");
+    }
+
+    let dest = dir.path().join("out");
+    let ext = extract_file(&archive, &dest, ExtractionPolicy::default()).unwrap();
+    assert_eq!(ext.files_extracted, 8);
+    assert!(dest.join("d3/empty_dir").is_dir());
+    for (rel, data, _) in &fixtures {
+        assert_eq!(fs::read(dest.join(rel)).unwrap(), *data);
+    }
+}
+
+#[test]
+fn aes_encrypted_zip_extract_and_extract_one_with_password() {
+    let dir = TempDir::new().unwrap();
+    let archive_path = dir.path().join("encrypted.zip");
+    let secret_a = b"top secret alpha payload\n".repeat(64);
+    let secret_b = pseudo_random(8 * 1024);
+
+    {
+        let file = fs::File::create(&archive_path).unwrap();
+        let mut zw = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .with_aes_encryption(zip::AesMode::Aes256, "fastzip-aes-pass");
+        zw.start_file("docs/secret.txt", opts).unwrap();
+        zw.write_all(&secret_a).unwrap();
+        zw.start_file("bin/key.bin", opts).unwrap();
+        zw.write_all(&secret_b).unwrap();
+        zw.finish().unwrap();
+    }
+
+    let listed = list_file(&archive_path).unwrap();
+    assert_eq!(listed.len(), 2);
+    assert!(listed.iter().all(|e| e.encrypted));
+
+    let no_pw_dest = dir.path().join("no_pw");
+    assert!(extract_file(&archive_path, &no_pw_dest, ExtractionPolicy::default()).is_err());
+    assert!(!no_pw_dest.join("docs/secret.txt").exists());
+
+    let bad_pw_dest = dir.path().join("bad_pw");
+    assert!(
+        extract_file_with_password(
+            &archive_path,
+            Some("wrong-pass"),
+            &bad_pw_dest,
+            ExtractionPolicy::default(),
+        )
+        .is_err()
+    );
+    assert!(!bad_pw_dest.join("docs/secret.txt").exists());
+
+    let ok_dest = dir.path().join("ok_all");
+    let report = extract_file_with_password(
+        &archive_path,
+        Some("fastzip-aes-pass"),
+        &ok_dest,
+        ExtractionPolicy::default(),
+    )
+    .unwrap();
+    assert_eq!(report.files_extracted, 2);
+    assert_eq!(fs::read(ok_dest.join("docs/secret.txt")).unwrap(), secret_a);
+    assert_eq!(fs::read(ok_dest.join("bin/key.bin")).unwrap(), secret_b);
+
+    let target = SafeRelativePath::parse("bin/key.bin").unwrap();
+    let one_bad = dir.path().join("one_bad");
+    assert!(
+        extract_one_from_file_with_password(
+            &archive_path,
+            Some("wrong-pass"),
+            &target,
+            &one_bad,
+            ExtractionPolicy::default(),
+        )
+        .is_err()
+    );
+    assert!(
+        extract_one_from_file_with_password(
+            &archive_path,
+            None,
+            &target,
+            &one_bad,
+            ExtractionPolicy::default(),
+        )
+        .is_err()
+    );
+
+    let one_ok = dir.path().join("one_ok");
+    let written = extract_one_from_file_with_password(
+        &archive_path,
+        Some("fastzip-aes-pass"),
+        &target,
+        &one_ok,
+        ExtractionPolicy::default(),
+    )
+    .unwrap();
+    assert_eq!(written, secret_b.len() as u64);
+    assert_eq!(fs::read(one_ok.join("bin/key.bin")).unwrap(), secret_b);
+    assert!(!one_ok.join("docs/secret.txt").exists());
+
+    // Reader variants roundtrip cleanly too.
+    let bytes = fs::read(&archive_path).unwrap();
+    let mut g_all =
+        GuardContext::new(&dir.path().join("reader_all"), ExtractionPolicy::default()).unwrap();
+    extract_reader_with_password(Cursor::new(&bytes), Some("fastzip-aes-pass"), &mut g_all)
+        .unwrap();
+    let mut g_one =
+        GuardContext::new(&dir.path().join("reader_one"), ExtractionPolicy::default()).unwrap();
+    let rw = extract_one_from_reader_with_password(
+        Cursor::new(&bytes),
+        Some("fastzip-aes-pass"),
+        &target,
+        &mut g_one,
+    )
+    .unwrap();
+    assert_eq!(rw, secret_b.len() as u64);
+}
+
+#[test]
+fn pack_writes_extended_timestamp_extra_field_and_exact_utc_roundtrip() {
+    use std::time::UNIX_EPOCH;
+
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(src.join("sub")).unwrap();
+    fs::write(
+        src.join("sub/a.txt"),
+        "hello extended timestamp\n".repeat(64),
+    )
+    .unwrap();
+    fs::write(src.join("b.bin"), pseudo_random(8 * 1024)).unwrap();
+
+    let expected_secs = |rel: &str| {
+        i64::try_from(
+            fs::metadata(src.join(rel))
+                .unwrap()
+                .modified()
+                .unwrap()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .unwrap()
+    };
+    let expected = [
+        ("sub", expected_secs("sub")),
+        ("sub/a.txt", expected_secs("sub/a.txt")),
+        ("b.bin", expected_secs("b.bin")),
+    ];
+
+    let archive = dir.path().join("ext_ts.zip");
+    pack_directory(
+        &src,
+        &archive,
+        &ZipPackOptions {
+            threads: 4,
+            ..ZipPackOptions::compatible()
+        },
+    )
+    .unwrap();
+
+    let mut raw_zip = zip::ZipArchive::new(fs::File::open(&archive).unwrap()).unwrap();
+    for idx in 0..raw_zip.len() {
+        let entry = raw_zip.by_index_raw(idx).unwrap();
+        let has_ut = entry.extra_data_fields().any(
+            |f| matches!(f, zip::ExtraField::ExtendedTimestamp(ts) if ts.mod_time().is_some()),
+        );
+        assert!(has_ut, "missing 0x5455 ExtendedTimestamp on entry {idx}");
+    }
+
+    let listed = list_file(&archive).unwrap();
+    for (name, exp_secs) in expected {
+        let got = listed
+            .iter()
+            .find(|e| e.path.as_str() == name)
+            .expect("entry missing")
+            .modified_unix_secs;
+        assert_eq!(got, Some(exp_secs), "exact UTC mtime mismatch for {name}");
+    }
+
+    // Extended Timestamp (0x5455) must take precedence over DOS last_modified when both exist.
+    let mut buf = Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut buf);
+        let dos_dt = zip::DateTime::from_date_and_time(2020, 1, 1, 0, 0, 0).unwrap();
+        let ut_secs: u32 = 1_709_210_097; // odd second, distinct from DOS 2020-01-01
+        let mut opts = zip::write::SimpleFileOptions::default()
+            .last_modified_time(dos_dt)
+            .into_full_options();
+        let mut payload = [0u8; 5];
+        payload[0] = 0x01;
+        payload[1..5].copy_from_slice(&ut_secs.to_le_bytes());
+        opts.add_extra_field(0x5455, payload, false).unwrap();
+        zw.start_file("ut_priority.txt", opts).unwrap();
+        zw.write_all(b"utc").unwrap();
+        zw.finish().unwrap();
+    }
+    let parsed = list_reader(Cursor::new(buf.get_ref())).unwrap();
+    assert_eq!(parsed[0].modified_unix_secs, Some(1_709_210_097));
 }
