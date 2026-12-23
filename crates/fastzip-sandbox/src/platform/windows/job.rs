@@ -2,6 +2,7 @@ use std::io;
 use std::mem::{size_of, zeroed};
 use std::path::Path;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use fastzip_types::{FastZipError, Result};
@@ -34,9 +35,6 @@ const JOB_OBJECT_UILIMIT_ALL_FLAGS: u32 = JOB_OBJECT_UILIMIT_HANDLES
     | JOB_OBJECT_UILIMIT_GLOBALATOMS
     | JOB_OBJECT_UILIMIT_DESKTOP
     | JOB_OBJECT_UILIMIT_EXITWINDOWS;
-
-const EXCLUSIVE_POLL_INTERVAL: Duration = Duration::from_millis(50);
-const EXCLUSIVE_POLL_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn create_sandbox_job(memory_limit_bytes: u64) -> Result<OwnedHandle> {
     // SAFETY: Creating an anonymous Job Object with default security descriptor.
@@ -154,11 +152,20 @@ impl ProcessTreeTracker {
     }
 }
 
-/// Waits until no external process holds an open handle to `path` (handles single-instance
-/// Windows apps like Notepad/VS Code that hand the path off to an already-running process).
-pub fn wait_for_exclusive_file_access(path: &Path) -> io::Result<()> {
+/// Waits until no external process holds an open handle to `path`.
+///
+/// While `ERROR_SHARING_VIOLATION` persists, this waits indefinitely unless `max_wait`
+/// expires or `cancel` becomes `true`, so a viewer reading a file for longer than a fixed
+/// timeout never has the file shredded underneath it.
+pub fn wait_for_exclusive_file_access(
+    path: &Path,
+    poll_interval: Duration,
+    max_wait: Option<Duration>,
+    cancel: Option<&AtomicBool>,
+) -> io::Result<()> {
     let wide = to_wide_null(path.as_os_str());
-    let deadline = Instant::now() + EXCLUSIVE_POLL_TIMEOUT;
+    let poll = poll_interval.max(Duration::from_millis(1));
+    let deadline = max_wait.map(|limit| Instant::now() + limit);
     loop {
         // SAFETY: `wide` is NUL-terminated; `dwShareMode = 0` probes exclusive access.
         let handle = unsafe {
@@ -180,12 +187,21 @@ pub fn wait_for_exclusive_file_access(path: &Path) -> io::Result<()> {
         if err.kind() == io::ErrorKind::NotFound {
             return Ok(());
         }
-        if err.raw_os_error() == Some(ERROR_SHARING_VIOLATION.cast_signed())
-            && Instant::now() < deadline
-        {
-            std::thread::sleep(EXCLUSIVE_POLL_INTERVAL);
-            continue;
+        if err.raw_os_error() != Some(ERROR_SHARING_VIOLATION.cast_signed()) {
+            return Err(err);
         }
-        return Err(err);
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "cancelled while waiting for external viewer to release temp file",
+            ));
+        }
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "timed out waiting for external viewer to release temp file",
+            ));
+        }
+        std::thread::sleep(poll);
     }
 }

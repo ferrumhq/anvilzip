@@ -3,10 +3,13 @@ use std::io;
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use fastzip_types::{FastZipError, Result};
+use tracing::warn;
 use windows_sys::Win32::Security::Isolation::{
-    CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
+    CreateAppContainerProfile, DeleteAppContainerProfile,
 };
 use windows_sys::Win32::Security::{
     FreeSid, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, PSID,
@@ -17,64 +20,90 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken}
 
 use super::{OwnedHandle, to_wide_null};
 
-const APPCONTAINER_NAME: &str = "FerrumHQ.FastZip.Worker";
+const APPCONTAINER_PREFIX: &str = "FerrumHQ.FastZip.S";
 const APPCONTAINER_DISPLAY: &str = "FastZip Sandbox Worker";
 const APPCONTAINER_DESC: &str = "Isolated unprivileged archive parser and extractor";
 const HRESULT_ALREADY_EXISTS: i32 = -2_147_024_713; // 0x8007_00B7
 
 static PROFILE_LOCK: Mutex<()> = Mutex::new(());
+static PROFILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-pub struct AppContainerSid(PSID);
+/// Ephemeral per-worker `AppContainer` profile isolated from all concurrent workers
+/// and deleted automatically on drop.
+pub struct AppContainerProfile {
+    name_wide: Vec<u16>,
+    sid: PSID,
+}
 
-impl AppContainerSid {
-    pub fn ensure_profile() -> Result<Self> {
+impl AppContainerProfile {
+    pub fn create_ephemeral() -> Result<Self> {
         let _guard = PROFILE_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let name = to_wide_null(OsStr::new(APPCONTAINER_NAME));
+        let pid = std::process::id();
+        let tag = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0u32, |d| {
+                u32::try_from(d.as_millis() & 0xFFFF_FFFF).unwrap_or(0)
+            });
         let display = to_wide_null(OsStr::new(APPCONTAINER_DISPLAY));
         let desc = to_wide_null(OsStr::new(APPCONTAINER_DESC));
-        let mut sid: PSID = null_mut();
 
-        // SAFETY: All wide strings are NUL-terminated; `sid` is a valid out-pointer.
-        let hr = unsafe {
-            CreateAppContainerProfile(
-                name.as_ptr(),
-                display.as_ptr(),
-                desc.as_ptr(),
-                null(),
-                0,
-                &raw mut sid,
-            )
-        };
-        if hr >= 0 && !sid.is_null() {
-            return Ok(Self(sid));
-        }
-        if hr != HRESULT_ALREADY_EXISTS {
-            return Err(FastZipError::Io(io::Error::from_raw_os_error(hr)));
+        for _ in 0..16 {
+            let seq = PROFILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let name = format!("{APPCONTAINER_PREFIX}.{pid:x}.{tag:x}.{seq:x}");
+            let name_wide = to_wide_null(OsStr::new(&name));
+            let mut sid: PSID = null_mut();
+
+            // SAFETY: All wide strings are NUL-terminated; `sid` is a valid out-pointer.
+            let hr = unsafe {
+                CreateAppContainerProfile(
+                    name_wide.as_ptr(),
+                    display.as_ptr(),
+                    desc.as_ptr(),
+                    null(),
+                    0,
+                    &raw mut sid,
+                )
+            };
+            if hr >= 0 && !sid.is_null() {
+                return Ok(Self { name_wide, sid });
+            }
+            if hr != HRESULT_ALREADY_EXISTS {
+                return Err(FastZipError::Io(io::Error::from_raw_os_error(hr)));
+            }
         }
 
-        // SAFETY: `name` is NUL-terminated; `sid` receives a freshly allocated SID freed via `FreeSid`.
-        let derive_hr =
-            unsafe { DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &raw mut sid) };
-        if derive_hr < 0 || sid.is_null() {
-            return Err(FastZipError::Io(io::Error::from_raw_os_error(derive_hr)));
-        }
-        Ok(Self(sid))
+        Err(FastZipError::Io(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "failed to allocate unique ephemeral AppContainer profile",
+        )))
     }
 
     pub const fn as_psid(&self) -> PSID {
-        self.0
+        self.sid
     }
 }
 
-impl Drop for AppContainerSid {
+impl Drop for AppContainerProfile {
     fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: `self.0` was allocated by `CreateAppContainerProfile` or
-            // `DeriveAppContainerSidFromAppContainerName` and is freed once here.
+        {
+            let _guard = PROFILE_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // SAFETY: `self.name_wide` is NUL-terminated.
+            let hr = unsafe { DeleteAppContainerProfile(self.name_wide.as_ptr()) };
+            if hr < 0 {
+                warn!(
+                    hresult = format_args!("0x{:08X}", hr.cast_unsigned()),
+                    "DeleteAppContainerProfile failed for ephemeral worker profile"
+                );
+            }
+        }
+        if !self.sid.is_null() {
+            // SAFETY: `self.sid` was allocated by `CreateAppContainerProfile` and is freed once here.
             unsafe {
-                FreeSid(self.0);
+                FreeSid(self.sid);
             }
         }
     }

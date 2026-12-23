@@ -9,7 +9,7 @@ pub use ipc::{
     ExtractionPolicyDto, SandboxSelfTestReport, SandboxStatus, WorkerErrorKind, WorkerRequest,
     WorkerResponse,
 };
-pub use secure_temp::{SecureTempDir, SecureTempFile};
+pub use secure_temp::{SecureTempDir, SecureTempFile, ViewerWatchOptions};
 pub use worker::run_worker_stdio;
 
 /// CLI flag passed by [`Broker`] when spawning the current executable as an isolated worker.

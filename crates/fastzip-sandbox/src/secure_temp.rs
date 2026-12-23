@@ -2,15 +2,65 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Child;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fastzip_types::{FastZipError, Result, SafeRelativePath};
 use tracing::warn;
 use zeroize::{Zeroize, Zeroizing};
 
 const WIPE_CHUNK_SIZE: usize = 64 * 1024;
+pub const DEFAULT_HANDOFF_GRACE: Duration = Duration::from_millis(1000);
+pub const DEFAULT_EXCLUSIVE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Controls how [`SecureTempFile::watch_and_shred_with_options`] waits for a viewer process
+/// and any single-instance handoff host before zeroizing and deleting the file.
+#[derive(Debug, Clone)]
+pub struct ViewerWatchOptions {
+    pub handoff_grace: Duration,
+    pub poll_interval: Duration,
+    pub max_wait: Option<Duration>,
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
+impl Default for ViewerWatchOptions {
+    fn default() -> Self {
+        Self {
+            handoff_grace: DEFAULT_HANDOFF_GRACE,
+            poll_interval: DEFAULT_EXCLUSIVE_POLL_INTERVAL,
+            max_wait: None,
+            cancel: None,
+        }
+    }
+}
+
+impl ViewerWatchOptions {
+    #[must_use]
+    pub const fn with_handoff_grace(mut self, grace: Duration) -> Self {
+        self.handoff_grace = grace;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_poll_interval(mut self, interval: Duration) -> Self {
+        self.poll_interval = interval;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_max_wait(mut self, max_wait: Option<Duration>) -> Self {
+        self.max_wait = max_wait;
+        self
+    }
+
+    #[must_use]
+    pub fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+}
 
 /// Private temporary directory for viewing sensitive files from encrypted archives.
 ///
@@ -107,13 +157,33 @@ impl SecureTempFile {
     }
 
     /// Waits for an external viewer `child` process (and on Windows its entire Job Object
-    /// process tree plus any single-instance handoff handle) to finish with the file, then
-    /// unconditionally overwrites the temporary file with zeroes and deletes it.
+    /// process tree plus any single-instance handoff handle) to finish with the file using
+    /// [`ViewerWatchOptions::default`], then overwrites the file with zeroes and deletes it.
     ///
     /// # Errors
     ///
     /// Returns [`FastZipError::Io`] if waiting on `child` or shredding the file fails.
-    pub fn watch_and_shred(mut self, mut child: Child) -> Result<std::process::ExitStatus> {
+    pub fn watch_and_shred(self, child: Child) -> Result<std::process::ExitStatus> {
+        self.watch_and_shred_with_options(child, &ViewerWatchOptions::default())
+    }
+
+    /// Waits for `child` according to `options`, then overwrites the temporary file with
+    /// zeroes and deletes it once exclusive access is available.
+    ///
+    /// If waiting is cancelled or reaches `options.max_wait` while an external viewer still
+    /// holds the file open, this returns an error without destructively shredding the file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FastZipError::Io`] if waiting is interrupted/timed out, waiting on `child`
+    /// fails, or shredding fails.
+    pub fn watch_and_shred_with_options(
+        mut self,
+        mut child: Child,
+        options: &ViewerWatchOptions,
+    ) -> Result<std::process::ExitStatus> {
+        let started_at = Instant::now();
+
         #[cfg(windows)]
         let tracker = {
             use std::os::windows::io::AsRawHandle;
@@ -134,24 +204,46 @@ impl SecureTempFile {
         let status_res = child.wait();
 
         #[cfg(windows)]
+        if let Some(tracker) = tracker
+            && let Err(err) = tracker.wait_until_empty()
         {
-            if let Some(tracker) = tracker
-                && let Err(err) = tracker.wait_until_empty()
-            {
-                warn!(
-                    error = %err,
-                    "failed waiting for viewer Job Object process tree to exit"
-                );
-            }
-            if let Err(err) =
-                crate::platform::windows::job::wait_for_exclusive_file_access(&self.path)
-            {
-                warn!(
-                    path = %self.path.display(),
-                    error = %err,
-                    "timed out waiting for external viewer to release temp file handle"
-                );
-            }
+            warn!(
+                error = %err,
+                "failed waiting for viewer Job Object process tree to exit"
+            );
+        }
+
+        let remaining_grace = options.handoff_grace.saturating_sub(started_at.elapsed());
+        if !remaining_grace.is_zero()
+            && let Err(err) = sleep_interruptible(
+                remaining_grace,
+                options.poll_interval,
+                options.cancel.as_deref(),
+            )
+        {
+            self.shredded = true;
+            warn!(
+                path = %self.path.display(),
+                error = %err,
+                "aborted viewer watch during handoff grace without shredding temp file"
+            );
+            return Err(FastZipError::Io(err));
+        }
+
+        #[cfg(windows)]
+        if let Err(err) = crate::platform::windows::job::wait_for_exclusive_file_access(
+            &self.path,
+            options.poll_interval,
+            options.max_wait,
+            options.cancel.as_deref(),
+        ) {
+            self.shredded = true;
+            warn!(
+                path = %self.path.display(),
+                error = %err,
+                "external viewer still holds temp file; skipping destructive shred"
+            );
+            return Err(FastZipError::Io(err));
         }
 
         let shred_res = self.shred_inner();
@@ -259,4 +351,26 @@ fn create_private_file(path: &Path) -> io::Result<File> {
         opts.mode(0o600);
     }
     opts.open(path)
+}
+
+fn sleep_interruptible(
+    duration: Duration,
+    poll_interval: Duration,
+    cancel: Option<&AtomicBool>,
+) -> io::Result<()> {
+    let deadline = Instant::now() + duration;
+    let step = poll_interval.max(Duration::from_millis(1));
+    loop {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "cancelled during viewer handoff grace period",
+            ));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(());
+        }
+        std::thread::sleep((deadline - now).min(step));
+    }
 }

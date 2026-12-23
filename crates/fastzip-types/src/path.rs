@@ -8,7 +8,7 @@ pub const MAX_PATH_BYTES: usize = 4096;
 pub const MAX_PATH_DEPTH: usize = 128;
 const MAX_CONSECUTIVE_ASCII_SPACES: usize = 3;
 
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error)]
 pub enum PathValidationError {
     #[error("path is empty")]
     Empty,

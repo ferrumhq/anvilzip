@@ -3,6 +3,7 @@ use std::io;
 use std::mem::{size_of, zeroed};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
+use std::rc::Rc;
 use std::sync::{LazyLock, Mutex};
 
 use fastzip_types::{FastZipError, Result};
@@ -14,10 +15,11 @@ use windows_sys::Win32::Security::Authorization::{
     TRUSTEE_W,
 };
 use windows_sys::Win32::Security::{
-    ACE_FLAGS, ACL, DACL_SECURITY_INFORMATION, GetTokenInformation, InitializeSecurityDescriptor,
-    NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
-    SECURITY_DESCRIPTOR, SUB_CONTAINERS_AND_OBJECTS_INHERIT, SetSecurityDescriptorControl,
-    SetSecurityDescriptorDacl, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    ACE_FLAGS, ACL, CreateWellKnownSid, DACL_SECURITY_INFORMATION, GetTokenInformation,
+    InitializeSecurityDescriptor, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
+    SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE,
+    SUB_CONTAINERS_AND_OBJECTS_INHERIT, SetSecurityDescriptorControl, SetSecurityDescriptorDacl,
+    TOKEN_QUERY, TOKEN_USER, TokenUser, WinBuiltinAnyPackageSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, DELETE, FILE_ALL_ACCESS, FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE,
@@ -26,7 +28,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::SystemServices::SECURITY_DESCRIPTOR_REVISION;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-use super::appcontainer::AppContainerSid;
+use super::appcontainer::AppContainerProfile;
 use super::{OwnedHandle, to_wide_null};
 
 const EXEC_RIGHTS: u32 = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
@@ -35,6 +37,7 @@ const WRITE_DIR_RIGHTS: u32 =
 
 static GRANTED_EXECUTABLES: LazyLock<Mutex<HashSet<PathBuf>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
+static DACL_MUTEX: Mutex<()> = Mutex::new(());
 
 struct LocalMem(HLOCAL);
 
@@ -49,38 +52,59 @@ impl Drop for LocalMem {
     }
 }
 
-pub fn ensure_executable_ace(executable: &Path, sid: &AppContainerSid) -> Result<()> {
+/// Grants Read+Execute on `executable` to `ALL APPLICATION PACKAGES` (`S-1-15-2-1`) once
+/// so ephemeral per-session `AppContainer` profiles can launch the worker without mutating
+/// the binary DACL on every invocation.
+pub fn ensure_executable_ace(executable: &Path) -> Result<()> {
     let mut cache = GRANTED_EXECUTABLES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if cache.contains(executable) {
         return Ok(());
     }
-    modify_path_ace(executable, sid.as_psid(), EXEC_RIGHTS, NO_INHERITANCE, true)?;
+    let mut sid_buf = [0u8; SECURITY_MAX_SID_SIZE as usize];
+    let sid = all_application_packages_sid(&mut sid_buf)?;
+    modify_path_ace(executable, sid, EXEC_RIGHTS, NO_INHERITANCE, true)?;
     cache.insert(executable.to_path_buf());
     Ok(())
 }
 
-/// Temporarily grants the `AppContainer` SID write/delete access to a directory and revokes
-/// that ACE automatically when dropped.
+fn all_application_packages_sid(buf: &mut [u8; SECURITY_MAX_SID_SIZE as usize]) -> Result<PSID> {
+    let mut size = u32::try_from(buf.len()).unwrap_or(SECURITY_MAX_SID_SIZE);
+    // SAFETY: `buf` is sized to `SECURITY_MAX_SID_SIZE`, the maximum Win32 SID length.
+    let ok = unsafe {
+        CreateWellKnownSid(
+            WinBuiltinAnyPackageSid,
+            null_mut(),
+            buf.as_mut_ptr().cast(),
+            &raw mut size,
+        )
+    };
+    if ok == 0 {
+        return Err(FastZipError::Io(io::Error::last_os_error()));
+    }
+    Ok(buf.as_mut_ptr().cast())
+}
+
+/// Temporarily grants a worker's ephemeral `AppContainer` SID write/delete access to a
+/// directory and revokes that SID's ACE automatically when dropped.
 pub struct TempAclGrant {
     path: PathBuf,
-    sid: AppContainerSid,
+    profile: Rc<AppContainerProfile>,
 }
 
 impl TempAclGrant {
-    pub fn grant_directory(dir: &Path) -> Result<Self> {
-        let sid = AppContainerSid::ensure_profile()?;
+    pub fn grant_directory(dir: &Path, profile: Rc<AppContainerProfile>) -> Result<Self> {
         modify_path_ace(
             dir,
-            sid.as_psid(),
+            profile.as_psid(),
             WRITE_DIR_RIGHTS,
             SUB_CONTAINERS_AND_OBJECTS_INHERIT,
             true,
         )?;
         Ok(Self {
             path: dir.to_path_buf(),
-            sid,
+            profile,
         })
     }
 }
@@ -89,7 +113,7 @@ impl Drop for TempAclGrant {
     fn drop(&mut self) {
         if let Err(err) = modify_path_ace(
             &self.path,
-            self.sid.as_psid(),
+            self.profile.as_psid(),
             0,
             SUB_CONTAINERS_AND_OBJECTS_INHERIT,
             false,
@@ -110,6 +134,11 @@ fn modify_path_ace(
     inheritance: ACE_FLAGS,
     grant: bool,
 ) -> Result<()> {
+    // Serialize DACL read-modify-write sequences so concurrent workers targeting the same
+    // directory do not clobber each other's ACEs.
+    let _dacl_lock = DACL_MUTEX
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut wide = to_wide_null(path.as_os_str());
     let mut old_dacl: *mut ACL = null_mut();
     let mut sd: PSECURITY_DESCRIPTOR = null_mut();

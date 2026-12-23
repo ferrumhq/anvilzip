@@ -4,7 +4,8 @@ use std::path::PathBuf;
 use fastzip_formats::ExtractReport;
 use fastzip_guard::ExtractionPolicy;
 use fastzip_types::{
-    ArchiveFormat, EntryMetadata, FastZipError, QuotaKind, Result, SafeRelativePath,
+    ArchiveFormat, EntryMetadata, FastZipError, PathValidationError, QuotaKind, Result,
+    SafeRelativePath,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -144,7 +145,7 @@ pub enum WorkerRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WorkerErrorKind {
-    InvalidPath,
+    InvalidPath(PathValidationError),
     SymlinkBlocked {
         path: String,
         target: String,
@@ -161,6 +162,10 @@ pub enum WorkerErrorKind {
     RootEscape {
         root: PathBuf,
         path: PathBuf,
+    },
+    MotwPropagationFailed {
+        path: PathBuf,
+        message: String,
     },
     UnsupportedFormat,
     CorruptArchive,
@@ -182,7 +187,7 @@ impl WorkerResponse {
     #[must_use]
     pub fn from_error(err: &FastZipError) -> Self {
         let kind = match err {
-            FastZipError::InvalidPath(_) => WorkerErrorKind::InvalidPath,
+            FastZipError::InvalidPath(path_err) => WorkerErrorKind::InvalidPath(path_err.clone()),
             FastZipError::SymlinkBlocked { path, target } => WorkerErrorKind::SymlinkBlocked {
                 path: path.clone(),
                 target: target.clone(),
@@ -204,9 +209,15 @@ impl WorkerResponse {
                 root: root.clone(),
                 path: path.clone(),
             },
+            FastZipError::MotwPropagationFailed { path, source } => {
+                WorkerErrorKind::MotwPropagationFailed {
+                    path: path.clone(),
+                    message: source.to_string(),
+                }
+            }
             FastZipError::UnsupportedFormat(_) => WorkerErrorKind::UnsupportedFormat,
             FastZipError::CorruptArchive { .. } => WorkerErrorKind::CorruptArchive,
-            FastZipError::Io(_) | FastZipError::MotwPropagationFailed { .. } => WorkerErrorKind::Io,
+            FastZipError::Io(_) => WorkerErrorKind::Io,
         };
         Self::Error {
             kind,
@@ -217,6 +228,7 @@ impl WorkerResponse {
     #[must_use]
     pub fn into_fastzip_error(kind: WorkerErrorKind, message: String) -> FastZipError {
         match kind {
+            WorkerErrorKind::InvalidPath(path_err) => FastZipError::InvalidPath(path_err),
             WorkerErrorKind::SymlinkBlocked { path, target } => {
                 FastZipError::SymlinkBlocked { path, target }
             }
@@ -233,10 +245,15 @@ impl WorkerResponse {
                 observed,
             },
             WorkerErrorKind::RootEscape { root, path } => FastZipError::RootEscape { root, path },
+            WorkerErrorKind::MotwPropagationFailed {
+                path,
+                message: source_msg,
+            } => FastZipError::MotwPropagationFailed {
+                path,
+                source: io::Error::other(source_msg),
+            },
             WorkerErrorKind::UnsupportedFormat => FastZipError::UnsupportedFormat(message),
-            WorkerErrorKind::CorruptArchive | WorkerErrorKind::InvalidPath => {
-                FastZipError::CorruptArchive { context: message }
-            }
+            WorkerErrorKind::CorruptArchive => FastZipError::CorruptArchive { context: message },
             WorkerErrorKind::Io => FastZipError::Io(io::Error::other(message)),
         }
     }
@@ -292,4 +309,60 @@ pub fn read_frame<R: Read, T: DeserializeOwned>(reader: &mut R) -> Result<T> {
     serde_json::from_slice(&payload).map_err(|err| FastZipError::CorruptArchive {
         context: format!("invalid IPC JSON frame: {err}"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    fn roundtrip_error(err: &FastZipError) -> FastZipError {
+        let resp = WorkerResponse::from_error(err);
+        let mut buf = Vec::new();
+        write_frame(&mut buf, &resp).expect("serialize error frame");
+        let mut cursor = Cursor::new(buf);
+        let decoded: WorkerResponse = read_frame(&mut cursor).expect("deserialize error frame");
+        match decoded {
+            WorkerResponse::Error { kind, message } => {
+                WorkerResponse::into_fastzip_error(kind, message)
+            }
+            other => panic!("expected WorkerResponse::Error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn roundtrip_preserves_invalid_path_variants() {
+        let cases = [
+            PathValidationError::ParentTraversal,
+            PathValidationError::AlternateDataStream,
+            PathValidationError::ReservedWindowsName {
+                component: "CON.txt".to_owned(),
+            },
+            PathValidationError::UnicodeSpoofing { code_point: 0x202E },
+        ];
+        for expected in cases {
+            let err = FastZipError::InvalidPath(expected.clone());
+            match roundtrip_error(&err) {
+                FastZipError::InvalidPath(actual) => assert_eq!(actual, expected),
+                other => panic!("expected InvalidPath({expected:?}), got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn roundtrip_preserves_motw_propagation_failed() {
+        let target = PathBuf::from("payload.exe");
+        let err = FastZipError::MotwPropagationFailed {
+            path: target.clone(),
+            source: io::Error::new(io::ErrorKind::PermissionDenied, "ADS write blocked"),
+        };
+        match roundtrip_error(&err) {
+            FastZipError::MotwPropagationFailed { path, source } => {
+                assert_eq!(path, target);
+                assert!(source.to_string().contains("ADS write blocked"));
+            }
+            other => panic!("expected MotwPropagationFailed, got {other:?}"),
+        }
+    }
 }

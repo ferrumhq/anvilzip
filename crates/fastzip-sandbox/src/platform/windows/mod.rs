@@ -9,6 +9,7 @@ use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::FromRawHandle;
 use std::ptr::null_mut;
+use std::rc::Rc;
 
 use fastzip_types::{FastZipError, Result};
 use tracing::warn;
@@ -19,7 +20,9 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use self::acl::TempAclGrant;
-use self::appcontainer::{query_current_token_low_integrity, query_is_app_container};
+use self::appcontainer::{
+    AppContainerProfile, query_current_token_low_integrity, query_is_app_container,
+};
 pub use self::spawn::spawn_sandboxed_worker;
 use crate::ipc::{SandboxPolicy, SandboxStatus};
 
@@ -61,12 +64,14 @@ impl Drop for OwnedHandle {
     }
 }
 
-/// Keeps the worker process, Job Object, and temporary directory ACL grants alive until wait/drop.
-/// Field order ensures the process and Job Object are closed before revoking temporary ACLs.
+/// Keeps the Job Object, worker process, temporary directory ACL grants, and ephemeral
+/// `AppContainer` profile alive until wait/drop. Field order ensures the Job Object and
+/// process close before revoking temporary ACLs, and the profile is deleted last.
 pub struct WindowsWorkerHandle {
-    pub(crate) process: OwnedHandle,
     pub(crate) _job: OwnedHandle,
+    pub(crate) process: OwnedHandle,
     pub(crate) _acl_grants: Vec<TempAclGrant>,
+    pub(crate) _profile: Rc<AppContainerProfile>,
 }
 
 impl WindowsWorkerHandle {

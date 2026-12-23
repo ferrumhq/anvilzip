@@ -1,0 +1,208 @@
+#![allow(clippy::unwrap_used)]
+
+use std::fs;
+#[cfg(unix)]
+use std::fs::File;
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+use fastzip_sandbox::{SecureTempDir, ViewerWatchOptions};
+use fastzip_types::SafeRelativePath;
+
+fn spawn_fast_exit_child() -> Child {
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = Command::new("cmd.exe");
+        c.args(["/C", "exit", "0"]);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut cmd = Command::new("/bin/true");
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+#[test]
+fn secure_temp_zeroizes_and_removes_on_shred_drop_and_child_exit() {
+    let sec_dir = SecureTempDir::new().unwrap();
+    let secret_bytes = b"confidential-decrypted-archive-entry-bytes-0123456789";
+
+    let name_a = SafeRelativePath::parse("a/shred.txt").unwrap();
+    let file_a = sec_dir.write_file(&name_a, secret_bytes).unwrap();
+    let path_a = file_a.path().to_path_buf();
+    assert_eq!(fs::read(&path_a).unwrap(), secret_bytes);
+    #[cfg(unix)]
+    let open_reader = File::open(&path_a).unwrap();
+    file_a.shred_and_remove().unwrap();
+    assert!(!path_a.exists());
+    #[cfg(unix)]
+    {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut r = open_reader;
+        r.seek(SeekFrom::Start(0)).unwrap();
+        let mut leftover = Vec::new();
+        r.read_to_end(&mut leftover).unwrap();
+        assert!(
+            leftover.iter().all(|&b| b == 0),
+            "expected unlinked inode to be zeroized/truncated, got {leftover:?}"
+        );
+    }
+
+    let path_b = {
+        let name_b = SafeRelativePath::parse("drop_me.txt").unwrap();
+        let file_b = sec_dir.write_file(&name_b, secret_bytes).unwrap();
+        let p = file_b.path().to_path_buf();
+        assert!(p.exists());
+        p
+    };
+    assert!(!path_b.exists());
+
+    let name_c = SafeRelativePath::parse("viewer.txt").unwrap();
+    let file_c = sec_dir.write_file(&name_c, secret_bytes).unwrap();
+    let path_c = file_c.path().to_path_buf();
+    let fast_opts = ViewerWatchOptions::default().with_handoff_grace(Duration::ZERO);
+    let status = file_c
+        .watch_and_shred_with_options(spawn_fast_exit_child(), &fast_opts)
+        .unwrap();
+    assert!(status.success());
+    assert!(!path_c.exists());
+
+    let dir_path = sec_dir.path().to_path_buf();
+    drop(sec_dir);
+    assert!(!dir_path.exists());
+}
+
+#[test]
+fn secure_temp_respects_handoff_grace_window() {
+    use std::time::Instant;
+
+    let sec_dir = SecureTempDir::new().unwrap();
+    let name = SafeRelativePath::parse("grace.txt").unwrap();
+    let file = sec_dir.write_file(&name, b"handoff-grace-payload").unwrap();
+    let path = file.path().to_path_buf();
+
+    let opts = ViewerWatchOptions::default()
+        .with_handoff_grace(Duration::from_millis(120))
+        .with_poll_interval(Duration::from_millis(15));
+    let started = Instant::now();
+    let status = file
+        .watch_and_shred_with_options(spawn_fast_exit_child(), &opts)
+        .unwrap();
+    assert!(status.success());
+    assert!(
+        started.elapsed() >= Duration::from_millis(100),
+        "expected handoff grace wait before shred, elapsed {:?}",
+        started.elapsed()
+    );
+    assert!(!path.exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn secure_temp_waits_for_handoff_and_exclusive_release() {
+    use std::fs::File;
+    use std::thread;
+    use std::time::Instant;
+
+    let sec_dir = SecureTempDir::new().unwrap();
+    let secret = b"single-instance-viewer-payload-0123456789";
+    let name = SafeRelativePath::parse("handoff.txt").unwrap();
+    let file = sec_dir.write_file(&name, secret).unwrap();
+    let path = file.path().to_path_buf();
+
+    let viewer_path = path.clone();
+    let viewer = thread::spawn(move || {
+        // Simulate a single-instance host opening the file after the launcher exits.
+        thread::sleep(Duration::from_millis(60));
+        let open_handle = File::open(&viewer_path).unwrap();
+        thread::sleep(Duration::from_millis(220));
+        assert_eq!(fs::read(&viewer_path).unwrap(), secret);
+        drop(open_handle);
+    });
+
+    let opts = ViewerWatchOptions::default()
+        .with_handoff_grace(Duration::from_millis(180))
+        .with_poll_interval(Duration::from_millis(20));
+    let started = Instant::now();
+    let status = file
+        .watch_and_shred_with_options(spawn_fast_exit_child(), &opts)
+        .unwrap();
+    viewer.join().unwrap();
+
+    assert!(status.success());
+    assert!(
+        started.elapsed() >= Duration::from_millis(250),
+        "expected watch to wait until handoff viewer released file, elapsed {:?}",
+        started.elapsed()
+    );
+    assert!(!path.exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn secure_temp_cancel_and_timeout_preserve_locked_file() {
+    use std::fs::File;
+    use std::io::ErrorKind;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+
+    use fastzip_sandbox::secure_temp::zeroize_and_remove_file;
+    use fastzip_types::FastZipError;
+
+    let sec_dir = SecureTempDir::new().unwrap();
+    let secret = b"must-not-be-shredded-while-viewer-holds-handle";
+
+    // Explicit max_wait expires without shredding the open file.
+    let file_timeout = sec_dir
+        .write_file(&SafeRelativePath::parse("timeout.txt").unwrap(), secret)
+        .unwrap();
+    let path_timeout = file_timeout.path().to_path_buf();
+    let lock_timeout = File::open(&path_timeout).unwrap();
+    let timeout_opts = ViewerWatchOptions::default()
+        .with_handoff_grace(Duration::ZERO)
+        .with_poll_interval(Duration::from_millis(15))
+        .with_max_wait(Some(Duration::from_millis(60)));
+    let err = file_timeout
+        .watch_and_shred_with_options(spawn_fast_exit_child(), &timeout_opts)
+        .unwrap_err();
+    assert!(
+        matches!(&err, FastZipError::Io(io_err) if io_err.kind() == ErrorKind::TimedOut),
+        "expected TimedOut, got {err:?}"
+    );
+    assert_eq!(fs::read(&path_timeout).unwrap(), secret);
+    drop(lock_timeout);
+    zeroize_and_remove_file(&path_timeout).unwrap();
+
+    // Cooperative cancel aborts waiting without shredding the open file.
+    let file_cancel = sec_dir
+        .write_file(&SafeRelativePath::parse("cancel.txt").unwrap(), secret)
+        .unwrap();
+    let path_cancel = file_cancel.path().to_path_buf();
+    let lock_cancel = File::open(&path_cancel).unwrap();
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let trigger = Arc::clone(&cancel_flag);
+    let canceller = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(60));
+        trigger.store(true, Ordering::Relaxed);
+    });
+    let cancel_opts = ViewerWatchOptions::default()
+        .with_handoff_grace(Duration::ZERO)
+        .with_poll_interval(Duration::from_millis(15))
+        .with_cancel(cancel_flag);
+    let err = file_cancel
+        .watch_and_shred_with_options(spawn_fast_exit_child(), &cancel_opts)
+        .unwrap_err();
+    canceller.join().unwrap();
+    assert!(
+        matches!(&err, FastZipError::Io(io_err) if io_err.kind() == ErrorKind::Interrupted),
+        "expected Interrupted, got {err:?}"
+    );
+    assert_eq!(fs::read(&path_cancel).unwrap(), secret);
+    drop(lock_cancel);
+    zeroize_and_remove_file(&path_cancel).unwrap();
+}
