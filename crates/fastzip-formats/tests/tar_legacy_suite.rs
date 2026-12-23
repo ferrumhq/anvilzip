@@ -263,6 +263,84 @@ fn tar_gz_and_tar_xz_block_traversal_symlinks_hardlinks_and_zip_bombs() {
     assert!(!dir.path().join("bomb.bin").exists());
 }
 
+#[test]
+fn extract_one_tar_streams_enforce_skip_bytes_ratio_and_entry_quotas() {
+    let dir = TempDir::new().unwrap();
+    let target = SafeRelativePath::parse("target.txt").unwrap();
+
+    let bomb_payload = vec![0u8; 4 * 1024 * 1024];
+    let bomb_tar =
+        build_tar_bytes(&[("a_bomb.bin", &bomb_payload), ("target.txt", b"ok")]).unwrap();
+    let gz_bomb = encode_gz(&bomb_tar).unwrap();
+    let xz_bomb = encode_xz(&bomb_tar).unwrap();
+
+    let ratio_policy = ExtractionPolicy {
+        max_entry_bytes: 16 * 1024 * 1024,
+        max_total_bytes: 16 * 1024 * 1024,
+        max_compression_ratio: Some(100),
+        ratio_check_min_bytes: 64 * 1024,
+        ..ExtractionPolicy::default()
+    };
+    let mut gzip_ratio_guard =
+        GuardContext::new(&dir.path().join("gz_r"), ratio_policy.clone()).unwrap();
+    assert!(matches!(
+        tar_gz::extract_one_from_reader(Cursor::new(&gz_bomb), &target, &mut gzip_ratio_guard),
+        Err(FastZipError::QuotaExceeded {
+            kind: QuotaKind::CompressionRatio,
+            ..
+        })
+    ));
+
+    let mut xz_ratio_guard = GuardContext::new(&dir.path().join("xz_r"), ratio_policy).unwrap();
+    assert!(matches!(
+        tar_xz::extract_one_from_reader(Cursor::new(&xz_bomb), &target, &mut xz_ratio_guard),
+        Err(FastZipError::QuotaExceeded {
+            kind: QuotaKind::CompressionRatio,
+            ..
+        })
+    ));
+
+    let total_policy = ExtractionPolicy {
+        max_entry_bytes: 16 * 1024 * 1024,
+        max_total_bytes: 128 * 1024,
+        max_compression_ratio: None,
+        ..ExtractionPolicy::default()
+    };
+    let mut gzip_total_guard = GuardContext::new(&dir.path().join("gz_t"), total_policy).unwrap();
+    assert!(matches!(
+        tar_gz::extract_one_from_reader(Cursor::new(&gz_bomb), &target, &mut gzip_total_guard),
+        Err(FastZipError::QuotaExceeded {
+            kind: QuotaKind::TotalBytes,
+            limit: 131_072,
+            ..
+        })
+    ));
+
+    let many_tar = build_tar_bytes(&[
+        ("f0.txt", b"0"),
+        ("f1.txt", b"1"),
+        ("f2.txt", b"2"),
+        ("f3.txt", b"3"),
+        ("target.txt", b"hit"),
+    ])
+    .unwrap();
+    let many_gz = encode_gz(&many_tar).unwrap();
+    let count_policy = ExtractionPolicy {
+        max_entries: 3,
+        ..ExtractionPolicy::default()
+    };
+    let mut g_count = GuardContext::new(&dir.path().join("gz_c"), count_policy).unwrap();
+    assert!(matches!(
+        tar_gz::extract_one_from_reader(Cursor::new(&many_gz), &target, &mut g_count),
+        Err(FastZipError::QuotaExceeded {
+            kind: QuotaKind::EntryCount,
+            limit: 3,
+            observed: 4,
+        })
+    ));
+    assert!(!dir.path().join("gz_c/target.txt").exists());
+}
+
 #[cfg(windows)]
 #[test]
 fn propagates_windows_motw_for_tar_gz_and_tar_xz() {

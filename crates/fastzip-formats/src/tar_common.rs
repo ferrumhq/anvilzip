@@ -4,10 +4,10 @@ use std::rc::Rc;
 
 use fastzip_guard::GuardContext;
 use fastzip_types::{
-    CompressionMethod, EntryKind, EntryMetadata, FastZipError, Result, SafeRelativePath,
+    CompressionMethod, EntryKind, EntryMetadata, FastZipError, QuotaKind, Result, SafeRelativePath,
 };
 
-use crate::common::{ExtractReport, copy_to_guarded};
+use crate::common::{ExtractReport, copy_to_guarded, skip_reader_with_quota};
 
 pub(crate) struct SharedCountReader<R> {
     inner: R,
@@ -76,15 +76,51 @@ pub(crate) fn extract_one_from_tar_stream<R: Read>(
 ) -> Result<u64> {
     let mut archive = tar::Archive::new(stream);
     let mut report = ExtractReport::default();
+    let policy = guard.policy().clone();
+    let base_entries_seen = guard.entries_seen();
+    let base_total_bytes = guard.total_bytes_written();
+    let max_total_remaining = policy.max_total_bytes.saturating_sub(base_total_bytes);
+    let mut entries_scanned = 0u64;
+    let mut skipped_bytes = 0u64;
 
     for entry_res in archive.entries()? {
         let mut entry = entry_res?;
+        entries_scanned = entries_scanned.saturating_add(1);
+        let observed_entries = base_entries_seen.saturating_add(entries_scanned);
+        if observed_entries > policy.max_entries {
+            return Err(FastZipError::QuotaExceeded {
+                kind: QuotaKind::EntryCount,
+                limit: policy.max_entries,
+                observed: observed_entries,
+            });
+        }
+
         let compressed_hint = compressed_read.get().max(1);
         let meta = tar_entry_metadata(&entry, compressed_hint, method)?;
         if &meta.path == target {
+            if matches!(meta.kind, EntryKind::File)
+                && skipped_bytes.saturating_add(meta.uncompressed_size) > max_total_remaining
+            {
+                return Err(FastZipError::QuotaExceeded {
+                    kind: QuotaKind::TotalBytes,
+                    limit: policy.max_total_bytes,
+                    observed: base_total_bytes
+                        .saturating_add(skipped_bytes)
+                        .saturating_add(meta.uncompressed_size),
+                });
+            }
             extract_tar_entry_with_meta(&mut entry, &meta, guard, &mut report)?;
             return Ok(report.bytes_written);
         }
+
+        skip_reader_with_quota(
+            &mut entry,
+            &policy,
+            base_total_bytes,
+            max_total_remaining,
+            &mut skipped_bytes,
+            || compressed_read.get().max(1),
+        )?;
     }
 
     Err(FastZipError::Io(io::Error::new(

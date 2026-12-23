@@ -5,11 +5,9 @@ use std::path::Path;
 use std::rc::Rc;
 
 use fastzip_guard::{ExtractionPolicy, GuardContext, extract_fastzip_error};
-use fastzip_types::{
-    CompressionMethod, EntryMetadata, FastZipError, QuotaKind, Result, SafeRelativePath,
-};
+use fastzip_types::{CompressionMethod, EntryMetadata, FastZipError, Result, SafeRelativePath};
 
-use crate::common::ExtractReport;
+use crate::common::{ExtractReport, check_decompressed_quota};
 use crate::tar_common::{
     SharedCountReader, extract_one_from_tar_stream, extract_tar_stream, list_tar_stream,
 };
@@ -153,9 +151,8 @@ fn extract_one_via_toc<R: Read + Seek>(
     });
 
     let policy = guard.policy().clone();
-    let max_total_remaining = policy
-        .max_total_bytes
-        .saturating_sub(guard.total_bytes_written());
+    let base_total_bytes = guard.total_bytes_written();
+    let max_total_remaining = policy.max_total_bytes.saturating_sub(base_total_bytes);
     let mut guarded = guard.create_file(&meta)?;
     let mut cursor = entry.data_offset;
     let mut remaining = entry.uncompressed_size;
@@ -186,8 +183,9 @@ fn extract_one_via_toc<R: Read + Seek>(
                 return Err(corrupt("unexpected EOF while skipping within zstd frame"));
             }
             total_decompressed = total_decompressed.saturating_add(n as u64);
-            check_decode_quota(
+            check_decompressed_quota(
                 &policy,
+                base_total_bytes,
                 max_total_remaining,
                 total_decompressed,
                 compressed_read.get(),
@@ -210,8 +208,9 @@ fn extract_one_via_toc<R: Read + Seek>(
                 ));
             }
             total_decompressed = total_decompressed.saturating_add(n as u64);
-            check_decode_quota(
+            check_decompressed_quota(
                 &policy,
+                base_total_bytes,
                 max_total_remaining,
                 total_decompressed,
                 compressed_read.get(),
@@ -269,39 +268,4 @@ impl<R: Read> Read for CountingTakeReader<R> {
             .set(self.counter.get().saturating_add(n as u64));
         Ok(n)
     }
-}
-
-fn check_decode_quota(
-    policy: &ExtractionPolicy,
-    max_total_remaining: u64,
-    decompressed: u64,
-    compressed: u64,
-) -> Result<()> {
-    if decompressed > policy.max_entry_bytes {
-        return Err(FastZipError::QuotaExceeded {
-            kind: QuotaKind::EntryBytes,
-            limit: policy.max_entry_bytes,
-            observed: decompressed,
-        });
-    }
-    if decompressed > max_total_remaining {
-        return Err(FastZipError::QuotaExceeded {
-            kind: QuotaKind::TotalBytes,
-            limit: max_total_remaining,
-            observed: decompressed,
-        });
-    }
-    if let Some(max_ratio) = policy.max_compression_ratio
-        && decompressed >= policy.ratio_check_min_bytes
-    {
-        let ratio = decompressed / compressed.max(1);
-        if ratio > max_ratio {
-            return Err(FastZipError::QuotaExceeded {
-                kind: QuotaKind::CompressionRatio,
-                limit: max_ratio,
-                observed: ratio,
-            });
-        }
-    }
-    Ok(())
 }

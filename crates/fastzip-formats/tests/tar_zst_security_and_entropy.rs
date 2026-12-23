@@ -310,8 +310,8 @@ fn extract_one_via_toc_enforces_quota_during_skip_and_removes_partial() {
 
     let size_dest = dir.path().join("size");
     let size_policy = ExtractionPolicy {
-        max_entry_bytes: 128 * 1024,
-        max_total_bytes: 16 * 1024 * 1024,
+        max_entry_bytes: 16 * 1024 * 1024,
+        max_total_bytes: 128 * 1024,
         max_compression_ratio: None,
         ..ExtractionPolicy::default()
     };
@@ -320,11 +320,56 @@ fn extract_one_via_toc_enforces_quota_during_skip_and_removes_partial() {
     assert!(matches!(
         err2,
         FastZipError::QuotaExceeded {
-            kind: QuotaKind::EntryBytes,
+            kind: QuotaKind::TotalBytes,
+            limit: 131_072,
             ..
         }
     ));
     assert!(!size_dest.join("sneaky.bin").exists());
+}
+
+#[test]
+fn extract_one_via_toc_allows_small_tail_file_under_entry_limit() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+
+    fs::write(src.join("a_filler.bin"), pseudo_random(0xC0DE, 256 * 1024)).unwrap();
+    let tail_data = b"tail-entry-payload-check\n".repeat(164); // ~4 KiB
+    fs::write(src.join("z_tail.txt"), &tail_data).unwrap();
+
+    let archive = dir.path().join("tail.tar.zst");
+    let opts = TarZstPackOptions {
+        frame_size: 1024 * 1024,
+        threads: 1,
+        ..TarZstPackOptions::default()
+    };
+    pack_directory(&src, &archive, &opts).unwrap();
+    let bytes = fs::read(&archive).unwrap();
+
+    let policy = ExtractionPolicy {
+        max_entry_bytes: 64 * 1024,
+        max_total_bytes: 4 * 1024 * 1024,
+        ..ExtractionPolicy::default()
+    };
+    let out = dir.path().join("out");
+    let mut guard = GuardContext::new(&out, policy.clone()).unwrap();
+    let target = SafeRelativePath::parse("z_tail.txt").unwrap();
+    let written = extract_one_from_reader(Cursor::new(&bytes), &target, &mut guard).unwrap();
+    assert_eq!(written, tail_data.len() as u64);
+    assert_eq!(fs::read(out.join("z_tail.txt")).unwrap(), tail_data);
+
+    let out_big = dir.path().join("out_big");
+    let mut guard_big = GuardContext::new(&out_big, policy).unwrap();
+    let filler = SafeRelativePath::parse("a_filler.bin").unwrap();
+    let err = extract_one_from_reader(Cursor::new(&bytes), &filler, &mut guard_big).unwrap_err();
+    assert!(matches!(
+        err,
+        FastZipError::QuotaExceeded {
+            kind: QuotaKind::EntryBytes,
+            ..
+        }
+    ));
 }
 
 #[test]

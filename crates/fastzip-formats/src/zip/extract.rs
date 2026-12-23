@@ -8,6 +8,7 @@ use fastzip_guard::{ExtractionPolicy, GuardContext};
 use fastzip_types::{EntryKind, EntryMetadata, FastZipError, Result, SafeRelativePath};
 
 use crate::common::{ExtractReport, copy_to_guarded};
+use crate::zip::datetime::zip_datetime_to_unix_secs;
 use crate::zip::{map_compression_method, map_zip_error};
 
 const MAX_SYMLINK_TARGET_BYTES: u64 = 4096;
@@ -244,83 +245,4 @@ fn read_symlink_target<R: Read>(file: &mut ZipFile<'_, R>) -> Result<String> {
     let mut buf = Vec::new();
     file.take(MAX_SYMLINK_TARGET_BYTES).read_to_end(&mut buf)?;
     Ok(String::from_utf8_lossy(&buf).into_owned())
-}
-
-fn zip_datetime_to_unix_secs(dt: ::zip::DateTime) -> Option<i64> {
-    civil_datetime_to_unix_secs(
-        dt.year(),
-        dt.month(),
-        dt.day(),
-        dt.hour(),
-        dt.minute(),
-        dt.second(),
-    )
-}
-
-fn civil_datetime_to_unix_secs(
-    year: u16,
-    month: u8,
-    day: u8,
-    hour: u8,
-    minute: u8,
-    second: u8,
-) -> Option<i64> {
-    if year == 0 || !(1..=12).contains(&month) || hour >= 24 || minute >= 60 || second >= 60 {
-        return None;
-    }
-    let is_leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
-    let max_day = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if is_leap => 29,
-        2 => 28,
-        _ => return None,
-    };
-    if day == 0 || day > max_day {
-        return None;
-    }
-
-    let days = days_from_civil(i64::from(year), month, day);
-    days.checked_mul(86_400)?
-        .checked_add(i64::from(hour) * 3_600)?
-        .checked_add(i64::from(minute) * 60)?
-        .checked_add(i64::from(second))
-}
-
-fn days_from_civil(year: i64, month: u8, day: u8) -> i64 {
-    let y = year - i64::from(month <= 2);
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let m = i64::from(month);
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{civil_datetime_to_unix_secs, zip_datetime_to_unix_secs};
-
-    #[test]
-    fn converts_valid_zip_datetimes_and_rejects_invalid_ones() {
-        let dos_epoch = ::zip::DateTime::from_date_and_time(1980, 1, 1, 0, 0, 0).unwrap();
-        assert_eq!(zip_datetime_to_unix_secs(dos_epoch), Some(315_532_800));
-
-        let leap_day = ::zip::DateTime::from_date_and_time(2024, 2, 29, 23, 59, 58).unwrap();
-        assert_eq!(zip_datetime_to_unix_secs(leap_day), Some(1_709_251_198));
-        assert_eq!(
-            civil_datetime_to_unix_secs(2024, 2, 29, 23, 59, 59),
-            Some(1_709_251_199)
-        );
-
-        assert_eq!(civil_datetime_to_unix_secs(1970, 1, 1, 0, 0, 0), Some(0));
-        assert_eq!(civil_datetime_to_unix_secs(2023, 2, 29, 0, 0, 0), None);
-        assert_eq!(civil_datetime_to_unix_secs(2024, 4, 31, 0, 0, 0), None);
-        assert_eq!(civil_datetime_to_unix_secs(2024, 13, 1, 0, 0, 0), None);
-        assert_eq!(civil_datetime_to_unix_secs(2024, 1, 0, 0, 0, 0), None);
-        assert_eq!(civil_datetime_to_unix_secs(2024, 1, 1, 24, 0, 0), None);
-        assert_eq!(civil_datetime_to_unix_secs(2024, 1, 1, 0, 60, 0), None);
-        assert_eq!(civil_datetime_to_unix_secs(2024, 1, 1, 0, 0, 60), None);
-        assert_eq!(civil_datetime_to_unix_secs(0, 1, 1, 0, 0, 0), None);
-    }
 }

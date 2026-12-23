@@ -326,6 +326,66 @@ fn aborts_7z_zip_bomb_and_removes_partial_output() {
     assert!(!dir.path().join("bomb.bin").exists());
 }
 
+#[test]
+fn extract_one_7z_enforces_skip_quotas_in_solid_block() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("a_dummy.txt"), vec![b'A'; 4 * 1024 * 1024]).unwrap();
+    fs::write(src.join("z_target.txt"), b"target payload").unwrap();
+
+    let archive = dir.path().join("solid_bomb.7z");
+    let opts = SevenZPackOptions::default()
+        .with_solid_block_size(16 * 1024 * 1024)
+        .with_compression_level(3);
+    pack_directory(&src, &archive, &opts).unwrap();
+    assert_eq!(
+        sevenz_rust2::Archive::open(&archive).unwrap().blocks.len(),
+        1
+    );
+
+    let bytes = fs::read(&archive).unwrap();
+    let target = SafeRelativePath::parse("z_target.txt").unwrap();
+
+    let ratio_dest = dir.path().join("ratio");
+    let ratio_policy = ExtractionPolicy {
+        max_entry_bytes: 16 * 1024 * 1024,
+        max_total_bytes: 16 * 1024 * 1024,
+        max_compression_ratio: Some(100),
+        ratio_check_min_bytes: 64 * 1024,
+        ..ExtractionPolicy::default()
+    };
+    let mut g1 = GuardContext::new(&ratio_dest, ratio_policy).unwrap();
+    let err1 = extract_one_from_reader(Cursor::new(&bytes), &target, &mut g1).unwrap_err();
+    assert!(matches!(
+        err1,
+        FastZipError::QuotaExceeded {
+            kind: QuotaKind::CompressionRatio,
+            ..
+        }
+    ));
+    assert!(!ratio_dest.join("z_target.txt").exists());
+
+    let size_dest = dir.path().join("size");
+    let size_policy = ExtractionPolicy {
+        max_entry_bytes: 16 * 1024 * 1024,
+        max_total_bytes: 128 * 1024,
+        max_compression_ratio: None,
+        ..ExtractionPolicy::default()
+    };
+    let mut g2 = GuardContext::new(&size_dest, size_policy).unwrap();
+    let err2 = extract_one_from_reader(Cursor::new(&bytes), &target, &mut g2).unwrap_err();
+    assert!(matches!(
+        err2,
+        FastZipError::QuotaExceeded {
+            kind: QuotaKind::TotalBytes,
+            limit: 131_072,
+            ..
+        }
+    ));
+    assert!(!size_dest.join("z_target.txt").exists());
+}
+
 #[cfg(windows)]
 #[test]
 fn propagates_windows_motw_on_7z_extraction() {
