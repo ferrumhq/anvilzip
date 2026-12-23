@@ -1,15 +1,14 @@
-use std::cell::Cell;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use std::rc::Rc;
 
 use fastzip_guard::{ExtractionPolicy, GuardContext, extract_fastzip_error};
-use fastzip_types::{
-    CompressionMethod, EntryKind, EntryMetadata, FastZipError, Result, SafeRelativePath,
-};
+use fastzip_types::{CompressionMethod, EntryMetadata, FastZipError, Result, SafeRelativePath};
 
-use crate::common::{ExtractReport, copy_to_guarded};
+use crate::common::ExtractReport;
+use crate::tar_common::{
+    SharedCountReader, extract_one_from_tar_stream, extract_tar_stream, list_tar_stream,
+};
 use crate::tar_zst::toc::{TarZstToc, TocEntry, TocEntryKind, corrupt, read_toc_from_reader};
 
 /// Lists all entries in a `.tar.zst` archive.
@@ -27,13 +26,7 @@ pub fn list_reader<R: Read + Seek>(mut reader: R) -> Result<Vec<EntryMetadata>> 
 
     reader.seek(SeekFrom::Start(0))?;
     let decoder = zstd::stream::read::Decoder::new(reader)?;
-    let mut archive = tar::Archive::new(decoder);
-    let mut entries = Vec::new();
-    for entry_res in archive.entries()? {
-        let entry = entry_res?;
-        entries.push(tar_entry_metadata(&entry, 0)?);
-    }
-    Ok(entries)
+    list_tar_stream(decoder, CompressionMethod::Zstd)
 }
 
 /// Lists all entries in a `.tar.zst` file on disk.
@@ -53,22 +46,9 @@ pub fn list_file(archive_path: &Path) -> Result<Vec<EntryMetadata>> {
 ///
 /// Returns security policy, quota, decoding, or filesystem I/O errors.
 pub fn extract_reader<R: Read>(reader: R, guard: &mut GuardContext) -> Result<ExtractReport> {
-    let compressed_read = Rc::new(Cell::new(0u64));
-    let counting = SharedCountReader {
-        inner: reader,
-        bytes_read: Rc::clone(&compressed_read),
-    };
+    let (counting, compressed_read) = SharedCountReader::new(reader);
     let decoder = zstd::stream::read::Decoder::new(counting)?;
-    let mut archive = tar::Archive::new(decoder);
-    let mut report = ExtractReport::default();
-
-    for entry_res in archive.entries()? {
-        let mut entry = entry_res?;
-        let compressed_hint = compressed_read.get().max(1);
-        extract_tar_entry(&mut entry, compressed_hint, guard, &mut report)?;
-    }
-
-    Ok(report)
+    extract_tar_stream(decoder, &compressed_read, CompressionMethod::Zstd, guard)
 }
 
 /// Extracts a `.tar.zst` file from disk into `dest_root`, automatically inheriting any
@@ -106,29 +86,16 @@ pub fn extract_one_from_reader<R: Read + Seek>(
     }
 
     reader.seek(SeekFrom::Start(0))?;
-    let compressed_read = Rc::new(Cell::new(0u64));
-    let counting = SharedCountReader {
-        inner: reader,
-        bytes_read: Rc::clone(&compressed_read),
-    };
+    let (counting, compressed_read) = SharedCountReader::new(reader);
     let decoder = zstd::stream::read::Decoder::new(counting)?;
-    let mut archive = tar::Archive::new(decoder);
-    let mut report = ExtractReport::default();
-
-    for entry_res in archive.entries()? {
-        let mut entry = entry_res?;
-        let compressed_hint = compressed_read.get().max(1);
-        let meta = tar_entry_metadata(&entry, compressed_hint)?;
-        if &meta.path == target {
-            extract_tar_entry_with_meta(&mut entry, &meta, guard, &mut report)?;
-            return Ok(report.bytes_written);
-        }
-    }
-
-    Err(FastZipError::Io(io::Error::new(
-        io::ErrorKind::NotFound,
-        format!("entry `{target}` not found in tar.zst archive"),
-    )))
+    extract_one_from_tar_stream(
+        decoder,
+        &compressed_read,
+        CompressionMethod::Zstd,
+        target,
+        "tar.zst",
+        guard,
+    )
 }
 
 /// Extracts a single entry matching `target` from a `.tar.zst` file on disk,
@@ -261,110 +228,4 @@ fn find_covering_frames(
         last += 1;
     }
     Ok(&frames[first..last])
-}
-
-fn tar_entry_metadata<R: Read>(
-    entry: &tar::Entry<'_, R>,
-    compressed_hint: u64,
-) -> Result<EntryMetadata> {
-    let raw_path = entry.path()?;
-    let path_str = raw_path
-        .to_str()
-        .ok_or_else(|| corrupt("non-UTF-8 path in tar archive"))?;
-    let path = SafeRelativePath::parse(path_str)?;
-
-    let header = entry.header();
-    let kind = match header.entry_type() {
-        tar::EntryType::Regular | tar::EntryType::Continuous => EntryKind::File,
-        tar::EntryType::Directory => EntryKind::Directory,
-        tar::EntryType::Symlink => {
-            let target = entry
-                .link_name()?
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            EntryKind::Symlink { target }
-        }
-        tar::EntryType::Link => {
-            let target = entry
-                .link_name()?
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            EntryKind::Hardlink { target }
-        }
-        other => {
-            return Err(FastZipError::UnsupportedFormat(format!(
-                "unsupported tar entry type: {other:?}"
-            )));
-        }
-    };
-
-    Ok(EntryMetadata {
-        path,
-        kind,
-        uncompressed_size: header.size()?,
-        compressed_size: compressed_hint,
-        method: CompressionMethod::Zstd,
-        modified_unix_secs: header.mtime().ok().and_then(|v| i64::try_from(v).ok()),
-        unix_mode: header.mode().ok(),
-        encrypted: false,
-    })
-}
-
-fn extract_tar_entry<R: Read>(
-    entry: &mut tar::Entry<'_, R>,
-    compressed_hint: u64,
-    guard: &mut GuardContext,
-    report: &mut ExtractReport,
-) -> Result<()> {
-    let meta = tar_entry_metadata(entry, compressed_hint)?;
-    extract_tar_entry_with_meta(entry, &meta, guard, report)
-}
-
-fn extract_tar_entry_with_meta<R: Read>(
-    entry: &mut tar::Entry<'_, R>,
-    meta: &EntryMetadata,
-    guard: &mut GuardContext,
-    report: &mut ExtractReport,
-) -> Result<()> {
-    match &meta.kind {
-        EntryKind::Directory => {
-            guard.create_directory(meta)?;
-            report.dirs_created += 1;
-        }
-        EntryKind::File => {
-            let guarded = guard.create_file(meta)?;
-            let written = copy_to_guarded(entry, guarded)?;
-            report.files_extracted += 1;
-            report.bytes_written = report.bytes_written.saturating_add(written);
-        }
-        EntryKind::Symlink { target } => {
-            guard.validate_entry(meta)?;
-            return Err(FastZipError::SymlinkBlocked {
-                path: meta.path.as_str().to_owned(),
-                target: target.clone(),
-            });
-        }
-        EntryKind::Hardlink { target } => {
-            guard.validate_entry(meta)?;
-            return Err(FastZipError::HardlinkBlocked {
-                path: meta.path.as_str().to_owned(),
-                target: target.clone(),
-            });
-        }
-    }
-    Ok(())
-}
-
-struct SharedCountReader<R> {
-    inner: R,
-    bytes_read: Rc<Cell<u64>>,
-}
-
-impl<R: Read> Read for SharedCountReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.inner.read(buf)?;
-        self.bytes_read
-            .set(self.bytes_read.get().saturating_add(n as u64));
-        Ok(n)
-    }
 }

@@ -188,6 +188,8 @@ dependencies = [
  "fastzip-entropy",
  "fastzip-guard",
  "fastzip-types",
+ "flate2",
+ "lzma-rust2",
  "sevenz-rust2",
  "tar",
  "tempfile",
@@ -350,6 +352,9 @@ name = "lzma-rust2"
 version = "0.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20067898f0c218545f6e00c366a15d9e266ef4214de13dd68923f4d57a62ce9f"
+dependencies = [
+ "sha2",
+]
 
 [[package]]
 name = "memchr"
