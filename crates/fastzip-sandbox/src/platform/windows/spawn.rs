@@ -5,6 +5,7 @@ use std::mem::{size_of, zeroed};
 use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
+use std::rc::Rc;
 
 use fastzip_types::{FastZipError, Result};
 use tracing::warn;
@@ -27,7 +28,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use super::acl::{TempAclGrant, ensure_executable_ace};
-use super::appcontainer::AppContainerSid;
+use super::appcontainer::AppContainerProfile;
 use super::job::create_sandbox_job;
 use super::{OwnedHandle, WindowsWorkerHandle, to_wide_null};
 use crate::ipc::{SandboxPolicy, SandboxStatus};
@@ -105,12 +106,15 @@ pub fn spawn_sandboxed_worker(
     args: &[String],
     policy: &SandboxPolicy,
 ) -> Result<SpawnedWorker> {
-    let ac_sid = AppContainerSid::ensure_profile()?;
-    ensure_executable_ace(executable, &ac_sid)?;
+    let profile = Rc::new(AppContainerProfile::create_ephemeral()?);
+    ensure_executable_ace(executable)?;
 
     let mut acl_grants = Vec::with_capacity(policy.write_paths.len());
     for write_dir in &policy.write_paths {
-        acl_grants.push(TempAclGrant::grant_directory(write_dir)?);
+        acl_grants.push(TempAclGrant::grant_directory(
+            write_dir,
+            Rc::clone(&profile),
+        )?);
     }
 
     let job = create_sandbox_job(policy.memory_limit_bytes)?;
@@ -135,7 +139,7 @@ pub fn spawn_sandboxed_worker(
     let proc_info = launch_suspended_appcontainer(
         executable,
         args,
-        &ac_sid,
+        &profile,
         stdin_read.raw(),
         stdout_write.raw(),
         &handle_list,
@@ -183,9 +187,10 @@ pub fn spawn_sandboxed_worker(
             seccomp_active: false,
         },
         inner: WindowsWorkerHandle {
-            process,
             _job: job,
+            process,
             _acl_grants: acl_grants,
+            _profile: profile,
         },
     })
 }
@@ -193,13 +198,13 @@ pub fn spawn_sandboxed_worker(
 fn launch_suspended_appcontainer(
     executable: &Path,
     args: &[String],
-    ac_sid: &AppContainerSid,
+    ac_profile: &AppContainerProfile,
     stdin_read: HANDLE,
     stdout_write: HANDLE,
     handle_list: &[HANDLE],
 ) -> Result<PROCESS_INFORMATION> {
     let mut sec_caps = SECURITY_CAPABILITIES {
-        AppContainerSid: ac_sid.as_psid(),
+        AppContainerSid: ac_profile.as_psid(),
         Capabilities: null_mut(),
         CapabilityCount: 0,
         Reserved: 0,

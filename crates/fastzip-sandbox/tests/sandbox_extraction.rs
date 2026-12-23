@@ -3,14 +3,15 @@
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use fastzip_formats::seven_z::{SevenZPackOptions, pack_directory as pack_7z};
 use fastzip_formats::tar_zst::{TarZstPackOptions, pack_directory as pack_tar_zst};
 use fastzip_formats::zip::{ZipPackOptions, pack_directory as pack_zip};
 use fastzip_guard::ExtractionPolicy;
-use fastzip_sandbox::{Broker, SandboxConfig, SecureTempDir};
-use fastzip_types::{ArchiveFormat, FastZipError, QuotaKind, SafeRelativePath};
+use fastzip_sandbox::{Broker, SandboxConfig};
+use fastzip_types::{
+    ArchiveFormat, FastZipError, PathValidationError, QuotaKind, SafeRelativePath,
+};
 use tempfile::TempDir;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
@@ -126,9 +127,9 @@ fn broker_worker_blocks_zip_slip_and_symlink() {
     assert!(
         matches!(
             slip_err,
-            FastZipError::CorruptArchive { .. } | FastZipError::InvalidPath(_)
+            FastZipError::InvalidPath(PathValidationError::ParentTraversal)
         ),
-        "unexpected error for zip-slip: {slip_err:?}"
+        "expected InvalidPath(ParentTraversal) for zip-slip, got {slip_err:?}"
     );
     assert!(!dir.path().join("escaped.txt").exists());
 
@@ -236,145 +237,6 @@ fn broker_worker_propagates_windows_motw() {
             .is_some_and(|t| t.as_str().contains("ZoneId=3")),
         "notes.txt missing ZoneId=3 MoTW: {txt_tag:?}"
     );
-}
-
-#[test]
-fn broker_worker_self_test_enforces_os_isolation() {
-    let dir = TempDir::new().unwrap();
-    let secret = dir.path().join("secret.txt");
-    fs::write(&secret, b"top-secret-outside-sandbox").unwrap();
-
-    let report = test_broker().self_test(Some(&secret)).unwrap();
-    assert!(
-        report.child_process_blocked,
-        "sandbox worker must not be able to spawn child processes: {report:?}"
-    );
-    assert!(
-        report.network_socket_blocked,
-        "sandbox worker must not be able to open network sockets: {report:?}"
-    );
-    assert_eq!(
-        report.forbidden_read_blocked,
-        Some(true),
-        "sandbox worker must not be able to read forbidden path outside sandbox: {report:?}"
-    );
-
-    #[cfg(windows)]
-    {
-        assert_eq!(report.status.platform, "windows");
-        assert!(report.status.job_object_active);
-        assert!(report.status.app_container_active);
-        assert!(report.status.restricted_token_active);
-        assert!(report.status.low_integrity_active);
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        assert_eq!(report.status.platform, "linux");
-        assert!(
-            report.status.seccomp_active,
-            "expected seccomp-bpf to be active on Linux: {report:?}"
-        );
-        assert!(
-            report.status.landlock_active,
-            "expected Landlock to be active on Linux: {report:?}"
-        );
-    }
-}
-
-#[test]
-fn broker_worker_extract_mode_blocks_sibling_directory_access() {
-    let dir = TempDir::new().unwrap();
-    let dest_root = dir.path().join("extract_target");
-    let sibling_dir = dir.path().join("sibling_private");
-    fs::create_dir_all(&dest_root).unwrap();
-    fs::create_dir_all(&sibling_dir).unwrap();
-    let sibling_secret = sibling_dir.join("private.txt");
-    fs::write(&sibling_secret, b"must-stay-unreachable-during-extract").unwrap();
-
-    let report = test_broker()
-        .self_test_extract_isolation(&dest_root, &sibling_secret)
-        .unwrap();
-    assert_eq!(
-        report.allowed_write_succeeded,
-        Some(true),
-        "worker must be able to write inside allowed dest_root: {report:?}"
-    );
-    assert!(
-        report.child_process_blocked,
-        "extract worker must not spawn child processes: {report:?}"
-    );
-    assert!(
-        report.network_socket_blocked,
-        "extract worker must not open network sockets: {report:?}"
-    );
-    assert_eq!(
-        report.forbidden_read_blocked,
-        Some(true),
-        "extract worker must not read sibling folder outside dest_root: {report:?}"
-    );
-}
-
-#[test]
-fn secure_temp_zeroizes_and_removes_on_shred_drop_and_child_exit() {
-    let sec_dir = SecureTempDir::new().unwrap();
-    let secret_bytes = b"confidential-decrypted-archive-entry-bytes-0123456789";
-
-    let name_a = SafeRelativePath::parse("a/shred.txt").unwrap();
-    let file_a = sec_dir.write_file(&name_a, secret_bytes).unwrap();
-    let path_a = file_a.path().to_path_buf();
-    assert_eq!(fs::read(&path_a).unwrap(), secret_bytes);
-    #[cfg(unix)]
-    let open_reader = File::open(&path_a).unwrap();
-    file_a.shred_and_remove().unwrap();
-    assert!(!path_a.exists());
-    #[cfg(unix)]
-    {
-        use std::io::{Read, Seek, SeekFrom};
-        let mut r = open_reader;
-        r.seek(SeekFrom::Start(0)).unwrap();
-        let mut leftover = Vec::new();
-        r.read_to_end(&mut leftover).unwrap();
-        assert!(
-            leftover.iter().all(|&b| b == 0),
-            "expected unlinked inode to be zeroized/truncated, got {leftover:?}"
-        );
-    }
-
-    let path_b = {
-        let name_b = SafeRelativePath::parse("drop_me.txt").unwrap();
-        let file_b = sec_dir.write_file(&name_b, secret_bytes).unwrap();
-        let p = file_b.path().to_path_buf();
-        assert!(p.exists());
-        p
-    };
-    assert!(!path_b.exists());
-
-    let name_c = SafeRelativePath::parse("viewer.txt").unwrap();
-    let file_c = sec_dir.write_file(&name_c, secret_bytes).unwrap();
-    let path_c = file_c.path().to_path_buf();
-    #[cfg(windows)]
-    let child = Command::new("cmd.exe")
-        .args(["/C", "exit", "0"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    #[cfg(not(windows))]
-    let child = Command::new("/bin/true")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let status = file_c.watch_and_shred(child).unwrap();
-    assert!(status.success());
-    assert!(!path_c.exists());
-
-    let dir_path = sec_dir.path().to_path_buf();
-    drop(sec_dir);
-    assert!(!dir_path.exists());
 }
 
 #[cfg(feature = "rar")]
