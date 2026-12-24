@@ -1,5 +1,6 @@
 use anvilzip_sandbox::{CancelHandle, ExtractSummary};
 use anvilzip_types::{Result, SafeRelativePath};
+use zeroize::Zeroizing;
 
 use crate::cli::{ExtractOneArgs, UnpackArgs, detect_format};
 use crate::progress::{format_bytes, install_broker_cancel, make_extract_spinner};
@@ -18,7 +19,7 @@ pub fn run_unpack(args: &UnpackArgs) -> Result<()> {
         format,
         &args.output,
         &policy,
-        args.password.clone(),
+        args.password.clone().map(Zeroizing::new),
         Some(&cancel),
         |summary| update_spinner(spinner.as_ref(), summary),
     );
@@ -56,7 +57,7 @@ pub fn run_extract_one(args: &ExtractOneArgs) -> Result<()> {
         &target,
         &args.output,
         &policy,
-        args.password.clone(),
+        args.password.clone().map(Zeroizing::new),
         Some(&cancel),
         |summary| update_spinner(spinner.as_ref(), summary),
     );

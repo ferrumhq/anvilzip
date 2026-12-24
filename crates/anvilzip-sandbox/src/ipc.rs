@@ -1,3 +1,4 @@
+use std::fmt;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
@@ -6,9 +7,38 @@ use anvilzip_guard::{ConflictPolicy, DiskReservePolicy, ExtractionPolicy};
 use anvilzip_types::{AnvilZipError, ArchiveFormat, EntryMetadata, Result, SafeRelativePath};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 mod error;
 pub use error::{IpcIoErrorKind, WorkerErrorKind};
+
+mod serde_zeroizing {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use zeroize::Zeroizing;
+
+    #[allow(clippy::ref_option)]
+    pub fn serialize<S>(
+        value: &Option<Zeroizing<String>>,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match value {
+            Some(secret) => serializer.serialize_some(secret.as_str()),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D>(
+        deserializer: D,
+    ) -> std::result::Result<Option<Zeroizing<String>>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Option::<String>::deserialize(deserializer).map(|opt| opt.map(Zeroizing::new))
+    }
+}
 
 /// Hard upper bound on a single IPC JSON frame (16 MiB) to stop OOM attacks from a
 /// compromised worker process.
@@ -158,20 +188,23 @@ pub struct WorkerEnvelope {
     pub request: WorkerRequest,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub enum WorkerRequest {
     List {
         archive_path: PathBuf,
         format: ArchiveFormat,
-        password: Option<String>,
+        #[serde(with = "serde_zeroizing")]
+        password: Option<Zeroizing<String>>,
     },
     Extract {
         archive_path: PathBuf,
         format: ArchiveFormat,
         dest_root: PathBuf,
         policy: ExtractionPolicyDto,
-        password: Option<String>,
-        target: Option<SafeRelativePath>,
+        #[serde(with = "serde_zeroizing")]
+        password: Option<Zeroizing<String>>,
+        #[serde(default)]
+        targets: Vec<SafeRelativePath>,
         source_motw_raw: Option<String>,
         #[serde(default)]
         min_free_bytes: Option<u64>,
@@ -183,6 +216,53 @@ pub enum WorkerRequest {
         #[serde(default)]
         allowed_write_dir: Option<PathBuf>,
     },
+}
+
+impl fmt::Debug for WorkerRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::List {
+                archive_path,
+                format,
+                password,
+            } => f
+                .debug_struct("List")
+                .field("archive_path", archive_path)
+                .field("format", format)
+                .field("password", &password.as_ref().map(|_| "[REDACTED]"))
+                .finish(),
+            Self::Extract {
+                archive_path,
+                format,
+                dest_root,
+                policy,
+                password,
+                targets,
+                source_motw_raw,
+                min_free_bytes,
+                report_progress,
+            } => f
+                .debug_struct("Extract")
+                .field("archive_path", archive_path)
+                .field("format", format)
+                .field("dest_root", dest_root)
+                .field("policy", policy)
+                .field("password", &password.as_ref().map(|_| "[REDACTED]"))
+                .field("targets", targets)
+                .field("source_motw_raw", source_motw_raw)
+                .field("min_free_bytes", min_free_bytes)
+                .field("report_progress", report_progress)
+                .finish(),
+            Self::SelfTest {
+                forbidden_path,
+                allowed_write_dir,
+            } => f
+                .debug_struct("SelfTest")
+                .field("forbidden_path", forbidden_path)
+                .field("allowed_write_dir", allowed_write_dir)
+                .finish(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -223,13 +303,15 @@ enum EntriesChunkRef<'a> {
     },
 }
 
-fn serialize_frame<T: Serialize>(value: &T) -> Result<Vec<u8>> {
-    serde_json::to_vec(value).map_err(|err| {
-        AnvilZipError::Io(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("IPC serialize error: {err}"),
-        ))
-    })
+fn serialize_frame<T: Serialize>(value: &T) -> Result<Zeroizing<Vec<u8>>> {
+    serde_json::to_vec(value)
+        .map(Zeroizing::new)
+        .map_err(|err| {
+            AnvilZipError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("IPC serialize error: {err}"),
+            ))
+        })
 }
 
 fn write_raw_frame<W: Write>(writer: &mut W, payload: &[u8]) -> Result<()> {
@@ -329,7 +411,7 @@ pub fn read_frame<R: Read, T: DeserializeOwned>(reader: &mut R) -> Result<T> {
             context: format!("invalid IPC frame length: {len}"),
         });
     }
-    let mut payload = vec![0u8; len];
+    let mut payload = Zeroizing::new(vec![0u8; len]);
     reader.read_exact(&mut payload)?;
     serde_json::from_slice(&payload).map_err(|err| AnvilZipError::CorruptArchive {
         context: format!("invalid IPC JSON frame: {err}"),
@@ -551,5 +633,70 @@ mod tests {
             WorkerResponse::SelfTest(report) => assert_eq!(report.status, degraded),
             other => panic!("expected SelfTest response, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn worker_request_password_roundtrips_and_redacts_debug() {
+        let secret = "super-secret-passphrase-99";
+        let list_req = WorkerRequest::List {
+            archive_path: PathBuf::from("secret.7z"),
+            format: ArchiveFormat::SevenZ,
+            password: Some(Zeroizing::new(secret.to_owned())),
+        };
+        let list_debug = format!("{list_req:?}");
+        assert!(!list_debug.contains(secret));
+        assert!(list_debug.contains("Some(\"[REDACTED]\")"));
+
+        let mut buf = Vec::new();
+        write_frame(&mut buf, &list_req).expect("serialize list request");
+        let mut cursor = Cursor::new(buf);
+        let decoded_list: WorkerRequest = read_frame(&mut cursor).expect("deserialize list");
+        match decoded_list {
+            WorkerRequest::List { password, .. } => {
+                assert_eq!(password.as_deref().map(String::as_str), Some(secret));
+            }
+            other => panic!("expected List, got {other:?}"),
+        }
+
+        let expected_targets = vec![
+            SafeRelativePath::parse("docs/a.txt").expect("valid target"),
+            SafeRelativePath::parse("bin/b.bin").expect("valid target"),
+        ];
+        let extract_req = WorkerRequest::Extract {
+            archive_path: PathBuf::from("secret.zip"),
+            format: ArchiveFormat::Zip,
+            dest_root: PathBuf::from("out"),
+            policy: ExtractionPolicyDto::from(&ExtractionPolicy::default()),
+            password: Some(Zeroizing::new(secret.to_owned())),
+            targets: expected_targets.clone(),
+            source_motw_raw: None,
+            min_free_bytes: None,
+            report_progress: false,
+        };
+        let extract_debug = format!("{extract_req:?}");
+        assert!(!extract_debug.contains(secret));
+        assert!(extract_debug.contains("Some(\"[REDACTED]\")"));
+        assert!(extract_debug.contains("docs/a.txt"));
+
+        let mut buf = Vec::new();
+        write_frame(&mut buf, &extract_req).expect("serialize extract request");
+        let mut cursor = Cursor::new(buf);
+        let decoded_extract: WorkerRequest = read_frame(&mut cursor).expect("deserialize extract");
+        match decoded_extract {
+            WorkerRequest::Extract {
+                password, targets, ..
+            } => {
+                assert_eq!(password.as_deref().map(String::as_str), Some(secret));
+                assert_eq!(targets, expected_targets);
+            }
+            other => panic!("expected Extract, got {other:?}"),
+        }
+
+        let no_pwd = WorkerRequest::List {
+            archive_path: PathBuf::from("plain.zip"),
+            format: ArchiveFormat::Zip,
+            password: None,
+        };
+        assert!(format!("{no_pwd:?}").contains("password: None"));
     }
 }

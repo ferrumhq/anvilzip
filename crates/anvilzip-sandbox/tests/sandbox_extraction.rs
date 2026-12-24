@@ -368,7 +368,7 @@ fn broker_worker_decrypts_aes_zip_and_rejects_bad_or_missing_password() {
             ArchiveFormat::Zip,
             &dir.path().join("fail_all_wrong"),
             &policy,
-            Some("wrong".to_owned()),
+            Some("wrong".to_owned().into()),
         ),
         Err(AnvilZipError::InvalidPassword)
     ));
@@ -390,7 +390,7 @@ fn broker_worker_decrypts_aes_zip_and_rejects_bad_or_missing_password() {
             &target,
             &dir.path().join("fail_one_wrong"),
             &policy,
-            Some("wrong".to_owned()),
+            Some("wrong".to_owned().into()),
         ),
         Err(AnvilZipError::InvalidPassword)
     ));
@@ -402,7 +402,7 @@ fn broker_worker_decrypts_aes_zip_and_rejects_bad_or_missing_password() {
             ArchiveFormat::Zip,
             &out_all,
             &policy,
-            Some("sandbox-zip-secret".to_owned()),
+            Some("sandbox-zip-secret".to_owned().into()),
         )
         .unwrap();
     assert_eq!(report.files_extracted, 2);
@@ -423,7 +423,7 @@ fn broker_worker_decrypts_aes_zip_and_rejects_bad_or_missing_password() {
             &target,
             &out_one,
             &policy,
-            Some("sandbox-zip-secret".to_owned()),
+            Some("sandbox-zip-secret".to_owned().into()),
         )
         .unwrap();
     assert_eq!(written, b"sandbox decrypted secret".len() as u64);
@@ -531,4 +531,315 @@ fn broker_extract_with_progress_and_cancel_handle() {
         AnvilZipError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::Interrupted
     ));
     assert!(!out_cancel.exists());
+}
+
+#[test]
+fn broker_extract_many_subset_zip_solid_7z_and_tar_zst() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(src.join("docs")).unwrap();
+    fs::create_dir_all(src.join("bin")).unwrap();
+    let payload_a = b"alpha solid entry payload ".repeat(64);
+    let payload_b = b"beta skipped entry payload ".repeat(64);
+    let payload_c = b"gamma solid entry payload ".repeat(64);
+    fs::write(src.join("docs/a.txt"), &payload_a).unwrap();
+    fs::write(src.join("docs/b.txt"), &payload_b).unwrap();
+    fs::write(src.join("docs/c.txt"), &payload_c).unwrap();
+    fs::write(src.join("bin/skip.bin"), vec![0xAB_u8; 4096]).unwrap();
+
+    let zip_path = dir.path().join("batch.zip");
+    pack_zip(&src, &zip_path, &ZipPackOptions::default()).unwrap();
+    let seven_z_path = dir.path().join("batch.7z");
+    pack_7z(&src, &seven_z_path, &SevenZPackOptions::default()).unwrap();
+    let tar_zst_path = dir.path().join("batch.tar.zst");
+    pack_tar_zst(&src, &tar_zst_path, &TarZstPackOptions::default()).unwrap();
+
+    let broker = test_broker();
+    let policy = ExtractionPolicy::default();
+    let targets = vec![
+        SafeRelativePath::parse("docs/a.txt").unwrap(),
+        SafeRelativePath::parse("docs/c.txt").unwrap(),
+        SafeRelativePath::parse("docs/a.txt").unwrap(),
+    ];
+    let expected_bytes = (payload_a.len() + payload_c.len()) as u64;
+
+    for (archive, format, label) in [
+        (&zip_path, ArchiveFormat::Zip, "zip"),
+        (&seven_z_path, ArchiveFormat::SevenZ, "7z"),
+        (&tar_zst_path, ArchiveFormat::TarZst, "tar_zst"),
+    ] {
+        let out = dir.path().join(format!("out_many_{label}"));
+        let report = broker
+            .extract_many(archive, format, &targets, &out, &policy, None)
+            .unwrap();
+        assert_eq!(report.files_extracted, 2, "{label}: files_extracted");
+        assert_eq!(report.bytes_written, expected_bytes, "{label}: bytes");
+        assert_eq!(fs::read(out.join("docs/a.txt")).unwrap(), payload_a);
+        assert_eq!(fs::read(out.join("docs/c.txt")).unwrap(), payload_c);
+        assert!(
+            !out.join("docs/b.txt").exists(),
+            "{label}: unselected docs/b.txt must not be extracted"
+        );
+        assert!(
+            !out.join("bin/skip.bin").exists(),
+            "{label}: unselected bin/skip.bin must not be extracted"
+        );
+    }
+}
+
+fn make_pseudorandom_bytes(seed: &mut u64, len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|_| {
+            *seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            seed.to_le_bytes()[4]
+        })
+        .collect()
+}
+
+#[test]
+fn broker_extract_many_shared_total_quota_enforced() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let f1 = make_pseudorandom_bytes(&mut state, 30 * 1024);
+    let f2 = make_pseudorandom_bytes(&mut state, 30 * 1024);
+    fs::write(src.join("f1.bin"), &f1).unwrap();
+    fs::write(src.join("f2.bin"), &f2).unwrap();
+
+    let zip_path = dir.path().join("quota.zip");
+    pack_zip(&src, &zip_path, &ZipPackOptions::default()).unwrap();
+    let seven_z_path = dir.path().join("quota.7z");
+    pack_7z(&src, &seven_z_path, &SevenZPackOptions::default()).unwrap();
+    let tar_zst_path = dir.path().join("quota.tar.zst");
+    pack_tar_zst(&src, &tar_zst_path, &TarZstPackOptions::default()).unwrap();
+
+    let broker = test_broker();
+    let p1 = SafeRelativePath::parse("f1.bin").unwrap();
+    let p2 = SafeRelativePath::parse("f2.bin").unwrap();
+    let quota_policy = ExtractionPolicy {
+        max_total_bytes: Some(45 * 1024),
+        ..ExtractionPolicy::default()
+    };
+
+    for (archive, format, label) in [
+        (&zip_path, ArchiveFormat::Zip, "zip"),
+        (&seven_z_path, ArchiveFormat::SevenZ, "7z"),
+        (&tar_zst_path, ArchiveFormat::TarZst, "tar_zst"),
+    ] {
+        let single_out = dir.path().join(format!("quota_single_{label}"));
+        let single = broker
+            .extract_many(
+                archive,
+                format,
+                std::slice::from_ref(&p1),
+                &single_out,
+                &quota_policy,
+                None,
+            )
+            .unwrap();
+        assert_eq!(single.bytes_written, f1.len() as u64);
+
+        let batch_out = dir.path().join(format!("quota_batch_{label}"));
+        let err = broker
+            .extract_many(
+                archive,
+                format,
+                &[p1.clone(), p2.clone()],
+                &batch_out,
+                &quota_policy,
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                AnvilZipError::QuotaExceeded {
+                    kind: QuotaKind::TotalBytes,
+                    ..
+                }
+            ),
+            "{label}: expected TotalBytes QuotaExceeded across batch, got {err:?}"
+        );
+        assert!(!batch_out.join("f1.bin").exists());
+        assert!(!batch_out.join("f2.bin").exists());
+    }
+}
+
+#[test]
+fn broker_extract_many_empty_and_missing_target() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    seed_sample_tree(&src);
+
+    let zip_path = dir.path().join("empty_missing.zip");
+    pack_zip(&src, &zip_path, &ZipPackOptions::default()).unwrap();
+    let seven_z_path = dir.path().join("empty_missing.7z");
+    pack_7z(&src, &seven_z_path, &SevenZPackOptions::default()).unwrap();
+    let tar_zst_path = dir.path().join("empty_missing.tar.zst");
+    pack_tar_zst(&src, &tar_zst_path, &TarZstPackOptions::default()).unwrap();
+
+    let broker = test_broker();
+    let empty_out = dir.path().join("empty_targets_unused");
+    let empty_report = broker
+        .extract_many(
+            &zip_path,
+            ArchiveFormat::Zip,
+            &[],
+            &empty_out,
+            &ExtractionPolicy::default(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(empty_report.files_extracted, 0);
+    assert_eq!(empty_report.dirs_created, 0);
+    assert_eq!(empty_report.bytes_written, 0);
+    assert!(!empty_out.exists());
+
+    let present = SafeRelativePath::parse("docs/readme.txt").unwrap();
+    let missing = SafeRelativePath::parse("docs/missing.txt").unwrap();
+    for (archive, format, label) in [
+        (&zip_path, ArchiveFormat::Zip, "zip"),
+        (&seven_z_path, ArchiveFormat::SevenZ, "7z"),
+        (&tar_zst_path, ArchiveFormat::TarZst, "tar_zst"),
+    ] {
+        let missing_err = broker
+            .extract_many(
+                archive,
+                format,
+                &[present.clone(), missing.clone()],
+                &dir.path().join(format!("missing_{label}")),
+                &ExtractionPolicy::default(),
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                missing_err,
+                AnvilZipError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::NotFound
+            ),
+            "{label}: expected NotFound, got {missing_err:?}"
+        );
+    }
+}
+
+#[cfg(feature = "rar")]
+fn ieee_crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if (crc & 1) != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+#[cfg(feature = "rar")]
+fn write_stored_rar4(path: &Path, entries: &[(&str, &[u8])]) {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"Rar!\x1A\x07\x00");
+
+    let mut main_hdr = vec![0u8; 13];
+    main_hdr[2] = 0x73;
+    main_hdr[5..7].copy_from_slice(&13u16.to_le_bytes());
+    let main_crc = u16::try_from(ieee_crc32(&main_hdr[2..]) & 0xFFFF).unwrap();
+    main_hdr[0..2].copy_from_slice(&main_crc.to_le_bytes());
+    buf.extend_from_slice(&main_hdr);
+
+    for (name, data) in entries {
+        let name_bytes = name.as_bytes();
+        let name_len = u16::try_from(name_bytes.len()).unwrap();
+        let head_size = 32u16 + name_len;
+        let data_len = u32::try_from(data.len()).unwrap();
+        let mut hdr = vec![0u8; usize::from(head_size)];
+        hdr[2] = 0x74;
+        hdr[3..5].copy_from_slice(&0x8000u16.to_le_bytes());
+        hdr[5..7].copy_from_slice(&head_size.to_le_bytes());
+        hdr[7..11].copy_from_slice(&data_len.to_le_bytes());
+        hdr[11..15].copy_from_slice(&data_len.to_le_bytes());
+        hdr[15] = 3;
+        hdr[16..20].copy_from_slice(&ieee_crc32(data).to_le_bytes());
+        hdr[24] = 20;
+        hdr[25] = 0x30;
+        hdr[26..28].copy_from_slice(&name_len.to_le_bytes());
+        hdr[28..32].copy_from_slice(&0o100_644u32.to_le_bytes());
+        hdr[32..].copy_from_slice(name_bytes);
+        let hdr_crc = u16::try_from(ieee_crc32(&hdr[2..]) & 0xFFFF).unwrap();
+        hdr[0..2].copy_from_slice(&hdr_crc.to_le_bytes());
+        buf.extend_from_slice(&hdr);
+        buf.extend_from_slice(data);
+    }
+
+    let mut end_hdr = vec![0u8; 7];
+    end_hdr[2] = 0x7B;
+    end_hdr[3..5].copy_from_slice(&0x4000u16.to_le_bytes());
+    end_hdr[5..7].copy_from_slice(&7u16.to_le_bytes());
+    let end_crc = u16::try_from(ieee_crc32(&end_hdr[2..]) & 0xFFFF).unwrap();
+    end_hdr[0..2].copy_from_slice(&end_crc.to_le_bytes());
+    buf.extend_from_slice(&end_hdr);
+
+    fs::write(path, buf).unwrap();
+}
+
+#[cfg(feature = "rar")]
+#[test]
+fn broker_extract_many_subset_rar() {
+    let dir = TempDir::new().unwrap();
+    let rar_path = dir.path().join("batch.rar");
+    let payload_a = b"rar entry alpha";
+    let payload_b = b"rar entry beta";
+    write_stored_rar4(
+        &rar_path,
+        &[
+            ("docs/a.txt", payload_a),
+            ("docs/skip.txt", b"do not extract"),
+            ("docs/b.txt", payload_b),
+        ],
+    );
+
+    let broker = test_broker();
+    let out = dir.path().join("out_rar_many");
+    let targets = vec![
+        SafeRelativePath::parse("docs/a.txt").unwrap(),
+        SafeRelativePath::parse("docs/b.txt").unwrap(),
+    ];
+    let report = broker
+        .extract_many(
+            &rar_path,
+            ArchiveFormat::Rar,
+            &targets,
+            &out,
+            &ExtractionPolicy::default(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(report.files_extracted, 2);
+    assert_eq!(
+        report.bytes_written,
+        (payload_a.len() + payload_b.len()) as u64
+    );
+    assert_eq!(fs::read(out.join("docs/a.txt")).unwrap(), payload_a);
+    assert_eq!(fs::read(out.join("docs/b.txt")).unwrap(), payload_b);
+    assert!(!out.join("docs/skip.txt").exists());
+
+    let missing_err = broker
+        .extract_many(
+            &rar_path,
+            ArchiveFormat::Rar,
+            &[SafeRelativePath::parse("docs/nope.txt").unwrap()],
+            &dir.path().join("out_rar_missing"),
+            &ExtractionPolicy::default(),
+            None,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        missing_err,
+        AnvilZipError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::NotFound
+    ));
 }

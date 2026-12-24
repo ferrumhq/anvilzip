@@ -6,6 +6,7 @@ use anvilzip_formats::ExtractReport;
 use anvilzip_guard::{DiskReservePolicy, ExtractionPolicy, compute_adaptive_reserve, read_motw};
 use anvilzip_types::{ArchiveFormat, EntryMetadata, Result, SafeRelativePath};
 use tracing::warn;
+use zeroize::Zeroizing;
 
 use crate::WORKER_FLAG;
 use crate::cancel::{CancelHandle, cancelled_error};
@@ -79,7 +80,7 @@ impl Broker {
         &self,
         archive_path: &Path,
         format: ArchiveFormat,
-        password: Option<String>,
+        password: Option<Zeroizing<String>>,
     ) -> Result<Vec<EntryMetadata>> {
         self.list_with_cancel(archive_path, format, password, None)
     }
@@ -94,7 +95,7 @@ impl Broker {
         &self,
         archive_path: &Path,
         format: ArchiveFormat,
-        password: Option<String>,
+        password: Option<Zeroizing<String>>,
         cancel: Option<&CancelHandle>,
     ) -> Result<Vec<EntryMetadata>> {
         let canonical_archive = fs::canonicalize(archive_path)?;
@@ -132,19 +133,18 @@ impl Broker {
         format: ArchiveFormat,
         dest_root: &Path,
         policy: &ExtractionPolicy,
-        password: Option<String>,
+        password: Option<Zeroizing<String>>,
     ) -> Result<ExtractReport> {
-        let (report, _) = self.extract_staged(
+        self.extract_staged(
             archive_path,
             format,
             dest_root,
             policy,
             password,
+            Vec::new(),
             None,
             None,
-            None,
-        )?;
-        Ok(report)
+        )
     }
 
     /// Extracts all entries from `archive_path` into `dest_root`, streaming throttled
@@ -161,24 +161,90 @@ impl Broker {
         format: ArchiveFormat,
         dest_root: &Path,
         policy: &ExtractionPolicy,
-        password: Option<String>,
+        password: Option<Zeroizing<String>>,
         cancel: Option<&CancelHandle>,
         mut on_progress: F,
     ) -> Result<ExtractReport>
     where
         F: FnMut(ExtractSummary),
     {
-        let (report, _) = self.extract_staged(
+        self.extract_staged(
             archive_path,
             format,
             dest_root,
             policy,
             password,
-            None,
+            Vec::new(),
             cancel,
             Some(&mut on_progress),
-        )?;
-        Ok(report)
+        )
+    }
+
+    /// Extracts the selected `targets` from `archive_path` into `dest_root` inside a single
+    /// isolated worker process with shared quota accounting.
+    ///
+    /// # Errors
+    ///
+    /// Returns `NotFound`, security policy, quota, MoTW, format, sandbox, IPC, or I/O errors.
+    pub fn extract_many(
+        &self,
+        archive_path: &Path,
+        format: ArchiveFormat,
+        targets: &[SafeRelativePath],
+        dest_root: &Path,
+        policy: &ExtractionPolicy,
+        password: Option<Zeroizing<String>>,
+    ) -> Result<ExtractReport> {
+        if targets.is_empty() {
+            return Ok(ExtractReport::default());
+        }
+        self.extract_staged(
+            archive_path,
+            format,
+            dest_root,
+            policy,
+            password,
+            targets.to_vec(),
+            None,
+            None,
+        )
+    }
+
+    /// Extracts the selected `targets` from `archive_path` into `dest_root` inside a single
+    /// isolated worker process, streaming throttled progress updates to `on_progress`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `NotFound`, security policy, quota, MoTW, format, cancellation (`Interrupted`),
+    /// sandbox, IPC, or I/O errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn extract_many_with_progress<F>(
+        &self,
+        archive_path: &Path,
+        format: ArchiveFormat,
+        targets: &[SafeRelativePath],
+        dest_root: &Path,
+        policy: &ExtractionPolicy,
+        password: Option<Zeroizing<String>>,
+        cancel: Option<&CancelHandle>,
+        mut on_progress: F,
+    ) -> Result<ExtractReport>
+    where
+        F: FnMut(ExtractSummary),
+    {
+        if targets.is_empty() {
+            return Ok(ExtractReport::default());
+        }
+        self.extract_staged(
+            archive_path,
+            format,
+            dest_root,
+            policy,
+            password,
+            targets.to_vec(),
+            cancel,
+            Some(&mut on_progress),
+        )
     }
 
     /// Extracts a single entry `target` from `archive_path` into `dest_root` inside an
@@ -194,19 +260,19 @@ impl Broker {
         target: &SafeRelativePath,
         dest_root: &Path,
         policy: &ExtractionPolicy,
-        password: Option<String>,
+        password: Option<Zeroizing<String>>,
     ) -> Result<u64> {
-        let (_, bytes_written) = self.extract_staged(
+        self.extract_staged(
             archive_path,
             format,
             dest_root,
             policy,
             password,
-            Some(target.clone()),
+            vec![target.clone()],
             None,
             None,
-        )?;
-        Ok(bytes_written)
+        )
+        .map(|report| report.bytes_written)
     }
 
     /// Extracts a single entry `target` from `archive_path` into `dest_root`, streaming
@@ -224,24 +290,24 @@ impl Broker {
         target: &SafeRelativePath,
         dest_root: &Path,
         policy: &ExtractionPolicy,
-        password: Option<String>,
+        password: Option<Zeroizing<String>>,
         cancel: Option<&CancelHandle>,
         mut on_progress: F,
     ) -> Result<u64>
     where
         F: FnMut(ExtractSummary),
     {
-        let (_, bytes_written) = self.extract_staged(
+        self.extract_staged(
             archive_path,
             format,
             dest_root,
             policy,
             password,
-            Some(target.clone()),
+            vec![target.clone()],
             cancel,
             Some(&mut on_progress),
-        )?;
-        Ok(bytes_written)
+        )
+        .map(|report| report.bytes_written)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -251,11 +317,11 @@ impl Broker {
         format: ArchiveFormat,
         dest_root: &Path,
         policy: &ExtractionPolicy,
-        password: Option<String>,
-        target: Option<SafeRelativePath>,
+        password: Option<Zeroizing<String>>,
+        targets: Vec<SafeRelativePath>,
         cancel: Option<&CancelHandle>,
         on_progress: Option<&mut dyn FnMut(ExtractSummary)>,
-    ) -> Result<(ExtractReport, u64)> {
+    ) -> Result<ExtractReport> {
         if cancel.is_some_and(CancelHandle::is_cancelled) {
             return Err(cancelled_error());
         }
@@ -289,7 +355,7 @@ impl Broker {
                 dest_root: staging_path,
                 policy: ExtractionPolicyDto::from(policy),
                 password,
-                target,
+                targets,
                 source_motw_raw,
                 min_free_bytes,
                 report_progress,
@@ -299,13 +365,12 @@ impl Broker {
         let summary = self.execute_with(&mut envelope, cancel, |stdout| {
             read_extract_stream(stdout, on_progress)
         })?;
-        let bytes = summary.bytes_written;
-        let result = (ExtractReport::from(summary), bytes);
+        let report = ExtractReport::from(summary);
 
         // Worker has already exited and its temporary ACL grant has been revoked;
         // commit validated staging entries into `canonical_dest`.
         staging.commit_to(&canonical_dest, policy.conflict_policy)?;
-        Ok(result)
+        Ok(report)
     }
 
     /// Spawns a locked-down worker with no allowed filesystem paths and no network access
@@ -322,6 +387,7 @@ impl Broker {
                 read_paths: Vec::new(),
                 write_paths: Vec::new(),
                 allow_network: false,
+                // Diagnostic self-test must report degraded primitives rather than failing early at spawn.
                 allow_degraded_sandbox: true,
             },
             inherited_handles: Vec::new(),
@@ -358,6 +424,7 @@ impl Broker {
                 read_paths: Vec::new(),
                 write_paths: vec![canonical_dest.clone()],
                 allow_network: false,
+                // Diagnostic self-test must report degraded primitives rather than failing early at spawn.
                 allow_degraded_sandbox: true,
             },
             inherited_handles: Vec::new(),
@@ -399,7 +466,7 @@ impl Broker {
 
         let executable = match &self.config.worker_executable {
             Some(path) => path.clone(),
-            None => std::env::current_exe()?,
+            None => resolve_default_worker_executable()?,
         };
 
         let mut worker =
@@ -445,5 +512,21 @@ fn resolve_min_free_bytes(reserve: DiskReservePolicy, dest_dir: &Path) -> Option
                 None
             }
         },
+    }
+}
+
+fn resolve_default_worker_executable() -> io::Result<PathBuf> {
+    std::env::current_exe()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_worker_executable_is_current_exe() {
+        let resolved = resolve_default_worker_executable().unwrap();
+        let current = std::env::current_exe().unwrap();
+        assert_eq!(resolved, current);
     }
 }
