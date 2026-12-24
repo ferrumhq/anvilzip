@@ -1,0 +1,244 @@
+use std::fs;
+use std::path::PathBuf;
+
+use anvilzip_types::{
+    ArchiveFormat, CompressionMethod, EntryKind, EntryMetadata, SafeRelativePath,
+};
+use tempfile::TempDir;
+
+use super::*;
+
+fn sample_file(
+    path: &str,
+    size: u64,
+    packed: u64,
+    modified: Option<i64>,
+    encrypted: bool,
+) -> EntryMetadata {
+    EntryMetadata {
+        path: SafeRelativePath::parse(path).expect("valid safe path"),
+        kind: EntryKind::File,
+        uncompressed_size: size,
+        compressed_size: packed,
+        method: CompressionMethod::Deflate,
+        modified_unix_secs: modified,
+        unix_mode: None,
+        encrypted,
+    }
+}
+
+fn sample_dir(path: &str, modified: Option<i64>) -> EntryMetadata {
+    EntryMetadata {
+        path: SafeRelativePath::parse(path).expect("valid safe path"),
+        kind: EntryKind::Directory,
+        uncompressed_size: 0,
+        compressed_size: 0,
+        method: CompressionMethod::Store,
+        modified_unix_secs: modified,
+        unix_mode: None,
+        encrypted: false,
+    }
+}
+
+#[test]
+fn archive_tree_builds_implicit_and_explicit_folders_and_searches() {
+    let entries = vec![
+        sample_dir("docs", Some(1_700_000_000)),
+        sample_file("docs/guide.md", 1200, 500, Some(1_700_000_100), false),
+        sample_file("src/ui/table.rs", 4096, 1024, Some(1_700_000_200), true),
+        sample_file("README.txt", 300, 200, Some(1_700_000_050), false),
+    ];
+
+    let tree = ArchiveTree::from_entries(&entries);
+    let mut root_rows = tree.rows_in_dir(&[]);
+    sort_rows(&mut root_rows, SortSpec::default());
+    let root_names: Vec<&str> = root_rows.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(root_names, vec!["docs", "src", "README.txt"]);
+    assert_eq!(root_rows[0].kind, RowKind::Folder);
+    assert_eq!(root_rows[1].kind, RowKind::Folder);
+    assert_eq!(root_rows[2].packed, Some(200));
+
+    let ui_rows = tree.rows_in_dir(&["src".to_owned(), "ui".to_owned()]);
+    assert_eq!(ui_rows.len(), 1);
+    assert_eq!(ui_rows[0].name, "table.rs");
+    assert!(ui_rows[0].encrypted);
+
+    let matches = tree.search("table");
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].name, "table.rs");
+    assert_eq!(matches[0].location_hint.as_deref(), Some("src/ui"));
+}
+
+#[test]
+fn sorting_keeps_folders_first_and_orders_columns() {
+    let entries = vec![
+        sample_file("item10.txt", 100, 90, Some(200), false),
+        sample_file("item2.txt", 500, 50, Some(100), false),
+        sample_file("alpha.pdf", 250, 240, Some(300), false),
+        sample_dir("z_folder", Some(50)),
+    ];
+    let tree = ArchiveTree::from_entries(&entries);
+
+    let mut by_name = tree.rows_in_dir(&[]);
+    sort_rows(
+        &mut by_name,
+        SortSpec {
+            key: SortKey::Name,
+            asc: true,
+        },
+    );
+    let names: Vec<&str> = by_name.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["z_folder", "alpha.pdf", "item2.txt", "item10.txt"]
+    );
+
+    let mut by_size_desc = tree.rows_in_dir(&[]);
+    sort_rows(
+        &mut by_size_desc,
+        SortSpec {
+            key: SortKey::Size,
+            asc: false,
+        },
+    );
+    let size_names: Vec<&str> = by_size_desc.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(
+        size_names,
+        vec!["z_folder", "item2.txt", "alpha.pdf", "item10.txt"]
+    );
+
+    let mut by_packed_asc = tree.rows_in_dir(&[]);
+    sort_rows(
+        &mut by_packed_asc,
+        SortSpec {
+            key: SortKey::Packed,
+            asc: true,
+        },
+    );
+    let packed_names: Vec<&str> = by_packed_asc.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(
+        packed_names,
+        vec!["z_folder", "item2.txt", "item10.txt", "alpha.pdf"]
+    );
+}
+
+#[test]
+fn local_dir_read_filter_and_location_parent_work() {
+    let tmp = TempDir::new().expect("temp dir");
+    fs::create_dir(tmp.path().join("sub")).expect("mkdir");
+    fs::write(tmp.path().join("bundle.tar.zst"), b"stub").expect("write archive");
+    fs::write(tmp.path().join("notes.txt"), b"hello").expect("write file");
+
+    let mut rows = read_local_dir(tmp.path()).expect("read dir");
+    sort_rows(&mut rows, SortSpec::default());
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].kind, RowKind::Folder);
+    assert_eq!(rows[1].kind, RowKind::Archive(ArchiveFormat::TarZst));
+    assert_eq!(rows[2].kind, RowKind::File);
+
+    let filtered = filter_local_rows(&rows, "NOTE");
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].name, "notes.txt");
+
+    let in_archive = Location::Archive {
+        archive_path: PathBuf::from("/tmp/bundle.zip"),
+        format: ArchiveFormat::Zip,
+        inner_dir: vec!["a".to_owned(), "b".to_owned()],
+    };
+    let (up1, child1) = in_archive.parent().expect("parent inside archive");
+    assert_eq!(child1, "b");
+    let (up2, child2) = up1.parent().expect("root of archive");
+    assert_eq!(child2, "a");
+    let (up3, child3) = up2.parent().expect("local folder containing archive");
+    assert_eq!(child3, "bundle.zip");
+    assert_eq!(up3, Location::LocalDir(PathBuf::from("/tmp")));
+}
+
+#[test]
+fn archive_stem_strips_compound_and_single_extensions() {
+    assert_eq!(archive_stem(Path::new("/tmp/release.zip")), "release");
+    assert_eq!(archive_stem(Path::new("/tmp/backup.tar.zst")), "backup");
+    assert_eq!(archive_stem(Path::new("/tmp/LOGS.TAR.GZ")), "LOGS");
+    assert_eq!(archive_stem(Path::new("/tmp/pkg.tzst")), "pkg");
+    assert_eq!(archive_stem(Path::new("/tmp/archive.7z")), "archive");
+}
+
+#[test]
+fn collect_entries_for_selection_expands_folders_and_deduplicates() {
+    let entries = vec![
+        sample_dir("src", None),
+        sample_file("src/a.rs", 100, 50, None, false),
+        sample_file("src/sub/b.rs", 250, 90, None, false),
+        sample_file("README.md", 40, 20, None, false),
+    ];
+    let tree = ArchiveTree::from_entries(&entries);
+    assert_eq!(tree.total_uncompressed_bytes(), 390);
+
+    let root_rows = tree.rows_in_dir(&[]);
+    let src_row = root_rows.iter().find(|r| r.name == "src").expect("src row");
+    let readme = root_rows
+        .iter()
+        .find(|r| r.name == "README.md")
+        .expect("readme row");
+    let sub_rows = tree.rows_in_dir(&["src".to_owned()]);
+    let a_row = sub_rows.iter().find(|r| r.name == "a.rs").expect("a.rs");
+
+    let (targets, bytes) = tree.collect_entries_for_selection(&[src_row, a_row, readme]);
+    let names: Vec<&str> = targets.iter().map(SafeRelativePath::as_str).collect();
+    assert_eq!(names, vec!["src/a.rs", "src/sub/b.rs", "README.md"]);
+    assert_eq!(bytes, 390);
+}
+
+#[test]
+fn archive_tree_aggregates_folder_sizes_and_sorts_folders_above_files() {
+    let entries = vec![
+        sample_dir("empty", None),
+        sample_file("small/a.txt", 100, 80, None, false),
+        sample_file("big/sub/x.bin", 2000, 600, None, false),
+        sample_file("big/y.bin", 500, 300, None, false),
+        sample_file("huge_file.bin", 9000, 4000, None, false),
+    ];
+    let tree = ArchiveTree::from_entries(&entries);
+    let mut root_rows = tree.rows_in_dir(&[]);
+
+    let empty = root_rows.iter().find(|r| r.name == "empty").expect("empty");
+    assert_eq!(empty.size, 0);
+    assert_eq!(empty.packed, Some(0));
+    assert!(empty.size_known);
+
+    let small = root_rows.iter().find(|r| r.name == "small").expect("small");
+    assert_eq!(small.size, 100);
+    assert_eq!(small.packed, Some(80));
+
+    let big = root_rows.iter().find(|r| r.name == "big").expect("big");
+    assert_eq!(big.size, 2500);
+    assert_eq!(big.packed, Some(900));
+
+    let search_big = tree.search("big");
+    assert_eq!(search_big.len(), 1);
+    assert_eq!(search_big[0].size, 2500);
+    assert_eq!(search_big[0].packed, Some(900));
+
+    sort_rows(
+        &mut root_rows,
+        SortSpec {
+            key: SortKey::Size,
+            asc: false,
+        },
+    );
+    let by_size_desc: Vec<&str> = root_rows.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(by_size_desc, vec!["big", "small", "empty", "huge_file.bin"]);
+
+    sort_rows(
+        &mut root_rows,
+        SortSpec {
+            key: SortKey::Packed,
+            asc: true,
+        },
+    );
+    let by_packed_asc: Vec<&str> = root_rows.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(
+        by_packed_asc,
+        vec!["empty", "small", "big", "huge_file.bin"]
+    );
+}

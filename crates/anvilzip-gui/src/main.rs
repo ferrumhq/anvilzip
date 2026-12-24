@@ -1,0 +1,81 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod clipboard;
+mod dialogs;
+mod file_ops;
+mod folder_size;
+mod fonts;
+mod fs_model;
+mod icons;
+mod jobs;
+mod launch;
+mod pack;
+mod security;
+mod settings;
+mod system_icons;
+mod theme;
+mod ui;
+mod viewer;
+
+use std::ffi::OsString;
+use std::process::ExitCode;
+
+use egui::ViewportBuilder;
+use tracing::warn;
+
+use crate::app::AnvilZipApp;
+use crate::launch::StartupMode;
+
+fn main() -> ExitCode {
+    let args: Vec<OsString> = std::env::args_os().collect();
+    let launch_action = match launch::parse_startup_mode(&args) {
+        Ok(StartupMode::SandboxWorker) => {
+            return match anvilzip_sandbox::run_worker_stdio() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("anvilzip worker error: {err}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        Ok(StartupMode::ViewerWatch) => {
+            return match viewer::run_viewer_watch_stdio() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("anvilzip viewer watch error: {err}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        Ok(StartupMode::Cli) => return anvilzip_cli::run_from_args(args),
+        Ok(StartupMode::Gui(action)) => action,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let options = eframe::NativeOptions {
+        viewport: ViewportBuilder::default()
+            .with_title("AnvilZip")
+            .with_icon(icons::app_window_icon())
+            .with_decorations(true)
+            .with_inner_size([1120.0, 720.0])
+            .with_min_inner_size([720.0, 460.0]),
+        ..eframe::NativeOptions::default()
+    };
+
+    if let Err(err) = eframe::run_native(
+        "AnvilZip",
+        options,
+        Box::new(move |cc| Ok(Box::new(AnvilZipApp::new(cc, launch_action)))),
+    ) {
+        warn!(error = %err, "failed to launch AnvilZip GUI");
+        eprintln!("failed to launch AnvilZip GUI: {err}");
+        return ExitCode::FAILURE;
+    }
+
+    ExitCode::SUCCESS
+}

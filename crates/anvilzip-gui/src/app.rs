@@ -1,0 +1,534 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anvilzip_sandbox::SecureTempDir;
+use anvilzip_types::ArchiveFormat;
+use egui::Context;
+use zeroize::Zeroizing;
+
+use self::ops::ExtractTarget;
+use self::worker::{ArchiveListCache, PendingList, PendingPasswordTarget};
+use crate::dialogs::{
+    AddDialogState, DeleteConfirmState, ExtractDialogState, InfoDialogState, NewFolderDialogState,
+    PasswordDialogState, SettingsDialogState, ViewerState,
+};
+use crate::folder_size::{FolderSizePoll, FolderSizeStats, PendingFolderSize};
+use crate::fs_model::{
+    ArchiveTree, BrowserRow, Location, RowKind, SortKey, SortSpec, detect_openable_archive,
+    filter_local_rows, read_local_dir_with_hidden, resolve_address_input, sort_rows,
+};
+use crate::jobs::{ActiveJob, Toast};
+use crate::launch::GuiLaunchAction;
+use crate::settings::GuiSettings;
+use crate::system_icons::SystemIconCache;
+use crate::theme::{SystemThemeObserver, Theme};
+use crate::ui::table::InlineRenameState;
+use crate::ui::table_marquee::TableMarqueeState;
+
+const MAX_CONCURRENT_FOLDER_SCANS: usize = 1;
+
+struct OpenArchive {
+    archive_path: PathBuf,
+    format: ArchiveFormat,
+    tree: Arc<ArchiveTree>,
+    password: Option<Zeroizing<String>>,
+}
+
+pub struct AnvilZipApp {
+    settings: GuiSettings,
+    theme_observer: SystemThemeObserver,
+    last_theme: Option<(Theme, bool)>,
+    system_icons: SystemIconCache,
+    location: Location,
+    history: Vec<Location>,
+    history_index: usize,
+    local_rows: Vec<BrowserRow>,
+    folder_size_cache: HashMap<PathBuf, FolderSizeStats>,
+    folder_size_jobs: HashMap<PathBuf, PendingFolderSize>,
+    folder_size_queue: VecDeque<PathBuf>,
+    open_archive: Option<OpenArchive>,
+    archive_list_cache: ArchiveListCache,
+    visible_rows: Vec<BrowserRow>,
+    selected: HashSet<String>,
+    anchor: Option<String>,
+    cursor: Option<String>,
+    inline_rename: Option<InlineRenameState>,
+    table_marquee: TableMarqueeState,
+    sort: SortSpec,
+    search_query: String,
+    focus_search: bool,
+    path_input: String,
+    editing_path: bool,
+    path_error: Option<String>,
+    pending_list: Option<PendingList>,
+    pending_password: Option<PendingPasswordTarget>,
+    password_dialog: Option<PasswordDialogState>,
+    add_dialog: Option<AddDialogState>,
+    extract_dialog: Option<ExtractDialogState>,
+    new_folder_dialog: Option<NewFolderDialogState>,
+    delete_confirm: Option<DeleteConfirmState>,
+    viewer: Option<ViewerState>,
+    info_dialog: Option<InfoDialogState>,
+    active_job: Option<ActiveJob>,
+    clipboard_staging: Option<SecureTempDir>,
+    toast: Option<Toast>,
+    settings_dialog: SettingsDialogState,
+    banner_error: Option<String>,
+}
+
+impl AnvilZipApp {
+    #[must_use]
+    pub fn new(cc: &eframe::CreationContext<'_>, launch: GuiLaunchAction) -> Self {
+        egui_extras::install_image_loaders(&cc.egui_ctx);
+        crate::fonts::install_system_fonts(&cc.egui_ctx);
+        let settings = GuiSettings::load();
+        let theme_observer = SystemThemeObserver::new(cc.egui_ctx.clone());
+        let system_icons = SystemIconCache::new(&cc.egui_ctx);
+        let fallback_dir = dirs::home_dir()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+
+        let mut app = Self {
+            settings,
+            theme_observer,
+            last_theme: None,
+            system_icons,
+            location: Location::LocalDir(fallback_dir.clone()),
+            history: vec![Location::LocalDir(fallback_dir.clone())],
+            history_index: 0,
+            local_rows: Vec::new(),
+            folder_size_cache: HashMap::new(),
+            folder_size_jobs: HashMap::new(),
+            folder_size_queue: VecDeque::new(),
+            open_archive: None,
+            archive_list_cache: ArchiveListCache::default(),
+            visible_rows: Vec::new(),
+            selected: HashSet::new(),
+            anchor: None,
+            cursor: None,
+            inline_rename: None,
+            table_marquee: TableMarqueeState::default(),
+            sort: SortSpec::default(),
+            search_query: String::new(),
+            focus_search: false,
+            path_input: fallback_dir.display().to_string(),
+            editing_path: false,
+            path_error: None,
+            pending_list: None,
+            pending_password: None,
+            password_dialog: None,
+            add_dialog: None,
+            extract_dialog: None,
+            new_folder_dialog: None,
+            delete_confirm: None,
+            viewer: None,
+            info_dialog: None,
+            active_job: None,
+            clipboard_staging: None,
+            toast: None,
+            settings_dialog: SettingsDialogState::default(),
+            banner_error: None,
+        };
+
+        app.resolve_theme(&cc.egui_ctx);
+        app.apply_launch_action(launch, &fallback_dir, &cc.egui_ctx);
+        app
+    }
+
+    fn apply_launch_action(&mut self, action: GuiLaunchAction, fallback_dir: &Path, ctx: &Context) {
+        match action {
+            GuiLaunchAction::Default => self.load_local_dir(fallback_dir, None, ctx),
+            GuiLaunchAction::OpenPath(target) => self.open_initial_path(&target, ctx),
+            GuiLaunchAction::ExtractHere(archive) => {
+                self.launch_extract_action(&archive, true, fallback_dir, ctx);
+            }
+            GuiLaunchAction::ExtractTo(archive) => {
+                self.launch_extract_action(&archive, false, fallback_dir, ctx);
+            }
+            GuiLaunchAction::AddInputs(paths) => {
+                self.launch_add_action(paths, fallback_dir, ctx);
+            }
+        }
+    }
+
+    fn set_initial_local_dir(&mut self, dir: &Path, ctx: &Context) {
+        let dir_buf = dir.to_path_buf();
+        self.history = vec![Location::LocalDir(dir_buf.clone())];
+        self.history_index = 0;
+        self.location = Location::LocalDir(dir_buf);
+        self.load_local_dir(dir, None, ctx);
+    }
+
+    fn launch_extract_action(
+        &mut self,
+        archive: &Path,
+        extract_here: bool,
+        fallback_dir: &Path,
+        ctx: &Context,
+    ) {
+        let Some(format) = archive
+            .is_file()
+            .then(|| detect_openable_archive(archive))
+            .flatten()
+        else {
+            let dir = archive
+                .parent()
+                .filter(|p| p.is_dir())
+                .map_or_else(|| fallback_dir.to_path_buf(), Path::to_path_buf);
+            self.set_initial_local_dir(&dir, ctx);
+            self.banner_error = Some(format!(
+                "Could not extract `{}`: file does not exist or format is unsupported.",
+                archive.display()
+            ));
+            return;
+        };
+
+        let archive_path = std::fs::canonicalize(archive).unwrap_or_else(|_| archive.to_path_buf());
+        let parent_dir = archive_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map_or_else(|| fallback_dir.to_path_buf(), Path::to_path_buf);
+        self.set_initial_local_dir(&parent_dir, ctx);
+
+        let target = ExtractTarget {
+            archive_path,
+            format,
+            entries: Vec::new(),
+            expected_bytes: None,
+            password: None,
+        };
+        if extract_here {
+            self.start_extract_here_target(target, ctx);
+        } else {
+            self.open_extract_dialog_for(target);
+        }
+    }
+
+    fn launch_add_action(&mut self, paths: Vec<PathBuf>, fallback_dir: &Path, ctx: &Context) {
+        let canonical_paths: Vec<PathBuf> = paths
+            .into_iter()
+            .filter(|p| p.exists())
+            .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+            .collect();
+        let Some(first) = canonical_paths.first() else {
+            self.load_local_dir(fallback_dir, None, ctx);
+            self.banner_error = Some(
+                "Could not open Create Archive dialog: none of the specified paths exist."
+                    .to_owned(),
+            );
+            return;
+        };
+        let parent_dir = first
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map_or_else(|| fallback_dir.to_path_buf(), Path::to_path_buf);
+        self.set_initial_local_dir(&parent_dir, ctx);
+        self.open_add_dialog_with_inputs(canonical_paths);
+    }
+
+    fn open_initial_path(&mut self, target: &Path, ctx: &Context) {
+        if target.is_dir() {
+            let dir = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+            self.set_initial_local_dir(&dir, ctx);
+            return;
+        }
+        if target.is_file()
+            && let Some(format) = detect_openable_archive(target)
+        {
+            let archive = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+            if let Some(parent) = archive.parent() {
+                self.set_initial_local_dir(parent, ctx);
+            }
+            self.start_archive_list(archive, format, Vec::new(), None, true, ctx);
+            return;
+        }
+        let fallback = match &self.location {
+            Location::LocalDir(dir) => dir.clone(),
+            Location::Archive { archive_path, .. } => archive_path
+                .parent()
+                .map_or_else(|| PathBuf::from("."), Path::to_path_buf),
+        };
+        self.load_local_dir(&fallback, None, ctx);
+        self.banner_error = Some(format!(
+            "Could not open `{}`: path is neither a directory nor a supported archive.",
+            target.display()
+        ));
+    }
+
+    fn resolve_theme(&mut self, ctx: &Context) -> (Theme, bool) {
+        let mut sys = self.theme_observer.current();
+        if sys.color_scheme.is_none() {
+            sys.color_scheme = ctx.system_theme().map(|t| t == egui::Theme::Dark);
+        }
+        let resolved = Theme::resolve(
+            self.settings.theme_mode,
+            self.settings.use_system_accent,
+            sys,
+        );
+        if self.last_theme != Some(resolved) {
+            resolved.0.apply_to_ctx(ctx, resolved.1);
+            self.last_theme = Some(resolved);
+        }
+        resolved
+    }
+
+    pub(super) fn load_local_dir(
+        &mut self,
+        dir: &Path,
+        select_child_name: Option<&str>,
+        ctx: &Context,
+    ) {
+        self.cancel_pending_list();
+        self.cancel_folder_size_jobs();
+        self.folder_size_cache.clear();
+        self.inline_rename = None;
+        self.table_marquee.reset();
+        // Leaving any open archive drops and zeroizes its session password immediately.
+        self.open_archive = None;
+        self.search_query.clear();
+        self.path_error = None;
+        self.editing_path = false;
+        self.location = Location::LocalDir(dir.to_path_buf());
+        self.path_input = self.location.display_path();
+
+        match read_local_dir_with_hidden(dir, self.settings.show_hidden_files) {
+            Ok(rows) => {
+                self.local_rows = rows;
+                self.banner_error = None;
+            }
+            Err(err) => {
+                self.local_rows.clear();
+                self.banner_error = Some(format!("Cannot open `{}`: {err}", dir.display()));
+            }
+        }
+        if matches!(self.sort.key, SortKey::Packed) {
+            self.sort.key = SortKey::Name;
+        }
+        self.rebuild_visible_rows();
+        self.select_by_name(select_child_name);
+        if self.settings.auto_folder_sizes {
+            self.enqueue_all_local_folder_sizes(ctx);
+        }
+    }
+
+    fn navigate_to(
+        &mut self,
+        target: Location,
+        select_child_name: Option<&str>,
+        record_history: bool,
+        ctx: &Context,
+    ) {
+        match target {
+            Location::LocalDir(dir) => {
+                if record_history && self.location != Location::LocalDir(dir.clone()) {
+                    self.push_history(Location::LocalDir(dir.clone()));
+                }
+                self.load_local_dir(&dir, select_child_name, ctx);
+            }
+            Location::Archive {
+                archive_path,
+                format,
+                inner_dir,
+            } => {
+                let already_open = self
+                    .open_archive
+                    .as_ref()
+                    .is_some_and(|oa| oa.archive_path == archive_path && oa.format == format);
+                if already_open {
+                    let next_loc = Location::Archive {
+                        archive_path,
+                        format,
+                        inner_dir,
+                    };
+                    if record_history && self.location != next_loc {
+                        self.push_history(next_loc.clone());
+                    }
+                    self.location = next_loc;
+                    self.path_input = self.location.display_path();
+                    self.editing_path = false;
+                    self.path_error = None;
+                    self.search_query.clear();
+                    self.table_marquee.reset();
+                    self.rebuild_visible_rows();
+                    self.select_by_name(select_child_name);
+                } else {
+                    self.start_archive_list(
+                        archive_path,
+                        format,
+                        inner_dir,
+                        None,
+                        record_history,
+                        ctx,
+                    );
+                }
+            }
+        }
+    }
+
+    fn push_history(&mut self, next: Location) {
+        self.history.truncate(self.history_index + 1);
+        self.history.push(next);
+        self.history_index = self.history.len() - 1;
+    }
+
+    fn rebuild_visible_rows(&mut self) {
+        let query = self.search_query.trim();
+        let mut rows = match &self.location {
+            Location::LocalDir(_) => filter_local_rows(&self.local_rows, query),
+            Location::Archive { inner_dir, .. } => {
+                if let Some(archive) = &self.open_archive {
+                    if query.is_empty() {
+                        archive.tree.rows_in_dir(inner_dir)
+                    } else {
+                        archive.tree.search(query)
+                    }
+                } else {
+                    Vec::new()
+                }
+            }
+        };
+        sort_rows(&mut rows, self.sort);
+        let valid_keys: HashSet<&str> = rows.iter().map(|r| r.key.as_str()).collect();
+        self.selected.retain(|k| valid_keys.contains(k.as_str()));
+        self.visible_rows = rows;
+    }
+
+    fn select_by_name(&mut self, target_name: Option<&str>) {
+        self.clear_selection();
+        let Some(name) = target_name.filter(|n| !n.is_empty()) else {
+            return;
+        };
+        if let Some(row) = self
+            .visible_rows
+            .iter()
+            .find(|r| r.name == name || r.name.eq_ignore_ascii_case(name))
+        {
+            self.selected.insert(row.key.clone());
+            self.anchor = Some(row.key.clone());
+            self.cursor = Some(row.key.clone());
+        }
+    }
+
+    fn clear_selection(&mut self) {
+        self.selected.clear();
+        self.anchor = None;
+        self.cursor = None;
+    }
+
+    pub(super) fn cancel_folder_size_jobs(&mut self) {
+        for job in self.folder_size_jobs.values() {
+            job.cancel();
+        }
+        self.folder_size_jobs.clear();
+        self.folder_size_queue.clear();
+    }
+
+    pub(super) fn enqueue_all_local_folder_sizes(&mut self, ctx: &Context) {
+        if self.location.is_in_archive() {
+            return;
+        }
+        for row in &self.visible_rows {
+            if matches!(row.kind, RowKind::Folder)
+                && let Some(path) = &row.local_path
+                && !self.folder_size_cache.contains_key(path)
+                && !self.folder_size_jobs.contains_key(path)
+                && !self.folder_size_queue.contains(path)
+            {
+                self.folder_size_queue.push_back(path.clone());
+            }
+        }
+        self.drain_folder_size_queue(ctx);
+    }
+
+    fn drain_folder_size_queue(&mut self, ctx: &Context) {
+        while self.folder_size_jobs.len() < MAX_CONCURRENT_FOLDER_SCANS {
+            let Some(next) = self.folder_size_queue.pop_front() else {
+                break;
+            };
+            if !self.folder_size_cache.contains_key(&next)
+                && !self.folder_size_jobs.contains_key(&next)
+            {
+                let job = PendingFolderSize::spawn(next.clone(), ctx);
+                self.folder_size_jobs.insert(next, job);
+            }
+        }
+    }
+
+    pub(super) fn request_folder_size(&mut self, path: PathBuf, ctx: &Context) {
+        if self.location.is_in_archive()
+            || self.folder_size_cache.contains_key(&path)
+            || self.folder_size_jobs.contains_key(&path)
+        {
+            return;
+        }
+        if let Some(pos) = self
+            .folder_size_queue
+            .iter()
+            .position(|queued| queued == &path)
+        {
+            self.folder_size_queue.remove(pos);
+        }
+        self.folder_size_queue.push_front(path);
+        self.drain_folder_size_queue(ctx);
+    }
+
+    pub(super) fn request_selected_folder_sizes(&mut self, ctx: &Context) {
+        if self.location.is_in_archive() {
+            return;
+        }
+        let paths: Vec<PathBuf> = self
+            .visible_rows
+            .iter()
+            .filter(|r| self.selected.contains(&r.key) && matches!(r.kind, RowKind::Folder))
+            .filter_map(|r| r.local_path.clone())
+            .collect();
+        for path in paths {
+            self.request_folder_size(path, ctx);
+        }
+    }
+
+    pub(super) fn apply_folder_size_stats(&mut self, path: &Path, stats: FolderSizeStats) {
+        self.folder_size_cache.insert(path.to_path_buf(), stats);
+        let mut updated = false;
+        for row in &mut self.local_rows {
+            if row.local_path.as_deref() == Some(path) {
+                row.size = stats.bytes;
+                row.size_known = true;
+                updated = true;
+            }
+        }
+        if updated {
+            self.rebuild_visible_rows();
+        }
+    }
+
+    pub(super) fn poll_folder_size_jobs(&mut self, ctx: &Context) {
+        if self.folder_size_jobs.is_empty() && self.folder_size_queue.is_empty() {
+            return;
+        }
+        let mut finished = Vec::new();
+        for (path, job) in &self.folder_size_jobs {
+            match job.poll() {
+                FolderSizePoll::Pending => {}
+                FolderSizePoll::Ready(stats) => finished.push((path.clone(), Some(stats))),
+                FolderSizePoll::Cancelled => finished.push((path.clone(), None)),
+            }
+        }
+        for (path, outcome) in finished {
+            self.folder_size_jobs.remove(&path);
+            if let Some(stats) = outcome {
+                self.apply_folder_size_stats(&path, stats);
+            }
+        }
+        self.drain_folder_size_queue(ctx);
+    }
+}
+
+mod file_actions;
+mod inspect;
+mod modals;
+mod ops;
+mod shortcuts;
+mod view;
+mod worker;
