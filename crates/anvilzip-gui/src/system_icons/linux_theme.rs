@@ -63,10 +63,8 @@ impl ThemeDir {
 const fn range_distance(value: u32, min: u32, max: u32) -> u32 {
     if value < min {
         min - value
-    } else if value > max {
-        value - max
     } else {
-        0
+        value.saturating_sub(max)
     }
 }
 
@@ -304,7 +302,7 @@ fn parse_index_theme(content: &str, roots: Vec<PathBuf>) -> ParsedTheme {
             continue;
         }
         if let Some(sec) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            current_section = sec.trim().to_owned();
+            sec.trim().clone_into(&mut current_section);
             continue;
         }
         if let Some((k, v)) = line.split_once('=') {

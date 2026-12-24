@@ -80,10 +80,10 @@ pub struct ViewJobSpec {
 
 impl ViewJobSpec {
     #[must_use]
-    pub fn with_force_external(&self) -> Box<Self> {
+    pub fn with_force_external(&self) -> Self {
         let mut next = self.clone();
         next.mode = ViewMode::ForceExternal;
-        Box::new(next)
+        next
     }
 }
 

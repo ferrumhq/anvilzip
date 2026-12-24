@@ -653,18 +653,15 @@ fn dir_has_custom_icon(_path: &Path, _meta: &fs::Metadata) -> bool {
 
 #[cfg_attr(not(windows), allow(unused_variables))]
 fn is_hidden_entry(name: &str, meta: &fs::Metadata) -> bool {
-    if name.starts_with('.') {
-        return true;
-    }
     #[cfg(windows)]
-    {
+    let win_hidden = {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN) != 0 {
-            return true;
-        }
-    }
-    false
+        (meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN) != 0
+    };
+    #[cfg(not(windows))]
+    let win_hidden = false;
+    name.starts_with('.') || win_hidden
 }
 
 #[cfg(test)]

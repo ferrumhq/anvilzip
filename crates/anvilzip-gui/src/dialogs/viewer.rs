@@ -138,9 +138,9 @@ pub fn show_viewer(
         if state.requires_external_confirmation() {
             state.confirm_dangerous_open = true;
         } else {
-            action = Some(ViewerAction::OpenExternal(
+            action = Some(ViewerAction::OpenExternal(Box::new(
                 state.data.spec.with_force_external(),
-            ));
+            )));
         }
     }
 
@@ -229,9 +229,9 @@ fn show_dangerous_open_confirm(
                     .stroke(Stroke::new(1.0, theme.danger))
                     .corner_radius(CornerRadius::same(4));
                 if ui.add(confirm_btn).clicked() {
-                    *action = Some(ViewerAction::OpenExternal(
+                    *action = Some(ViewerAction::OpenExternal(Box::new(
                         state.data.spec.with_force_external(),
-                    ));
+                    )));
                 }
                 if ui.button("Cancel").clicked() {
                     state.confirm_dangerous_open = false;
