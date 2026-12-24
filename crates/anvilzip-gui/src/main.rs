@@ -57,6 +57,17 @@ fn main() -> ExitCode {
         }
     };
 
+    #[cfg(windows)]
+    let wgpu_options = {
+        let mut cfg = eframe::egui_wgpu::WgpuConfiguration::default();
+        if let eframe::egui_wgpu::WgpuSetup::CreateNew(create_new) = &mut cfg.wgpu_setup {
+            // Pin Windows rendering to native DX12 so wgpu never loads Vulkan/OpenGL ICDs
+            // (avoids NVIDIA WGL/DWM stalls on high-refresh displays and halves driver RAM).
+            create_new.instance_descriptor.backends = eframe::wgpu::Backends::DX12;
+        }
+        cfg
+    };
+
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_title("AnvilZip")
@@ -64,6 +75,8 @@ fn main() -> ExitCode {
             .with_decorations(true)
             .with_inner_size([1120.0, 720.0])
             .with_min_inner_size([720.0, 460.0]),
+        #[cfg(windows)]
+        wgpu_options,
         ..eframe::NativeOptions::default()
     };
 

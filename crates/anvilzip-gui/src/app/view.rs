@@ -411,6 +411,12 @@ impl AnvilZipApp {
             self.path_error = None;
         }
     }
+    fn cleanup_on_exit(&mut self) {
+        self.cancel_pending_list();
+        self.cancel_folder_size_jobs();
+        self.cancel_active_job();
+        self.clipboard_staging = None;
+    }
 }
 
 impl eframe::App for AnvilZipApp {
@@ -435,10 +441,13 @@ impl eframe::App for AnvilZipApp {
         visuals.panel_fill.to_normalized_gamma_f32()
     }
 
+    #[cfg(windows)]
+    fn on_exit(&mut self) {
+        self.cleanup_on_exit();
+    }
+
+    #[cfg(not(windows))]
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.cancel_pending_list();
-        self.cancel_folder_size_jobs();
-        self.cancel_active_job();
-        self.clipboard_staging = None;
+        self.cleanup_on_exit();
     }
 }
