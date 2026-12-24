@@ -28,18 +28,15 @@ pub fn enter_worker_qos() {
 /// Returns an I/O error if querying non-following metadata for `path` fails.
 pub fn is_unfollowed_dir_entry(path: &Path) -> io::Result<bool> {
     let meta = fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Ok(true);
-    }
     #[cfg(windows)]
-    {
+    let is_reparse = {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    };
+    #[cfg(not(windows))]
+    let is_reparse = false;
+    Ok(meta.file_type().is_symlink() || !meta.is_dir() || is_reparse)
 }
 
 /// Scans the immediate children of `dir` in a single OS batch pass, appending traversable
