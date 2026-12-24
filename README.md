@@ -1,27 +1,45 @@
 # AnvilZip
 
-AnvilZip is an open-source, security-first archiver written in Rust for Windows and Linux, focused on standards-compatible `.zip`, `.7z`, seekable `.tar.zst`, and `.tar.gz`/`.tar.xz` archives.
-
-> **Status:** Active core development. Library crates and the OS-sandboxed worker runtime are built incrementally; CLI and GUI frontends are not yet published.
+AnvilZip is an open-source, security-first archive manager written in Rust for Windows and Linux, supporting standards-compatible `.zip`, `.7z`, seekable `.tar.zst`, `.tar.gz`/`.tar.xz`, and opt-in read-only `.rar` archives.
 
 ## Architecture Principles
 
-- **Memory-safe core:** All parsing, validation, entropy, and format crates enforce `#![forbid(unsafe_code)]`, typed `Result<T, AnvilZipError>` returns, and zero panics in library code. `unsafe` is restricted strictly to OS sandboxing FFI calls inside `anvilzip-sandbox`.
-- **Two-process privilege separation:** Untrusted archives are never parsed or extracted in the host process. `anvilzip-sandbox` spawns an isolated `anvilzip-worker` process per operation over length-prefixed JSON IPC:
-  - **Windows:** `AppContainer` with zero capabilities, `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` limiting inherited handles to IPC pipes and a read-only archive `HANDLE`, `JobObject` memory/process limits, and RAII-scoped ACL grants on the target directory.
+- **Memory-safe core:** All parsing, validation, entropy, format, CLI, and GUI crates enforce `#![forbid(unsafe_code)]`, typed `Result<T, AnvilZipError>` returns, and zero panics in library code. `unsafe` is restricted strictly to OS sandboxing FFI calls inside `anvilzip-sandbox`.
+- **Single-binary privilege separation:** Untrusted archives are never parsed or extracted in the host/UI process. `anvilzip` re-invokes its own executable (`std::env::current_exe()`) with `--internal-sandbox-worker` over length-prefixed JSON IPC:
+  - **Windows:** `AppContainer` with zero capabilities, `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` limiting inherited handles to IPC pipes and a read-only archive `HANDLE`, `JobObject` memory/process limits, RAII-scoped ACL grants on the target staging directory, and MSVC `/DELAYLOAD` for GUI/COM/WinRT DLLs so sandboxed workers never load UI libraries.
   - **Linux:** `Landlock` filesystem restriction, `seccomp-bpf` syscall filtering (blocking network sockets, child exec, and `io_uring`), `PR_SET_NO_NEW_PRIVS`, and `RLIMIT_AS` memory bounds.
 - **Defense-in-depth extraction guards:**
   - Every archive entry path is validated through `SafeRelativePath` before touching the filesystem (rejecting absolute/UNC/drive paths, `..` traversal, Windows reserved device names, NTFS ADS streams, control characters, and Unicode bidi/padding spoofing).
-  - Symlinks and hardlinks are blocked by default.
-  - Streaming decompression quotas (`QuotaReader` / `QuotaWriter`) count actual bytes written and abort zip-bombs (byte limits, entry count limits, and abnormal compression ratios) with automatic partial-file cleanup.
+  - Symlinks and hardlinks are blocked by default; staged extraction prevents partial writes from colliding with pre-existing files or reparse points.
+  - Streaming decompression quotas (`QuotaReader` / `QuotaWriter`) count actual bytes written and abort zip-bombs (byte limits, entry count limits, disk-space reserve, and abnormal compression ratios) with automatic partial-file cleanup.
   - On Windows, Mark-of-the-Web (`Zone.Identifier`) is inherited onto extracted files (including nested archives); failing to apply MoTW to a dangerous extension aborts extraction and deletes the file.
-  - Temporary files opened for inspection (`SecureTemp`) use owner-only permissions, OS child-process tracking, and zeroization (`zeroize`) before deletion.
+  - Files opened externally from archives are staged in owner-only `SecureTemp` directories and tracked by a detached `--internal-viewer-watch` helper that overwrites (`zeroize`) and deletes the temporary file once the viewer exits, even after the GUI closes.
 - **Standards compatibility and adaptive compression:**
   - **`.zip`:** Defaults to `Store` + parallel SIMD `Deflate` (`zlib-rs`) for full compatibility with Windows 11 Explorer (`zipfldr.dll`). Zstandard (ZIP method 93) is opt-in only.
   - **`.7z`:** Chunked solid `LZMA2` blocks (16 MiB default, grouped by extension) with `Copy`/`Store` routing for incompressible data and optional AES-256 encryption.
-  - **`.tar.zst`:** Single-pass parallel framed Zstandard (4 MiB frames) with per-payload entropy classification, RFC 8878 skippable seek table, and trailing `AZTOC001` index for O(1) listing and single-file extraction while staying readable by standard `tar --zstd`.
-  - **`.tar.gz` / `.tar.xz`:** Streaming list, full extraction, and single-file extraction guarded by `anvilzip-guard`.
-  - **`.rar` (opt-in read-only):** Disabled by default so the default build remains strictly `MIT OR Apache-2.0`. Enabling the `rar` Cargo feature adds read-only `.rar` listing and sandboxed extraction via `unrar-rs` under UnRAR license terms (no RAR creation or compression).
+  - **`.tar.zst`:** Single-pass parallel framed Zstandard (4 MiB frames) with per-payload entropy classification, RFC 8878 skippable seek table, and trailing `AZTOC001` index for O(1) listing and targeted extraction while staying readable by standard `tar --zstd`.
+  - **`.tar.gz` / `.tar.xz`:** Streaming list, full extraction, and targeted extraction guarded by `anvilzip-guard`.
+  - **`.rar` (opt-in read-only):** Disabled by default so the default build remains strictly `MIT OR Apache-2.0`. Enabling `--features rar` adds read-only `.rar` listing and sandboxed extraction via `unrar-rs` under UnRAR license terms (no RAR creation or compression).
+
+## Installation & Usage
+
+- **Windows:** Install via `AnvilZip-Setup-x64.exe` (includes Explorer context menu actions, file associations, and optional `PATH` registration for `anvilzip` and `anvilzip-cli`) or run the standalone portable `anvilzip.exe`.
+- **Linux:** Install the `.deb` package (`anvilzip_<version>_amd64.deb`), run the `AppImage` (`AnvilZip-<version>-x86_64.AppImage`), or unpack the portable `.tar.zst` tarball.
+
+### Single-Binary Entry Points (`anvilzip`)
+
+- **GUI & shell integration:**
+  - `anvilzip` — opens the desktop interface.
+  - `anvilzip --open <path>` — opens an archive or directory in the GUI.
+  - `anvilzip --extract-here <archive>` — extracts directly into the archive's folder.
+  - `anvilzip --extract-to <archive>` — opens the extraction dialog for the archive.
+  - `anvilzip --add <paths...>` — opens the create-archive dialog pre-populated with `<paths...>`.
+- **CLI subcommands** (also available via the headless `anvilzip-cli` binary):
+  - `anvilzip pack <output> <inputs...>` — creates `.zip`, `.7z`, or seekable `.tar.zst` archives.
+  - `anvilzip unpack <archive> -o <dir>` — extracts an archive inside the OS sandbox.
+  - `anvilzip list <archive> [--json]` — lists archive entries inside the OS sandbox.
+  - `anvilzip extract-one <archive> <entry> -o <dir>` — extracts a single validated entry.
+  - `anvilzip verify-security [--json]` — runs live sandbox isolation self-tests.
 
 ## Workspace Layout
 
@@ -31,7 +49,9 @@ AnvilZip is an open-source, security-first archiver written in Rust for Windows 
 | `crates/anvilzip-guard` | Extraction policy enforcement: symlink/hardlink blocking, root-containment checks, streaming zip-bomb quotas, and Windows Mark-of-the-Web (`Zone.Identifier`) propagation. |
 | `crates/anvilzip-entropy` | 16 KiB magic-byte and Shannon entropy classifier for adaptive `Store` vs `Compress` routing. |
 | `crates/anvilzip-formats` | Format engines for `.zip`, `.7z`, seekable `.tar.zst`, `.tar.gz`, `.tar.xz`, and opt-in read-only `.rar` (`rar` feature), integrated with `anvilzip-guard` and `anvilzip-entropy`. |
-| `crates/anvilzip-sandbox` | Broker/Worker OS sandbox runtime (`anvilzip-worker` binary), Windows `AppContainer`/`JobObject` and Linux `Landlock`/`seccomp-bpf` isolation, and zeroizing `SecureTemp`. |
+| `crates/anvilzip-sandbox` | Broker/Worker OS sandbox runtime (`--internal-sandbox-worker`), Windows `AppContainer`/`JobObject` and Linux `Landlock`/`seccomp-bpf` isolation, staged commits, and zeroizing `SecureTemp`. |
+| `crates/anvilzip-cli` | Shared CLI command library and headless `anvilzip-cli` binary (`pack`, `unpack`, `list`, `extract-one`, `verify-security`). |
+| `crates/anvilzip-gui` | Unified `anvilzip` desktop application (`egui`/`eframe`) combining the GUI, shell-action flags, CLI dispatch, `--internal-sandbox-worker`, and `--internal-viewer-watch`. |
 
 ## Platform Support
 
@@ -39,8 +59,9 @@ AnvilZip is an open-source, security-first archiver written in Rust for Windows 
 
 ## Threat Model Boundaries
 
-- OS sandboxing mitigates parser bugs and malicious archive content by confining the worker to the read-only archive handle and the target extraction directory with no network or subprocess access.
+- OS sandboxing mitigates parser bugs and malicious archive content by confining the worker to the read-only archive handle and the per-operation staging directory with no network or subprocess access.
 - On non-NTFS Windows volumes where `Zone.Identifier` ADS is unsupported, safe file types log a warning while dangerous executable/script extensions are blocked and removed.
+- Extracting and opening a file in an external desktop application hands that file's contents to the external viewer; AnvilZip shreds temporary files after the viewer exits but does not sandbox third-party viewer applications.
 - Protecting against compromised host OS kernels or physical memory inspection outside the process model is out of scope.
 
 ## Development Checks
@@ -48,7 +69,9 @@ AnvilZip is an open-source, security-first archiver written in Rust for Windows 
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy -p anvilzip-formats -p anvilzip-sandbox -p anvilzip-cli -p anvilzip-gui --all-targets --features rar -- -D warnings
 cargo test --workspace
+cargo test -p anvilzip-formats -p anvilzip-sandbox -p anvilzip-cli -p anvilzip-gui --features rar
 ```
 
 ## License
@@ -60,4 +83,4 @@ Dual-licensed under either of:
 
 at your option.
 
-When built with the optional `rar` Cargo feature (`--features rar` / `--all-features`), read-only RAR decompression is subject to the UnRAR license restriction prohibiting use of UnRAR code to create RAR-compatible archivers or re-create the proprietary RAR compression algorithm. Default builds do not include `unrar-rs`.
+When built with the optional `rar` Cargo feature (`--features rar`), read-only RAR decompression is subject to the UnRAR license restriction prohibiting use of UnRAR code to create RAR-compatible archivers or re-create the proprietary RAR compression algorithm. Default builds do not include `unrar-rs`.
