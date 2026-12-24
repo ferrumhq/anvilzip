@@ -1,0 +1,316 @@
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use anvilzip_types::{PathValidationError, SafeRelativePath};
+
+fn parse_single_name(name: &str) -> Result<SafeRelativePath, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("Name cannot be empty.".to_owned());
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') {
+        return Err("Name cannot contain path separators.".to_owned());
+    }
+
+    let safe = SafeRelativePath::parse(trimmed).map_err(|err| match err {
+        PathValidationError::Empty => {
+            if trimmed == "." {
+                "Name cannot be '.' or '..'.".to_owned()
+            } else {
+                "Name cannot be empty.".to_owned()
+            }
+        }
+        PathValidationError::TooLong { max, .. } => {
+            format!("Name exceeds maximum length of {max} bytes.")
+        }
+        PathValidationError::TooDeep { .. } => "Name cannot contain path separators.".to_owned(),
+        PathValidationError::AbsoluteOrPrefixed => {
+            "Name cannot be an absolute or drive-prefixed path.".to_owned()
+        }
+        PathValidationError::ParentTraversal => "Name cannot be '.' or '..'.".to_owned(),
+        PathValidationError::ControlCharacter { .. } => {
+            "Name cannot contain control characters.".to_owned()
+        }
+        PathValidationError::AlternateDataStream => {
+            "Name cannot contain ':' (alternate data stream separator).".to_owned()
+        }
+        PathValidationError::ForbiddenCharacter { character } => {
+            format!("Name contains forbidden character `{character}`.")
+        }
+        PathValidationError::ReservedWindowsName { component } => {
+            format!("Name `{component}` is a reserved Windows device name.")
+        }
+        PathValidationError::TrailingDotOrSpace { .. } => {
+            "Name cannot end with a space or period.".to_owned()
+        }
+        PathValidationError::UnicodeSpoofing { .. } => {
+            "Name contains forbidden Unicode spoofing or non-ASCII whitespace characters."
+                .to_owned()
+        }
+        PathValidationError::SuspiciousWhitespacePadding { .. } => {
+            "Name contains suspicious consecutive whitespace padding.".to_owned()
+        }
+    })?;
+
+    if safe.as_str().contains('/') {
+        return Err("Name cannot contain path separators.".to_owned());
+    }
+    Ok(safe)
+}
+
+/// Validates a single filename or folder name entered by the user (no path separators or traversal).
+///
+/// # Errors
+///
+/// Returns a user-facing validation error if the name is empty, contains separators, or is reserved.
+#[allow(dead_code)]
+pub fn validate_single_name(name: &str) -> Result<&str, String> {
+    parse_single_name(name).map(|_| name.trim())
+}
+
+/// Renames a local file or folder within its parent directory.
+///
+/// # Errors
+///
+/// Returns an error if validation fails, the destination already exists, or the OS rename fails.
+pub fn rename_local_item(source: &Path, new_name: &str) -> Result<PathBuf, String> {
+    let safe = parse_single_name(new_name)?;
+    let clean = safe.as_str();
+    let parent = source
+        .parent()
+        .ok_or_else(|| "Cannot rename a root directory.".to_owned())?;
+    let target = safe.join_onto(parent);
+    if target == source {
+        return Ok(target);
+    }
+    let same_case_insensitive = source
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(clean));
+    if target.exists() && !same_case_insensitive {
+        return Err(format!("An item named \"{clean}\" already exists."));
+    }
+    fs::rename(source, &target).map_err(|err| format!("Could not rename: {err}"))?;
+    Ok(target)
+}
+
+/// Creates a new subdirectory inside `parent_dir`.
+///
+/// # Errors
+///
+/// Returns an error if validation fails, the folder already exists, or `create_dir` fails.
+pub fn create_local_folder(parent_dir: &Path, name: &str) -> Result<PathBuf, String> {
+    let safe = parse_single_name(name)?;
+    let clean = safe.as_str();
+    let target = safe.join_onto(parent_dir);
+    if target.exists() {
+        return Err(format!("An item named \"{clean}\" already exists."));
+    }
+    fs::create_dir(&target).map_err(|err| format!("Could not create folder: {err}"))?;
+    Ok(target)
+}
+
+/// Deletes local paths either to the OS Recycle Bin / Trash or permanently.
+///
+/// # Errors
+///
+/// Returns an error if any target fails to be deleted.
+pub fn delete_local_items(paths: &[PathBuf], permanent: bool) -> Result<usize, String> {
+    if paths.is_empty() {
+        return Ok(0);
+    }
+    if !permanent {
+        trash::delete_all(paths)
+            .map_err(|err| format!("Failed to move items to Recycle Bin / Trash: {err}"))?;
+        return Ok(paths.len());
+    }
+    for path in paths {
+        let meta = fs::symlink_metadata(path)
+            .map_err(|err| format!("Failed to inspect `{}`: {err}", path.display()))?;
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            fs::remove_dir_all(path)
+                .map_err(|err| format!("Failed to delete `{}`: {err}", path.display()))?;
+        } else {
+            fs::remove_file(path)
+                .map_err(|err| format!("Failed to delete `{}`: {err}", path.display()))?;
+        }
+    }
+    Ok(paths.len())
+}
+
+/// Copies `sources` into `dest_dir`, generating `"name - Copy"` suffixes when a collision occurs.
+///
+/// # Errors
+///
+/// Returns an error if copying any source fails or if a directory would be copied into itself.
+pub fn paste_local_items(sources: &[PathBuf], dest_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut created = Vec::new();
+    for src in sources {
+        let Some(name) = src.file_name() else {
+            continue;
+        };
+        let target = unique_destination_path(dest_dir, &name.to_string_lossy());
+        let meta = fs::symlink_metadata(src)
+            .map_err(|err| format!("Cannot access `{}`: {err}", src.display()))?;
+        if meta.is_dir() {
+            let src_canon = fs::canonicalize(src).unwrap_or_else(|_| src.clone());
+            let dst_canon = fs::canonicalize(dest_dir).unwrap_or_else(|_| dest_dir.to_path_buf());
+            if dst_canon.starts_with(&src_canon) {
+                return Err(format!(
+                    "Cannot copy folder `{}` into itself.",
+                    src.display()
+                ));
+            }
+            copy_dir_recursive(src, &target)
+                .map_err(|err| format!("Failed to copy folder `{}`: {err}", src.display()))?;
+        } else {
+            fs::copy(src, &target)
+                .map_err(|err| format!("Failed to copy `{}`: {err}", src.display()))?;
+        }
+        created.push(target);
+    }
+    Ok(created)
+}
+
+/// Returns the character count of the filename stem to highlight on F2 rename (matching Explorer:
+/// selects up to the last `.` for regular files, or the entire name for folders and dotfiles).
+#[must_use]
+pub fn rename_selection_chars(name: &str, is_dir: bool) -> usize {
+    if is_dir {
+        return name.chars().count();
+    }
+    if let Some(dot_byte) = name.rfind('.')
+        && dot_byte > 0
+    {
+        return name[..dot_byte].chars().count();
+    }
+    name.chars().count()
+}
+
+fn unique_destination_path(dest_dir: &Path, name: &str) -> PathBuf {
+    let candidate = dest_dir.join(name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let path = Path::new(name);
+    let stem = path
+        .file_stem()
+        .map_or(name, |s| s.to_str().unwrap_or(name));
+    let ext = path.extension().and_then(|e| e.to_str());
+    for n in 1u32..=9999 {
+        let suffix = if n == 1 {
+            " - Copy".to_owned()
+        } else {
+            format!(" - Copy ({n})")
+        };
+        let next_name = match ext {
+            Some(e) if !e.is_empty() => format!("{stem}{suffix}.{e}"),
+            _ => format!("{stem}{suffix}"),
+        };
+        let next = dest_dir.join(next_name);
+        if !next.exists() {
+            return next;
+        }
+    }
+    candidate
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry_res in fs::read_dir(src)? {
+        let entry = entry_res?;
+        let meta = entry.metadata()?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let target = dst.join(entry.file_name());
+        if meta.is_dir() {
+            copy_dir_recursive(&entry.path(), &target)?;
+        } else if meta.is_file() {
+            fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn rename_selection_highlights_stem_only_for_files() {
+        assert_eq!(rename_selection_chars("report.pdf", false), 6);
+        assert_eq!(rename_selection_chars("archive.tar.gz", false), 11);
+        assert_eq!(rename_selection_chars(".gitignore", false), 10);
+        assert_eq!(rename_selection_chars("v1.0.folder", true), 11);
+    }
+
+    #[test]
+    fn local_create_rename_and_paste_roundtrip() {
+        let tmp = TempDir::new().expect("temp dir");
+        let dir = create_local_folder(tmp.path(), "Docs").expect("create folder");
+        assert!(dir.is_dir());
+
+        let renamed = rename_local_item(&dir, "ArchiveDocs").expect("rename folder");
+        assert!(renamed.is_dir());
+        assert!(!dir.exists());
+
+        let file = tmp.path().join("note.txt");
+        fs::write(&file, b"hello").expect("write");
+        let pasted = paste_local_items(&[file], tmp.path()).expect("paste");
+        assert_eq!(pasted.len(), 1);
+        assert_eq!(
+            pasted[0].file_name().and_then(|n| n.to_str()),
+            Some("note - Copy.txt")
+        );
+    }
+
+    #[test]
+    fn validate_single_name_rejects_unsafe_names_cross_platform() {
+        let rejected = [
+            "",
+            "   ",
+            ".",
+            "..",
+            "/",
+            "\\",
+            "dir/file.txt",
+            "dir\\file.txt",
+            "CON",
+            "con",
+            "NUL.txt",
+            "COM1",
+            "LPT9",
+            "a:b",
+            "C:foo",
+            "invoice\u{202E}exe.pdf",
+            "bad\0name",
+            "bad\x07name",
+            "bad\nname",
+            "trailing.",
+            "trailing. ",
+            "bad<name>",
+            "bad|name",
+        ];
+        for bad in rejected {
+            assert!(
+                validate_single_name(bad).is_err(),
+                "expected `{bad:?}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_single_name_accepts_valid_names() {
+        assert_eq!(validate_single_name("report.pdf"), Ok("report.pdf"));
+        assert_eq!(validate_single_name("  Docs  "), Ok("Docs"));
+        assert_eq!(validate_single_name(".gitignore"), Ok(".gitignore"));
+        assert_eq!(validate_single_name("archive.tar.gz"), Ok("archive.tar.gz"));
+        assert_eq!(
+            validate_single_name("My Folder (2026)"),
+            Ok("My Folder (2026)")
+        );
+    }
+}

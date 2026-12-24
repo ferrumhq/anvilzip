@@ -1,0 +1,505 @@
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anvilzip_guard::ExtractionPolicy;
+use anvilzip_sandbox::{Broker, CancelHandle, SandboxConfig, SecureTempDir};
+use anvilzip_types::{AnvilZipError, ArchiveFormat, SafeRelativePath};
+use egui::Context;
+use tracing::warn;
+use zeroize::Zeroizing;
+
+use crate::fs_model::format_size;
+use crate::pack::{PackJobSpec, PackOutcome, run_pack_job};
+use crate::viewer::{ViewJobSpec, ViewMode, ViewOutcome, ViewSource, run_view_job};
+
+pub const TOAST_DURATION: Duration = Duration::from_secs(5);
+
+#[derive(Clone)]
+pub struct ExtractJobSpec {
+    pub archive_path: PathBuf,
+    pub format: ArchiveFormat,
+    pub destination: PathBuf,
+    pub entries: Vec<SafeRelativePath>,
+    pub expected_bytes: Option<u64>,
+    pub policy: ExtractionPolicy,
+    pub allow_degraded_sandbox: bool,
+    pub password: Option<Zeroizing<String>>,
+    pub open_destination: bool,
+}
+
+#[derive(Clone)]
+pub struct TestJobSpec {
+    pub archive_path: PathBuf,
+    pub format: ArchiveFormat,
+    pub expected_bytes: Option<u64>,
+    pub password: Option<Zeroizing<String>>,
+    pub allow_degraded_sandbox: bool,
+}
+
+#[derive(Clone)]
+pub struct CopyArchiveJobSpec {
+    pub archive_path: PathBuf,
+    pub format: ArchiveFormat,
+    pub entries: Vec<SafeRelativePath>,
+    pub selected_roots: Vec<String>,
+    pub expected_bytes: Option<u64>,
+    pub policy: ExtractionPolicy,
+    pub allow_degraded_sandbox: bool,
+}
+
+#[derive(Clone)]
+pub enum JobSpec {
+    Extract(ExtractJobSpec),
+    CopyFromArchive(CopyArchiveJobSpec),
+    Test(TestJobSpec),
+    Pack(Box<PackJobSpec>),
+    View(Box<ViewJobSpec>),
+}
+
+impl JobSpec {
+    #[must_use]
+    pub fn with_password(mut self, password: Zeroizing<String>) -> Self {
+        match &mut self {
+            Self::Extract(spec) => spec.password = Some(password),
+            Self::CopyFromArchive(_) => {}
+            Self::Test(spec) => spec.password = Some(password),
+            Self::Pack(spec) => spec.password = Some(password),
+            Self::View(spec) => {
+                if let ViewSource::Archive {
+                    password: entry_pwd,
+                    ..
+                } = &mut spec.source
+                {
+                    *entry_pwd = Some(password);
+                }
+            }
+        }
+        self
+    }
+
+    #[must_use]
+    pub fn archive_display_name(&self) -> String {
+        let path = match self {
+            Self::Extract(spec) => &spec.archive_path,
+            Self::CopyFromArchive(spec) => &spec.archive_path,
+            Self::Test(spec) => &spec.archive_path,
+            Self::Pack(spec) => &spec.output_path,
+            Self::View(spec) => match &spec.source {
+                ViewSource::Local { path } => path,
+                ViewSource::Archive { archive_path, .. } => archive_path,
+            },
+        };
+        file_name_string(path)
+    }
+
+    fn title_and_subtitle(&self) -> (String, String) {
+        match self {
+            Self::Extract(spec) => {
+                let name = file_name_string(&spec.archive_path);
+                let title = if spec.entries.is_empty() {
+                    format!("Extracting {name}")
+                } else {
+                    format!("Extracting {} item(s) from {name}", spec.entries.len())
+                };
+                (title, spec.destination.display().to_string())
+            }
+            Self::CopyFromArchive(spec) => {
+                let name = file_name_string(&spec.archive_path);
+                (
+                    format!(
+                        "Copying {} item(s) from {name}",
+                        spec.selected_roots.len().max(1)
+                    ),
+                    "Staging files in secure temp directory for OS clipboard".to_owned(),
+                )
+            }
+            Self::Test(spec) => {
+                let name = file_name_string(&spec.archive_path);
+                (
+                    format!("Testing {name}"),
+                    "Checking integrity and extraction security policies".to_owned(),
+                )
+            }
+            Self::Pack(spec) => {
+                let name = file_name_string(&spec.output_path);
+                let dir = spec
+                    .output_path
+                    .parent()
+                    .map_or_else(String::new, |p| p.display().to_string());
+                (format!("Creating {name}"), dir)
+            }
+            Self::View(spec) => match (&spec.source, spec.mode) {
+                (ViewSource::Local { .. }, ViewMode::AlwaysPreview) => (
+                    format!("Previewing {}", spec.display_name),
+                    "Loading file for read-only preview".to_owned(),
+                ),
+                (ViewSource::Archive { .. }, ViewMode::AlwaysPreview) => (
+                    format!("Previewing {}", spec.display_name),
+                    "Extracting entry into private secure temp folder".to_owned(),
+                ),
+                (ViewSource::Local { .. }, _) => (
+                    format!("Opening {}", spec.display_name),
+                    "Launching default external application".to_owned(),
+                ),
+                (ViewSource::Archive { .. }, _) => (
+                    format!("Opening {}", spec.display_name),
+                    "Extracting entry into private secure temp folder".to_owned(),
+                ),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct JobProgress {
+    pub bytes_done: u64,
+    pub bytes_total: Option<u64>,
+    pub files_done: u64,
+    pub files_total: Option<u64>,
+    pub current_item: Option<String>,
+}
+
+pub enum JobSuccess {
+    Extracted {
+        destination: PathBuf,
+        files: u64,
+        dirs: u64,
+        bytes: u64,
+        open_destination: bool,
+    },
+    CopiedFromArchive {
+        staging_dir: SecureTempDir,
+        staged_paths: Vec<PathBuf>,
+    },
+    Tested {
+        archive_name: String,
+        files: u64,
+        dirs: u64,
+        bytes: u64,
+    },
+    Packed(PackOutcome),
+    Viewed(ViewOutcome),
+}
+
+enum JobUpdate {
+    Progress(JobProgress),
+    Finished(anvilzip_types::Result<JobSuccess>),
+}
+
+pub struct ActiveJob {
+    pub title: String,
+    pub subtitle: String,
+    pub spec: JobSpec,
+    cancel: CancelHandle,
+    cancel_flag: Arc<AtomicBool>,
+    pub started_at: Instant,
+    pub progress: JobProgress,
+    pub backgrounded: bool,
+    pub cancelling: bool,
+    rx: Receiver<JobUpdate>,
+}
+
+impl ActiveJob {
+    #[must_use]
+    pub fn spawn(spec: JobSpec, ctx: &Context) -> Self {
+        let (title, subtitle) = spec.title_and_subtitle();
+        let cancel = CancelHandle::new();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+
+        let worker_spec = spec.clone();
+        let worker_cancel = cancel.clone();
+        let worker_flag = Arc::clone(&cancel_flag);
+        let repaint = ctx.clone();
+
+        thread::spawn(move || {
+            let outcome = match worker_spec {
+                JobSpec::Extract(s) => run_extract_job(s, &worker_cancel, &tx, &repaint),
+                JobSpec::CopyFromArchive(s) => {
+                    run_copy_archive_job(&s, &worker_cancel, &tx, &repaint)
+                }
+                JobSpec::Test(s) => run_test_job(&s, &worker_cancel, &tx, &repaint),
+                JobSpec::Pack(s) => run_pack_job(&s, &worker_cancel, &worker_flag, |progress| {
+                    send_progress(&tx, &repaint, progress);
+                })
+                .map(JobSuccess::Packed),
+                JobSpec::View(s) => run_view_job(*s, &worker_cancel, |progress| {
+                    send_progress(&tx, &repaint, progress);
+                })
+                .map(JobSuccess::Viewed),
+            };
+            if tx.send(JobUpdate::Finished(outcome)).is_err() {
+                warn!("dropped background job result because GUI receiver closed");
+            }
+            repaint.request_repaint();
+        });
+
+        Self {
+            title,
+            subtitle,
+            spec,
+            cancel,
+            cancel_flag,
+            started_at: Instant::now(),
+            progress: JobProgress::default(),
+            backgrounded: false,
+            cancelling: false,
+            rx,
+        }
+    }
+
+    pub fn cancel(&mut self) {
+        self.cancelling = true;
+        self.cancel_flag.store(true, Ordering::SeqCst);
+        self.cancel.cancel();
+    }
+
+    pub fn poll(&mut self) -> Option<anvilzip_types::Result<JobSuccess>> {
+        loop {
+            match self.rx.try_recv() {
+                Ok(JobUpdate::Progress(progress)) => {
+                    self.progress = progress;
+                }
+                Ok(JobUpdate::Finished(outcome)) => return Some(outcome),
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => {
+                    return Some(Err(AnvilZipError::Io(io::Error::other(
+                        "background job worker channel disconnected unexpectedly",
+                    ))));
+                }
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn fraction(&self) -> Option<f32> {
+        let total = self.progress.bytes_total.filter(|&t| t > 0)?;
+        #[allow(clippy::cast_precision_loss)]
+        let ratio = (self.progress.bytes_done as f64 / total as f64).clamp(0.0, 1.0);
+        #[allow(clippy::cast_possible_truncation)]
+        Some(ratio as f32)
+    }
+
+    #[must_use]
+    pub fn status_summary(&self) -> String {
+        if self.cancelling {
+            return format!("Cancelling {}...", self.title);
+        }
+        if let Some(frac) = self.fraction() {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let pct = (frac * 100.0).round().clamp(0.0, 100.0) as u32;
+            format!("{} ({pct}%)", self.title)
+        } else if self.progress.bytes_done > 0 {
+            format!("{} ({})", self.title, format_size(self.progress.bytes_done))
+        } else {
+            format!("{}...", self.title)
+        }
+    }
+}
+
+pub struct Toast {
+    pub message: String,
+    pub expires_at: Instant,
+}
+
+impl Toast {
+    #[must_use]
+    pub fn info(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            expires_at: Instant::now() + TOAST_DURATION,
+        }
+    }
+}
+
+fn send_progress(tx: &Sender<JobUpdate>, ctx: &Context, progress: JobProgress) {
+    if tx.send(JobUpdate::Progress(progress)).is_err() {
+        warn!("dropped job progress update because GUI receiver closed");
+    }
+    ctx.request_repaint();
+}
+
+fn build_broker(allow_degraded_sandbox: bool) -> Broker {
+    Broker::new(SandboxConfig {
+        allow_degraded_sandbox,
+        ..SandboxConfig::default()
+    })
+}
+
+fn run_extract_job(
+    spec: ExtractJobSpec,
+    cancel: &CancelHandle,
+    tx: &Sender<JobUpdate>,
+    ctx: &Context,
+) -> anvilzip_types::Result<JobSuccess> {
+    let broker = build_broker(spec.allow_degraded_sandbox);
+    let bytes_total = spec.expected_bytes;
+    let files_total = (!spec.entries.is_empty()).then_some(spec.entries.len() as u64);
+
+    let on_progress = |summary: anvilzip_sandbox::ExtractSummary| {
+        send_progress(
+            tx,
+            ctx,
+            JobProgress {
+                bytes_done: summary.bytes_written,
+                bytes_total,
+                files_done: summary.files_extracted,
+                files_total,
+                current_item: None,
+            },
+        );
+    };
+
+    let report = if spec.entries.is_empty() {
+        broker.extract_with_progress(
+            &spec.archive_path,
+            spec.format,
+            &spec.destination,
+            &spec.policy,
+            spec.password,
+            Some(cancel),
+            on_progress,
+        )?
+    } else {
+        broker.extract_many_with_progress(
+            &spec.archive_path,
+            spec.format,
+            &spec.entries,
+            &spec.destination,
+            &spec.policy,
+            spec.password,
+            Some(cancel),
+            on_progress,
+        )?
+    };
+
+    Ok(JobSuccess::Extracted {
+        destination: spec.destination,
+        files: report.files_extracted,
+        dirs: report.dirs_created,
+        bytes: report.bytes_written,
+        open_destination: spec.open_destination,
+    })
+}
+
+fn run_copy_archive_job(
+    spec: &CopyArchiveJobSpec,
+    cancel: &CancelHandle,
+    tx: &Sender<JobUpdate>,
+    ctx: &Context,
+) -> anvilzip_types::Result<JobSuccess> {
+    let staging_dir = SecureTempDir::new()?;
+    let broker = build_broker(spec.allow_degraded_sandbox);
+    let total_entries = spec.entries.len() as u64;
+    let bytes_total = spec.expected_bytes;
+
+    broker.extract_many_with_progress(
+        &spec.archive_path,
+        spec.format,
+        &spec.entries,
+        staging_dir.path(),
+        &spec.policy,
+        None,
+        Some(cancel),
+        |summary| {
+            send_progress(
+                tx,
+                ctx,
+                JobProgress {
+                    bytes_done: summary.bytes_written,
+                    bytes_total,
+                    files_done: summary.files_extracted,
+                    files_total: Some(total_entries),
+                    current_item: None,
+                },
+            );
+        },
+    )?;
+
+    let mut staged_paths = Vec::new();
+    for root in &spec.selected_roots {
+        match SafeRelativePath::parse(root) {
+            Ok(rel) => {
+                let candidate = rel.join_onto(staging_dir.path());
+                if candidate.exists() {
+                    staged_paths.push(candidate);
+                }
+            }
+            Err(err) => {
+                warn!(
+                    root = %root,
+                    error = %err,
+                    "ignoring invalid archive root while staging clipboard copy"
+                );
+            }
+        }
+    }
+    if staged_paths.is_empty() {
+        for entry in &spec.entries {
+            let candidate = entry.join_onto(staging_dir.path());
+            if candidate.exists() {
+                staged_paths.push(candidate);
+            }
+        }
+    }
+
+    Ok(JobSuccess::CopiedFromArchive {
+        staging_dir,
+        staged_paths,
+    })
+}
+
+fn run_test_job(
+    spec: &TestJobSpec,
+    cancel: &CancelHandle,
+    tx: &Sender<JobUpdate>,
+    ctx: &Context,
+) -> anvilzip_types::Result<JobSuccess> {
+    let temp_dir = SecureTempDir::new()?;
+    let broker = build_broker(spec.allow_degraded_sandbox);
+    let policy = ExtractionPolicy::default();
+    let bytes_total = spec.expected_bytes;
+
+    let report = broker.extract_with_progress(
+        &spec.archive_path,
+        spec.format,
+        temp_dir.path(),
+        &policy,
+        spec.password.clone(),
+        Some(cancel),
+        |summary| {
+            send_progress(
+                tx,
+                ctx,
+                JobProgress {
+                    bytes_done: summary.bytes_written,
+                    bytes_total,
+                    files_done: summary.files_extracted,
+                    files_total: None,
+                    current_item: None,
+                },
+            );
+        },
+    )?;
+
+    drop(temp_dir);
+    Ok(JobSuccess::Tested {
+        archive_name: file_name_string(&spec.archive_path),
+        files: report.files_extracted,
+        dirs: report.dirs_created,
+        bytes: report.bytes_written,
+    })
+}
+
+#[must_use]
+pub fn file_name_string(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    )
+}
