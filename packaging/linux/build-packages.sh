@@ -23,7 +23,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 GUI_BIN="${RELEASE_DIR}/anvilzip"
 CLI_BIN="${RELEASE_DIR}/anvilzip-cli"
 DESKTOP_FILE="${SCRIPT_DIR}/anvilzip.desktop"
-ICON_FILE="${REPO_ROOT}/packaging/icons/anvilzip.svg"
+ICON_FILE="${REPO_ROOT}/packaging/icons/anvilzip.png"
 LICENSE_MIT="${REPO_ROOT}/LICENSE-MIT"
 LICENSE_APACHE="${REPO_ROOT}/LICENSE-APACHE"
 
@@ -42,13 +42,13 @@ DEB_ROOT="${WORK_DIR}/deb"
 install -d "${DEB_ROOT}/DEBIAN" \
   "${DEB_ROOT}/usr/bin" \
   "${DEB_ROOT}/usr/share/applications" \
-  "${DEB_ROOT}/usr/share/icons/hicolor/scalable/apps" \
+  "${DEB_ROOT}/usr/share/icons/hicolor/256x256/apps" \
   "${DEB_ROOT}/usr/share/doc/anvilzip"
 
 install -m 0755 "${GUI_BIN}" "${DEB_ROOT}/usr/bin/anvilzip"
 install -m 0755 "${CLI_BIN}" "${DEB_ROOT}/usr/bin/anvilzip-cli"
 install -m 0644 "${DESKTOP_FILE}" "${DEB_ROOT}/usr/share/applications/anvilzip.desktop"
-install -m 0644 "${ICON_FILE}" "${DEB_ROOT}/usr/share/icons/hicolor/scalable/apps/anvilzip.svg"
+install -m 0644 "${ICON_FILE}" "${DEB_ROOT}/usr/share/icons/hicolor/256x256/apps/anvilzip.png"
 install -m 0644 "${LICENSE_MIT}" "${DEB_ROOT}/usr/share/doc/anvilzip/LICENSE-MIT"
 install -m 0644 "${LICENSE_APACHE}" "${DEB_ROOT}/usr/share/doc/anvilzip/LICENSE-APACHE"
 
@@ -78,18 +78,18 @@ if command -v appimagetool >/dev/null 2>&1; then
   APPDIR="${WORK_DIR}/AnvilZip.AppDir"
   install -d "${APPDIR}/usr/bin" \
     "${APPDIR}/usr/share/applications" \
-    "${APPDIR}/usr/share/icons/hicolor/scalable/apps" \
+    "${APPDIR}/usr/share/icons/hicolor/256x256/apps" \
     "${APPDIR}/usr/share/doc/anvilzip"
 
   install -m 0755 "${GUI_BIN}" "${APPDIR}/usr/bin/anvilzip"
   install -m 0755 "${CLI_BIN}" "${APPDIR}/usr/bin/anvilzip-cli"
   install -m 0644 "${DESKTOP_FILE}" "${APPDIR}/usr/share/applications/anvilzip.desktop"
-  install -m 0644 "${ICON_FILE}" "${APPDIR}/usr/share/icons/hicolor/scalable/apps/anvilzip.svg"
+  install -m 0644 "${ICON_FILE}" "${APPDIR}/usr/share/icons/hicolor/256x256/apps/anvilzip.png"
   install -m 0644 "${LICENSE_MIT}" "${APPDIR}/usr/share/doc/anvilzip/LICENSE-MIT"
   install -m 0644 "${LICENSE_APACHE}" "${APPDIR}/usr/share/doc/anvilzip/LICENSE-APACHE"
   install -m 0644 "${DESKTOP_FILE}" "${APPDIR}/anvilzip.desktop"
-  install -m 0644 "${ICON_FILE}" "${APPDIR}/anvilzip.svg"
-  ln -sf "anvilzip.svg" "${APPDIR}/.DirIcon"
+  install -m 0644 "${ICON_FILE}" "${APPDIR}/anvilzip.png"
+  ln -sf "anvilzip.png" "${APPDIR}/.DirIcon"
 
   cat > "${APPDIR}/AppRun" <<'EOF'
 #!/usr/bin/env bash
@@ -113,7 +113,7 @@ install -d "${TAR_STAGE}"
 install -m 0755 "${GUI_BIN}" "${TAR_STAGE}/anvilzip"
 install -m 0755 "${CLI_BIN}" "${TAR_STAGE}/anvilzip-cli"
 install -m 0644 "${DESKTOP_FILE}" "${TAR_STAGE}/anvilzip.desktop"
-install -m 0644 "${ICON_FILE}" "${TAR_STAGE}/anvilzip.svg"
+install -m 0644 "${ICON_FILE}" "${TAR_STAGE}/anvilzip.png"
 install -m 0644 "${LICENSE_MIT}" "${TAR_STAGE}/LICENSE-MIT"
 install -m 0644 "${LICENSE_APACHE}" "${TAR_STAGE}/LICENSE-APACHE"
 
