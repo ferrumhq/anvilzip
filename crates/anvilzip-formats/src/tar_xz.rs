@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::Read;
+use std::io::{BufReader, Read};
 use std::path::Path;
 
 use anvilzip_guard::{ExtractionPolicy, GuardContext};
@@ -8,8 +8,10 @@ use lzma_rust2::XzReader;
 
 use crate::common::ExtractReport;
 use crate::tar_common::{
-    SharedCountReader, extract_one_from_tar_stream, extract_tar_stream, list_tar_stream,
+    SharedCountReader, extract_many_from_tar_stream, extract_tar_stream, list_tar_stream,
 };
+
+const LIST_BUF_CAPACITY: usize = 64 * 1024;
 
 /// Caps per-block XZ/LZMA2 decoder dictionary allocation (256 MiB) against OOM bombs.
 pub const DEFAULT_XZ_MEM_LIMIT_KB: u32 = 256 * 1024;
@@ -30,7 +32,10 @@ pub fn list_reader<R: Read>(reader: R) -> Result<Vec<EntryMetadata>> {
 ///
 /// Returns validation, decoding, or filesystem I/O errors.
 pub fn list_file(archive_path: &Path) -> Result<Vec<EntryMetadata>> {
-    list_reader(File::open(archive_path)?)
+    list_reader(BufReader::with_capacity(
+        LIST_BUF_CAPACITY,
+        File::open(archive_path)?,
+    ))
 }
 
 /// Extracts all entries from a `.tar.xz` / `.txz` stream through `guard`, enforcing path
@@ -60,6 +65,31 @@ pub fn extract_file(
     extract_reader(File::open(archive_path)?, &mut guard)
 }
 
+/// Extracts the selected `targets` from a `.tar.xz` / `.txz` stream in a single pass.
+///
+/// # Errors
+///
+/// Returns `NotFound` if any target is absent, or security policy, quota, decoding, or I/O errors.
+pub fn extract_many_from_reader<R: Read>(
+    reader: R,
+    targets: &[SafeRelativePath],
+    guard: &mut GuardContext,
+) -> Result<ExtractReport> {
+    if targets.is_empty() {
+        return Ok(ExtractReport::default());
+    }
+    let (counting, compressed_read) = SharedCountReader::new(reader);
+    let decoder = XzReader::new_mem_limit(counting, true, DEFAULT_XZ_MEM_LIMIT_KB);
+    extract_many_from_tar_stream(
+        decoder,
+        &compressed_read,
+        CompressionMethod::Lzma2,
+        targets,
+        "tar.xz",
+        guard,
+    )
+}
+
 /// Extracts a single entry matching `target` from a `.tar.xz` / `.txz` stream.
 ///
 /// # Errors
@@ -70,16 +100,7 @@ pub fn extract_one_from_reader<R: Read>(
     target: &SafeRelativePath,
     guard: &mut GuardContext,
 ) -> Result<u64> {
-    let (counting, compressed_read) = SharedCountReader::new(reader);
-    let decoder = XzReader::new_mem_limit(counting, true, DEFAULT_XZ_MEM_LIMIT_KB);
-    extract_one_from_tar_stream(
-        decoder,
-        &compressed_read,
-        CompressionMethod::Lzma2,
-        target,
-        "tar.xz",
-        guard,
-    )
+    extract_many_from_reader(reader, std::slice::from_ref(target), guard).map(|r| r.bytes_written)
 }
 
 /// Extracts a single entry matching `target` from a `.tar.xz` / `.txz` file on disk,

@@ -1,5 +1,6 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::{self, Read, Seek};
+use std::io::{self, BufReader, Read, Seek};
 use std::path::Path;
 
 use anvilzip_guard::{ExtractionPolicy, GuardContext};
@@ -58,7 +59,7 @@ pub fn list_file_with_password(
     archive_path: &Path,
     password: Option<&str>,
 ) -> Result<Vec<EntryMetadata>> {
-    let file = File::open(archive_path)?;
+    let file = BufReader::with_capacity(64 * 1024, File::open(archive_path)?);
     list_reader_with_password(file, password)
 }
 
@@ -165,6 +166,139 @@ pub fn extract_file_with_password(
     extract_reader_with_password(file, password, &mut guard)
 }
 
+/// Extracts the selected `targets` from a `.7z` archive, decoding each touched solid block once.
+///
+/// # Errors
+///
+/// Returns `NotFound` if any target is missing, or security policy, quota, 7z, or I/O errors.
+pub fn extract_many_from_reader<R: Read + Seek>(
+    reader: R,
+    targets: &[SafeRelativePath],
+    guard: &mut GuardContext,
+) -> Result<ExtractReport> {
+    extract_many_from_reader_with_password(reader, None, targets, guard)
+}
+
+/// Extracts the selected `targets` from an optionally encrypted `.7z` archive, decoding
+/// each touched solid block once and sharing cumulative quota accounting across `guard`.
+///
+/// # Errors
+///
+/// Returns `NotFound` if any target is missing, or security policy, quota, 7z, or I/O errors.
+pub fn extract_many_from_reader_with_password<R: Read + Seek>(
+    mut reader: R,
+    password: Option<&str>,
+    targets: &[SafeRelativePath],
+    guard: &mut GuardContext,
+) -> Result<ExtractReport> {
+    if targets.is_empty() {
+        return Ok(ExtractReport::default());
+    }
+
+    let has_password = password.is_some();
+    let pw = to_password(password);
+    let archive =
+        Archive::read(&mut reader, &pw).map_err(|err| map_7z_open_error(err, has_password))?;
+
+    let policy = guard.policy().clone();
+    let (streamless, by_block) =
+        partition_target_entries(&archive, targets, guard.entries_seen(), &policy)?;
+
+    let mut report = ExtractReport::default();
+    for meta in &streamless {
+        extract_streamless_entry(meta, guard, &mut report)?;
+    }
+
+    let threads = default_threads();
+    let archive_bytes = guard.archive_bytes();
+    let mut skipped_bytes = 0u64;
+
+    for (block_index, block_targets) in &by_block {
+        let Some((&last_target_idx, _)) = block_targets.last_key_value() else {
+            continue;
+        };
+        let (_, block_encrypted) = map_block_method(&archive.blocks[*block_index]);
+        let mut file_idx = archive.stream_map.block_first_file_index[*block_index];
+        let mut callback_err: Option<AnvilZipError> = None;
+        let block_compressed = block_packed_size(&archive, *block_index).max(1);
+
+        let decoder = BlockDecoder::new(threads, *block_index, &archive, &pw, &mut reader);
+        let decode_res = decoder.for_each_entries(&mut |entry, entry_reader| {
+            let current = file_idx;
+            file_idx += 1;
+
+            if let Some(meta) = block_targets.get(&current) {
+                if let Err(err) = check_total_bytes_with_skipped(
+                    &policy,
+                    guard.total_bytes_written(),
+                    skipped_bytes,
+                    if matches!(meta.kind, EntryKind::File) {
+                        meta.uncompressed_size
+                    } else {
+                        0
+                    },
+                ) {
+                    callback_err = Some(err);
+                    return Ok(false);
+                }
+                if let Err(err) = extract_streamed_entry(meta, entry_reader, guard, &mut report) {
+                    callback_err = Some(map_encrypted_decode_error(
+                        err,
+                        meta.encrypted || block_encrypted,
+                        has_password,
+                    ));
+                    return Ok(false);
+                }
+                if let Err(err) = check_total_bytes_with_skipped(
+                    &policy,
+                    guard.total_bytes_written(),
+                    skipped_bytes,
+                    0,
+                ) {
+                    callback_err = Some(err);
+                    return Ok(false);
+                }
+                return Ok(current < last_target_idx);
+            }
+
+            if current >= last_target_idx {
+                return Ok(false);
+            }
+
+            if entry.has_stream {
+                let current_written = guard.total_bytes_written();
+                let max_total_remaining = policy
+                    .max_total_bytes
+                    .map(|limit| limit.saturating_sub(current_written));
+                if let Err(err) = skip_reader_with_quota(
+                    entry_reader,
+                    &policy,
+                    archive_bytes,
+                    current_written,
+                    max_total_remaining,
+                    &mut skipped_bytes,
+                    || block_compressed,
+                ) {
+                    callback_err = Some(map_encrypted_decode_error(
+                        err,
+                        block_encrypted,
+                        has_password,
+                    ));
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        });
+
+        if let Some(err) = callback_err {
+            return Err(err);
+        }
+        decode_res.map_err(|err| map_7z_block_error(err, block_encrypted, has_password))?;
+    }
+
+    Ok(report)
+}
+
 /// Extracts a single entry matching `target` by decoding only the solid block (or
 /// `COPY` stream) containing `target`, without touching unrelated solid blocks.
 ///
@@ -185,117 +319,31 @@ pub fn extract_one_from_reader<R: Read + Seek>(
 ///
 /// Returns `NotFound` if `target` does not exist, or security policy, quota, 7z, or I/O errors.
 pub fn extract_one_from_reader_with_password<R: Read + Seek>(
-    mut reader: R,
+    reader: R,
     password: Option<&str>,
     target: &SafeRelativePath,
     guard: &mut GuardContext,
 ) -> Result<u64> {
-    let has_password = password.is_some();
-    let pw = to_password(password);
-    let archive =
-        Archive::read(&mut reader, &pw).map_err(|err| map_7z_open_error(err, has_password))?;
-
-    let policy = guard.policy().clone();
-    let target_idx = find_target_entry_index(&archive, target, guard.entries_seen(), &policy)?;
-    let target_meta = entry_metadata(&archive, target_idx)?;
-    let mut report = ExtractReport::default();
-
-    if !archive.files[target_idx].has_stream {
-        extract_streamless_entry(&target_meta, guard, &mut report)?;
-        return Ok(report.bytes_written);
-    }
-
-    let block_index = archive
-        .stream_map
-        .file_block_index
-        .get(target_idx)
-        .copied()
-        .flatten()
-        .ok_or_else(|| AnvilZipError::CorruptArchive {
-            context: format!("7z entry `{target}` has stream flag without a block"),
-        })?;
-
-    let (_, block_encrypted) = map_block_method(&archive.blocks[block_index]);
-    let start = archive.stream_map.block_first_file_index[block_index];
-    let mut file_idx = start;
-    let mut callback_err: Option<AnvilZipError> = None;
-    let archive_bytes = guard.archive_bytes();
-    let base_total_bytes = guard.total_bytes_written();
-    let max_total_remaining = policy
-        .max_total_bytes
-        .map(|limit| limit.saturating_sub(base_total_bytes));
-    let block_compressed = block_packed_size(&archive, block_index).max(1);
-    let mut skipped_bytes = 0u64;
-    let decoder = BlockDecoder::new(default_threads(), block_index, &archive, &pw, &mut reader);
-    let decode_res = decoder.for_each_entries(&mut |entry, entry_reader| {
-        let current = file_idx;
-        file_idx += 1;
-
-        if current < target_idx {
-            if entry.has_stream
-                && let Err(err) = skip_reader_with_quota(
-                    entry_reader,
-                    &policy,
-                    archive_bytes,
-                    base_total_bytes,
-                    max_total_remaining,
-                    &mut skipped_bytes,
-                    || block_compressed,
-                )
-            {
-                callback_err = Some(map_encrypted_decode_error(
-                    err,
-                    block_encrypted,
-                    has_password,
-                ));
-                return Ok(false);
-            }
-            return Ok(true);
-        }
-
-        if current == target_idx {
-            if matches!(target_meta.kind, EntryKind::File)
-                && let (Some(limit), Some(remaining)) =
-                    (policy.max_total_bytes, max_total_remaining)
-                && skipped_bytes.saturating_add(target_meta.uncompressed_size) > remaining
-            {
-                callback_err = Some(AnvilZipError::QuotaExceeded {
-                    kind: QuotaKind::TotalBytes,
-                    limit,
-                    observed: base_total_bytes
-                        .saturating_add(skipped_bytes)
-                        .saturating_add(target_meta.uncompressed_size),
-                });
-                return Ok(false);
-            }
-            if let Err(err) = extract_streamed_entry(&target_meta, entry_reader, guard, &mut report)
-            {
-                callback_err = Some(map_encrypted_decode_error(
-                    err,
-                    target_meta.encrypted || block_encrypted,
-                    has_password,
-                ));
-            }
-            return Ok(false);
-        }
-
-        Ok(false)
-    });
-
-    if let Some(err) = callback_err {
-        return Err(err);
-    }
-    decode_res.map_err(|err| map_7z_block_error(err, block_encrypted, has_password))?;
-    Ok(report.bytes_written)
+    extract_many_from_reader_with_password(reader, password, std::slice::from_ref(target), guard)
+        .map(|r| r.bytes_written)
 }
 
-fn find_target_entry_index(
+type PartitionedTargets = (
+    Vec<EntryMetadata>,
+    BTreeMap<usize, BTreeMap<usize, EntryMetadata>>,
+);
+
+fn partition_target_entries(
     archive: &Archive,
-    target: &SafeRelativePath,
+    targets: &[SafeRelativePath],
     base_entries_seen: u64,
     policy: &ExtractionPolicy,
-) -> Result<usize> {
+) -> Result<PartitionedTargets> {
+    let mut remaining: BTreeSet<&SafeRelativePath> = targets.iter().collect();
+    let mut streamless = Vec::new();
+    let mut by_block: BTreeMap<usize, BTreeMap<usize, EntryMetadata>> = BTreeMap::new();
     let mut entries_scanned = 0u64;
+
     for (idx, entry) in archive.files.iter().enumerate() {
         entries_scanned = entries_scanned.saturating_add(1);
         let observed = base_entries_seen.saturating_add(entries_scanned);
@@ -308,14 +356,57 @@ fn find_target_entry_index(
                 observed,
             });
         }
-        if SafeRelativePath::parse(entry.name())? == *target {
-            return Ok(idx);
+        let parsed = SafeRelativePath::parse(entry.name())?;
+        if !remaining.remove(&parsed) {
+            continue;
+        }
+        let meta = entry_metadata(archive, idx)?;
+        if entry.has_stream {
+            let block_index = archive
+                .stream_map
+                .file_block_index
+                .get(idx)
+                .copied()
+                .flatten()
+                .ok_or_else(|| AnvilZipError::CorruptArchive {
+                    context: format!("7z entry `{parsed}` has stream flag without a block"),
+                })?;
+            by_block.entry(block_index).or_default().insert(idx, meta);
+        } else {
+            streamless.push(meta);
+        }
+        if remaining.is_empty() {
+            break;
         }
     }
-    Err(AnvilZipError::Io(io::Error::new(
-        io::ErrorKind::NotFound,
-        format!("entry `{target}` not found in 7z archive"),
-    )))
+
+    if let Some(missing) = remaining.iter().next() {
+        return Err(AnvilZipError::Io(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("entry `{missing}` not found in 7z archive"),
+        )));
+    }
+
+    Ok((streamless, by_block))
+}
+
+fn check_total_bytes_with_skipped(
+    policy: &ExtractionPolicy,
+    written: u64,
+    skipped: u64,
+    additional: u64,
+) -> Result<()> {
+    if let Some(limit) = policy.max_total_bytes {
+        let observed = written.saturating_add(skipped).saturating_add(additional);
+        if observed > limit {
+            return Err(AnvilZipError::QuotaExceeded {
+                kind: QuotaKind::TotalBytes,
+                limit,
+                observed,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Extracts a single entry matching `target` from a `.7z` file on disk, inheriting

@@ -12,7 +12,8 @@ use anvilzip_types::{AnvilZipError, CompressionMethod};
 use crate::common::default_worker_threads;
 
 pub use extract::{
-    extract_file, extract_file_with_password, extract_one_from_file,
+    extract_file, extract_file_with_password, extract_many_from_reader,
+    extract_many_from_reader_with_password, extract_one_from_file,
     extract_one_from_file_with_password, extract_one_from_reader,
     extract_one_from_reader_with_password, extract_reader, extract_reader_with_password, list_file,
     list_reader,

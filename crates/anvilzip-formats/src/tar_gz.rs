@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::Read;
+use std::io::{BufReader, Read};
 use std::path::Path;
 
 use anvilzip_guard::{ExtractionPolicy, GuardContext};
@@ -8,8 +8,10 @@ use flate2::read::MultiGzDecoder;
 
 use crate::common::ExtractReport;
 use crate::tar_common::{
-    SharedCountReader, extract_one_from_tar_stream, extract_tar_stream, list_tar_stream,
+    SharedCountReader, extract_many_from_tar_stream, extract_tar_stream, list_tar_stream,
 };
+
+const LIST_BUF_CAPACITY: usize = 64 * 1024;
 
 /// Lists all entries in a `.tar.gz` / `.tgz` stream, validating every path.
 ///
@@ -26,7 +28,10 @@ pub fn list_reader<R: Read>(reader: R) -> Result<Vec<EntryMetadata>> {
 ///
 /// Returns validation, decoding, or filesystem I/O errors.
 pub fn list_file(archive_path: &Path) -> Result<Vec<EntryMetadata>> {
-    list_reader(File::open(archive_path)?)
+    list_reader(BufReader::with_capacity(
+        LIST_BUF_CAPACITY,
+        File::open(archive_path)?,
+    ))
 }
 
 /// Extracts all entries from a `.tar.gz` / `.tgz` stream through `guard`, enforcing path
@@ -56,6 +61,31 @@ pub fn extract_file(
     extract_reader(File::open(archive_path)?, &mut guard)
 }
 
+/// Extracts the selected `targets` from a `.tar.gz` / `.tgz` stream in a single pass.
+///
+/// # Errors
+///
+/// Returns `NotFound` if any target is absent, or security policy, quota, decoding, or I/O errors.
+pub fn extract_many_from_reader<R: Read>(
+    reader: R,
+    targets: &[SafeRelativePath],
+    guard: &mut GuardContext,
+) -> Result<ExtractReport> {
+    if targets.is_empty() {
+        return Ok(ExtractReport::default());
+    }
+    let (counting, compressed_read) = SharedCountReader::new(reader);
+    let decoder = MultiGzDecoder::new(counting);
+    extract_many_from_tar_stream(
+        decoder,
+        &compressed_read,
+        CompressionMethod::Deflate,
+        targets,
+        "tar.gz",
+        guard,
+    )
+}
+
 /// Extracts a single entry matching `target` from a `.tar.gz` / `.tgz` stream.
 ///
 /// # Errors
@@ -66,16 +96,7 @@ pub fn extract_one_from_reader<R: Read>(
     target: &SafeRelativePath,
     guard: &mut GuardContext,
 ) -> Result<u64> {
-    let (counting, compressed_read) = SharedCountReader::new(reader);
-    let decoder = MultiGzDecoder::new(counting);
-    extract_one_from_tar_stream(
-        decoder,
-        &compressed_read,
-        CompressionMethod::Deflate,
-        target,
-        "tar.gz",
-        guard,
-    )
+    extract_many_from_reader(reader, std::slice::from_ref(target), guard).map(|r| r.bytes_written)
 }
 
 /// Extracts a single entry matching `target` from a `.tar.gz` / `.tgz` file on disk,

@@ -10,6 +10,7 @@
 // words, is included in license, or in documentation if license
 // is not available, and in source code comments of resulting package.
 
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{self, Read, Seek};
 use std::path::Path;
@@ -137,6 +138,77 @@ pub fn extract_file_with_password(
     extract_reader_with_password(file, password, &mut guard)
 }
 
+/// Extracts the selected `targets` from a `.rar` archive through a single `guard`.
+///
+/// # Errors
+///
+/// Returns `NotFound` if any target is missing, or security policy, quota, RAR, or I/O errors.
+pub fn extract_many_from_reader<R: Read + Seek + Send + 'static>(
+    reader: R,
+    targets: &[SafeRelativePath],
+    guard: &mut GuardContext,
+) -> Result<ExtractReport> {
+    extract_many_from_reader_with_password(reader, None, targets, guard)
+}
+
+/// Extracts the selected `targets` from an optionally encrypted `.rar` reader in archive order.
+///
+/// # Errors
+///
+/// Returns `NotFound` if any target is missing, or security policy, quota, RAR, or I/O errors.
+pub fn extract_many_from_reader_with_password<R: Read + Seek + Send + 'static>(
+    reader: R,
+    password: Option<&str>,
+    targets: &[SafeRelativePath],
+    guard: &mut GuardContext,
+) -> Result<ExtractReport> {
+    if targets.is_empty() {
+        return Ok(ExtractReport::default());
+    }
+
+    let has_password = password.is_some();
+    let mut archive = open_archive(reader, password)?;
+    let mut remaining: BTreeSet<&SafeRelativePath> = targets.iter().collect();
+    let mut matched: Vec<(usize, EntryMetadata)> = Vec::with_capacity(remaining.len());
+    let max_entries = guard.policy().max_entries;
+    let base_entries_seen = guard.entries_seen();
+    let mut entries_scanned = 0u64;
+
+    for (idx, member) in archive.entries().enumerate() {
+        entries_scanned = entries_scanned.saturating_add(1);
+        let observed = base_entries_seen.saturating_add(entries_scanned);
+        if let Some(limit) = max_entries
+            && observed > limit
+        {
+            return Err(AnvilZipError::QuotaExceeded {
+                kind: QuotaKind::EntryCount,
+                limit,
+                observed,
+            });
+        }
+        let meta = member_to_metadata(&member)?;
+        if remaining.remove(&meta.path) {
+            matched.push((idx, meta));
+            if remaining.is_empty() {
+                break;
+            }
+        }
+    }
+
+    if let Some(missing) = remaining.iter().next() {
+        return Err(AnvilZipError::Io(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("entry `{missing}` not found in rar archive"),
+        )));
+    }
+
+    let mut report = ExtractReport::default();
+    for (idx, meta) in &matched {
+        extract_member(&mut archive, *idx, meta, has_password, guard, &mut report)?;
+    }
+    Ok(report)
+}
+
 /// Extracts a single entry matching `target` from a `.rar` archive through `guard`.
 ///
 /// # Errors
@@ -161,27 +233,8 @@ pub fn extract_one_from_reader_with_password<R: Read + Seek + Send + 'static>(
     target: &SafeRelativePath,
     guard: &mut GuardContext,
 ) -> Result<u64> {
-    let has_password = password.is_some();
-    let mut archive = open_archive(reader, password)?;
-    let mut matched = None;
-    for (idx, member) in archive.entries().enumerate() {
-        let meta = member_to_metadata(&member)?;
-        if meta.path == *target {
-            matched = Some((idx, meta));
-            break;
-        }
-    }
-
-    let (idx, meta) = matched.ok_or_else(|| {
-        AnvilZipError::Io(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("entry `{target}` not found in rar archive"),
-        ))
-    })?;
-
-    let mut report = ExtractReport::default();
-    extract_member(&mut archive, idx, &meta, has_password, guard, &mut report)?;
-    Ok(report.bytes_written)
+    extract_many_from_reader_with_password(reader, password, std::slice::from_ref(target), guard)
+        .map(|r| r.bytes_written)
 }
 
 /// Extracts a single entry matching `target` from a `.rar` file on disk, inheriting
