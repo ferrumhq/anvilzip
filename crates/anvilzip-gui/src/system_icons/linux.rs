@@ -177,11 +177,11 @@ fn render_svg_icon(path: &Path, target_px: u32) -> Option<RgbaIcon> {
     let scale = (target_f / raw_w).min(target_f / raw_h);
     let tx = (target_f - raw_w * scale) * 0.5;
     let ty = (target_f - raw_h * scale) * 0.5;
-    let side = target_px.max(16);
-    let mut pixmap = Pixmap::new(side, side)?;
+    let canvas_px = target_px.max(16);
+    let mut pixmap = Pixmap::new(canvas_px, canvas_px)?;
     let transform = Transform::from_scale(scale, scale).post_translate(tx, ty);
     resvg::render(&tree, transform, &mut pixmap.as_mut());
-    RgbaIcon::from_rgba(side, side, pixmap.data().to_vec(), true)
+    RgbaIcon::from_rgba(canvas_px, canvas_px, pixmap.data().to_vec(), true)
 }
 
 fn mime_data_dirs() -> Vec<PathBuf> {
