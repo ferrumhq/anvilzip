@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::io::{self, Read};
 use std::rc::Rc;
 
@@ -66,23 +67,24 @@ pub(crate) fn extract_tar_stream<R: Read>(
     Ok(report)
 }
 
-pub(crate) fn extract_one_from_tar_stream<R: Read>(
+pub(crate) fn extract_many_from_tar_stream<R: Read>(
     stream: R,
     compressed_read: &Cell<u64>,
     method: CompressionMethod,
-    target: &SafeRelativePath,
+    targets: &[SafeRelativePath],
     format_label: &str,
     guard: &mut GuardContext,
-) -> Result<u64> {
+) -> Result<ExtractReport> {
+    if targets.is_empty() {
+        return Ok(ExtractReport::default());
+    }
+
+    let mut remaining: BTreeSet<&SafeRelativePath> = targets.iter().collect();
     let mut archive = tar::Archive::new(stream);
     let mut report = ExtractReport::default();
     let policy = guard.policy().clone();
     let archive_bytes = guard.archive_bytes();
     let base_entries_seen = guard.entries_seen();
-    let base_total_bytes = guard.total_bytes_written();
-    let max_total_remaining = policy
-        .max_total_bytes
-        .map(|limit| limit.saturating_sub(base_total_bytes));
     let mut entries_scanned = 0u64;
     let mut skipped_bytes = 0u64;
 
@@ -102,39 +104,62 @@ pub(crate) fn extract_one_from_tar_stream<R: Read>(
 
         let compressed_hint = compressed_read.get().max(1);
         let meta = tar_entry_metadata(&entry, compressed_hint, method)?;
-        if &meta.path == target {
+        if remaining.remove(&meta.path) {
             if matches!(meta.kind, EntryKind::File)
-                && let (Some(limit), Some(remaining)) =
-                    (policy.max_total_bytes, max_total_remaining)
-                && skipped_bytes.saturating_add(meta.uncompressed_size) > remaining
+                && let Some(limit) = policy.max_total_bytes
             {
-                return Err(AnvilZipError::QuotaExceeded {
-                    kind: QuotaKind::TotalBytes,
-                    limit,
-                    observed: base_total_bytes
-                        .saturating_add(skipped_bytes)
-                        .saturating_add(meta.uncompressed_size),
-                });
+                let observed = guard
+                    .total_bytes_written()
+                    .saturating_add(skipped_bytes)
+                    .saturating_add(meta.uncompressed_size);
+                if observed > limit {
+                    return Err(AnvilZipError::QuotaExceeded {
+                        kind: QuotaKind::TotalBytes,
+                        limit,
+                        observed,
+                    });
+                }
             }
             extract_tar_entry_with_meta(&mut entry, &meta, guard, &mut report)?;
-            return Ok(report.bytes_written);
+            if let Some(limit) = policy.max_total_bytes {
+                let observed = guard.total_bytes_written().saturating_add(skipped_bytes);
+                if observed > limit {
+                    return Err(AnvilZipError::QuotaExceeded {
+                        kind: QuotaKind::TotalBytes,
+                        limit,
+                        observed,
+                    });
+                }
+            }
+            if remaining.is_empty() {
+                return Ok(report);
+            }
+            continue;
         }
 
+        let current_written = guard.total_bytes_written();
+        let max_total_remaining = policy
+            .max_total_bytes
+            .map(|limit| limit.saturating_sub(current_written));
         skip_reader_with_quota(
             &mut entry,
             &policy,
             archive_bytes,
-            base_total_bytes,
+            current_written,
             max_total_remaining,
             &mut skipped_bytes,
             || compressed_read.get().max(1),
         )?;
     }
 
-    Err(AnvilZipError::Io(io::Error::new(
-        io::ErrorKind::NotFound,
-        format!("entry `{target}` not found in {format_label} archive"),
-    )))
+    if let Some(missing) = remaining.iter().next() {
+        return Err(AnvilZipError::Io(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("entry `{missing}` not found in {format_label} archive"),
+        )));
+    }
+
+    Ok(report)
 }
 
 pub(crate) fn tar_entry_metadata<R: Read>(

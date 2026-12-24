@@ -4,8 +4,8 @@ mod pack;
 mod toc;
 
 pub use extract::{
-    extract_file, extract_one_from_file, extract_one_from_reader, extract_reader, list_file,
-    list_reader,
+    extract_file, extract_many_from_reader, extract_one_from_file, extract_one_from_reader,
+    extract_reader, list_file, list_reader,
 };
 pub use pack::{TarZstPackOptions, pack_directory, pack_entries_to_writer};
 pub use toc::{

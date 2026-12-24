@@ -20,16 +20,15 @@ flate2.workspace = true
 lzma-rust2.workspace = true
 sevenz-rust2.workspace = true
 tar.workspace = true
+tempfile.workspace = true
 tracing.workspace = true
 unrar-rs = { workspace = true, optional = true }
+zeroize.workspace = true
 zip.workspace = true
 zstd.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 time.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true
 
 [lints]
 workspace = true

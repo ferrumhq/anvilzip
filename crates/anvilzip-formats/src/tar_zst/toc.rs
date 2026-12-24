@@ -43,6 +43,23 @@ pub struct TocEntry {
 
 impl TocEntry {
     #[must_use]
+    pub fn into_metadata(self) -> EntryMetadata {
+        EntryMetadata {
+            path: self.path,
+            kind: match self.kind {
+                TocEntryKind::File => EntryKind::File,
+                TocEntryKind::Directory => EntryKind::Directory,
+            },
+            uncompressed_size: self.uncompressed_size,
+            compressed_size: 0,
+            method: CompressionMethod::Zstd,
+            modified_unix_secs: self.modified_unix_secs,
+            unix_mode: self.unix_mode,
+            encrypted: false,
+        }
+    }
+
+    #[must_use]
     pub fn to_metadata(&self) -> EntryMetadata {
         EntryMetadata {
             path: self.path.clone(),

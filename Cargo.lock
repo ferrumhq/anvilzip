@@ -110,6 +110,7 @@ dependencies = [
  "time",
  "tracing",
  "unrar-rs",
+ "zeroize",
  "zip",
  "zstd",
 ]

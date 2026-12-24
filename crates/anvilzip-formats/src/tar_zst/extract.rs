@@ -1,17 +1,23 @@
 use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
 
 use anvilzip_guard::{ExtractionPolicy, GuardContext, extract_anvilzip_error};
-use anvilzip_types::{AnvilZipError, CompressionMethod, EntryMetadata, Result, SafeRelativePath};
+use anvilzip_types::{
+    AnvilZipError, CompressionMethod, EntryMetadata, QuotaKind, Result, SafeRelativePath,
+};
 
 use crate::common::{ExtractReport, check_decompressed_quota};
 use crate::tar_common::{
-    SharedCountReader, extract_one_from_tar_stream, extract_tar_stream, list_tar_stream,
+    SharedCountReader, extract_many_from_tar_stream, extract_tar_stream, list_tar_stream,
 };
-use crate::tar_zst::toc::{TarZstToc, TocEntry, TocEntryKind, corrupt, read_toc_from_reader};
+use crate::tar_zst::toc::{
+    FrameIndexEntry, TarZstToc, TocEntry, TocEntryKind, corrupt, read_toc_from_reader,
+};
 
 /// Lists all entries in a `.tar.zst` archive.
 ///
@@ -23,7 +29,11 @@ use crate::tar_zst::toc::{TarZstToc, TocEntry, TocEntryKind, corrupt, read_toc_f
 /// Returns [`AnvilZipError::InvalidPath`], [`AnvilZipError::CorruptArchive`], or I/O errors.
 pub fn list_reader<R: Read + Seek>(mut reader: R) -> Result<Vec<EntryMetadata>> {
     if let Some(toc) = read_toc_from_reader(&mut reader)? {
-        return Ok(toc.entries.iter().map(TocEntry::to_metadata).collect());
+        return Ok(toc
+            .entries
+            .into_iter()
+            .map(TocEntry::into_metadata)
+            .collect());
     }
 
     reader.seek(SeekFrom::Start(0))?;
@@ -37,7 +47,7 @@ pub fn list_reader<R: Read + Seek>(mut reader: R) -> Result<Vec<EntryMetadata>> 
 ///
 /// Returns validation, decoding, or filesystem I/O errors.
 pub fn list_file(archive_path: &Path) -> Result<Vec<EntryMetadata>> {
-    let file = File::open(archive_path)?;
+    let file = BufReader::with_capacity(64 * 1024, File::open(archive_path)?);
     list_reader(file)
 }
 
@@ -69,9 +79,44 @@ pub fn extract_file(
     extract_reader(file, &mut guard)
 }
 
+/// Extracts the selected `targets` from a `.tar.zst` archive.
+///
+/// When an AnvilZip TOC skippable frame is present, extracts directories first, sorts
+/// target files by stream offset, and reuses the active Zstandard frame decoder across
+/// files sharing a frame. Falls back to a single streaming tar pass without a TOC.
+///
+/// # Errors
+///
+/// Returns `NotFound` if any target is absent, or security policy, quota, decoding, or I/O errors.
+pub fn extract_many_from_reader<R: Read + Seek>(
+    mut reader: R,
+    targets: &[SafeRelativePath],
+    guard: &mut GuardContext,
+) -> Result<ExtractReport> {
+    if targets.is_empty() {
+        return Ok(ExtractReport::default());
+    }
+
+    if let Some(toc) = read_toc_from_reader(&mut reader)? {
+        return extract_many_via_toc(&mut reader, &toc, targets, guard);
+    }
+
+    reader.seek(SeekFrom::Start(0))?;
+    let (counting, compressed_read) = SharedCountReader::new(reader);
+    let decoder = zstd::stream::read::Decoder::new(counting)?;
+    extract_many_from_tar_stream(
+        decoder,
+        &compressed_read,
+        CompressionMethod::Zstd,
+        targets,
+        "tar.zst",
+        guard,
+    )
+}
+
 /// Extracts a single entry matching `target` from a `.tar.zst` archive.
 ///
-/// When a AnvilZip TOC skippable frame is present, seeks directly to only the Zstandard
+/// When an AnvilZip TOC skippable frame is present, seeks directly to only the Zstandard
 /// frame(s) overlapping `target` without decompressing unrelated frames. Falls back to
 /// sequential scanning for standard `.tar.zst` archives.
 ///
@@ -79,25 +124,11 @@ pub fn extract_file(
 ///
 /// Returns `NotFound` if `target` is absent, or security policy, quota, decoding, or I/O errors.
 pub fn extract_one_from_reader<R: Read + Seek>(
-    mut reader: R,
+    reader: R,
     target: &SafeRelativePath,
     guard: &mut GuardContext,
 ) -> Result<u64> {
-    if let Some(toc) = read_toc_from_reader(&mut reader)? {
-        return extract_one_via_toc(&mut reader, &toc, target, guard);
-    }
-
-    reader.seek(SeekFrom::Start(0))?;
-    let (counting, compressed_read) = SharedCountReader::new(reader);
-    let decoder = zstd::stream::read::Decoder::new(counting)?;
-    extract_one_from_tar_stream(
-        decoder,
-        &compressed_read,
-        CompressionMethod::Zstd,
-        target,
-        "tar.zst",
-        guard,
-    )
+    extract_many_from_reader(reader, std::slice::from_ref(target), guard).map(|r| r.bytes_written)
 }
 
 /// Extracts a single entry matching `target` from a `.tar.zst` file on disk,
@@ -117,109 +148,245 @@ pub fn extract_one_from_file(
     extract_one_from_reader(file, target, &mut guard)
 }
 
-fn extract_one_via_toc<R: Read + Seek>(
+fn extract_many_via_toc<R: Read + Seek>(
     reader: &mut R,
     toc: &TarZstToc,
-    target: &SafeRelativePath,
+    targets: &[SafeRelativePath],
     guard: &mut GuardContext,
-) -> Result<u64> {
-    let entry = toc
-        .entries
-        .iter()
-        .find(|e| &e.path == target)
-        .ok_or_else(|| {
-            AnvilZipError::Io(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("entry `{target}` not found in tar.zst archive"),
-            ))
-        })?;
+) -> Result<ExtractReport> {
+    let policy = guard.policy().clone();
+    let (dirs, mut files) = select_toc_targets(toc, targets, guard.entries_seen(), &policy)?;
 
-    if entry.kind == TocEntryKind::Directory {
-        guard.create_directory(&entry.to_metadata())?;
-        return Ok(0);
+    let mut report = ExtractReport::default();
+    for dir in dirs {
+        guard.create_directory(&dir.to_metadata())?;
+        report.dirs_created += 1;
     }
 
-    let range_end = entry
-        .data_offset
-        .checked_add(entry.uncompressed_size)
-        .ok_or_else(|| corrupt("tar.zst entry offset overflow"))?;
-    let covering_frames = find_covering_frames(&toc.frames, entry.data_offset, range_end)?;
+    if files.is_empty() {
+        return Ok(report);
+    }
 
-    let mut meta = entry.to_metadata();
-    meta.compressed_size = covering_frames.iter().fold(0u64, |acc, f| {
-        acc.saturating_add(u64::from(f.compressed_size))
-    });
+    files.sort_unstable_by_key(|entry| entry.data_offset);
 
-    let policy = guard.policy().clone();
-    let archive_bytes = guard.archive_bytes();
     let base_total_bytes = guard.total_bytes_written();
-    let max_total_remaining = policy
-        .max_total_bytes
-        .map(|limit| limit.saturating_sub(base_total_bytes));
-    let mut guarded = guard.create_file(&meta)?;
-    let mut cursor = entry.data_offset;
-    let mut remaining = entry.uncompressed_size;
-    let mut scratch = [0u8; 16 * 1024];
-    let compressed_read = Rc::new(Cell::new(0u64));
-    let mut total_decompressed = 0u64;
+    let quota = TocQuota {
+        policy: &policy,
+        archive_bytes: guard.archive_bytes(),
+        base_total_bytes,
+        max_total_remaining: policy
+            .max_total_bytes
+            .map(|limit| limit.saturating_sub(base_total_bytes)),
+    };
+    let mut frames = FrameCursor::new(reader);
 
-    for frame in covering_frames {
-        if remaining == 0 {
-            break;
+    for entry in files {
+        let range_end = entry
+            .data_offset
+            .checked_add(entry.uncompressed_size)
+            .ok_or_else(|| corrupt("tar.zst entry offset overflow"))?;
+        let frame_range = find_covering_frame_range(&toc.frames, entry.data_offset, range_end)?;
+
+        let mut meta = entry.to_metadata();
+        meta.compressed_size = toc.frames[frame_range.clone()].iter().fold(0u64, |acc, f| {
+            acc.saturating_add(u64::from(f.compressed_size))
+        });
+
+        let mut guarded = guard.create_file(&meta)?;
+        let mut cursor = entry.data_offset;
+        let mut remaining = entry.uncompressed_size;
+
+        for frame_idx in frame_range {
+            if remaining == 0 {
+                break;
+            }
+            let frame = &toc.frames[frame_idx];
+            frames.ensure_frame(frame_idx, frame, cursor)?;
+            let to_skip = cursor
+                .checked_sub(frames.current_pos()?)
+                .ok_or_else(|| corrupt("tar.zst frame range gap"))?;
+            frames.advance(
+                to_skip,
+                None,
+                &quota,
+                "unexpected EOF while skipping within zstd frame",
+            )?;
+
+            let offset_in_frame = cursor
+                .checked_sub(frame.decompressed_offset)
+                .ok_or_else(|| corrupt("tar.zst frame range gap"))?;
+            let frame_avail = u64::from(frame.decompressed_size)
+                .checked_sub(offset_in_frame)
+                .ok_or_else(|| corrupt("tar.zst frame size underflow"))?;
+            let to_copy = remaining.min(frame_avail);
+            frames.advance(
+                to_copy,
+                Some(&mut guarded),
+                &quota,
+                "unexpected EOF while reading entry from zstd frame",
+            )?;
+            cursor = cursor.saturating_add(to_copy);
+            remaining -= to_copy;
         }
+
+        if remaining != 0 {
+            return Err(corrupt(
+                "tar.zst TOC frame table did not cover full entry payload",
+            ));
+        }
+
+        let written = guarded.finish()?;
+        report.files_extracted += 1;
+        report.bytes_written = report.bytes_written.saturating_add(written);
+    }
+
+    Ok(report)
+}
+
+fn select_toc_targets<'a>(
+    toc: &'a TarZstToc,
+    targets: &[SafeRelativePath],
+    base_entries_seen: u64,
+    policy: &ExtractionPolicy,
+) -> Result<(Vec<&'a TocEntry>, Vec<&'a TocEntry>)> {
+    let mut remaining: BTreeSet<&SafeRelativePath> = targets.iter().collect();
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+    let mut entries_scanned = 0u64;
+
+    for entry in &toc.entries {
+        entries_scanned = entries_scanned.saturating_add(1);
+        let observed = base_entries_seen.saturating_add(entries_scanned);
+        if let Some(limit) = policy.max_entries
+            && observed > limit
+        {
+            return Err(AnvilZipError::QuotaExceeded {
+                kind: QuotaKind::EntryCount,
+                limit,
+                observed,
+            });
+        }
+        if remaining.remove(&entry.path) {
+            if entry.kind == TocEntryKind::Directory {
+                dirs.push(entry);
+            } else {
+                files.push(entry);
+            }
+            if remaining.is_empty() {
+                break;
+            }
+        }
+    }
+
+    if let Some(missing) = remaining.iter().next() {
+        return Err(AnvilZipError::Io(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("entry `{missing}` not found in tar.zst archive"),
+        )));
+    }
+
+    Ok((dirs, files))
+}
+
+struct TocQuota<'a> {
+    policy: &'a ExtractionPolicy,
+    archive_bytes: Option<u64>,
+    base_total_bytes: u64,
+    max_total_remaining: Option<u64>,
+}
+
+enum FrameState<S: Read + Seek> {
+    Idle(S),
+    Active {
+        frame_idx: usize,
+        pos: u64,
+        decoder: zstd::stream::read::Decoder<'static, BufReader<CountingTakeReader<io::Take<S>>>>,
+    },
+}
+
+struct FrameCursor<S: Read + Seek> {
+    state: Option<FrameState<S>>,
+    compressed_read: Rc<Cell<u64>>,
+    total_decompressed: u64,
+    scratch: [u8; 16 * 1024],
+}
+
+impl<S: Read + Seek> FrameCursor<S> {
+    fn new(reader: S) -> Self {
+        Self {
+            state: Some(FrameState::Idle(reader)),
+            compressed_read: Rc::new(Cell::new(0u64)),
+            total_decompressed: 0,
+            scratch: [0u8; 16 * 1024],
+        }
+    }
+
+    fn ensure_frame(
+        &mut self,
+        frame_idx: usize,
+        frame: &FrameIndexEntry,
+        target_pos: u64,
+    ) -> Result<()> {
+        if matches!(
+            &self.state,
+            Some(FrameState::Active { frame_idx: cur, pos, .. })
+                if *cur == frame_idx && *pos <= target_pos
+        ) {
+            return Ok(());
+        }
+
+        let mut reader = match self.state.take() {
+            Some(FrameState::Idle(r)) => r,
+            Some(FrameState::Active { decoder, .. }) => {
+                decoder.finish().into_inner().inner.into_inner()
+            }
+            None => return Err(corrupt("tar.zst frame decoder state lost")),
+        };
         reader.seek(SeekFrom::Start(frame.compressed_offset))?;
         let bounded = CountingTakeReader {
-            inner: reader.by_ref().take(u64::from(frame.compressed_size)),
-            counter: Rc::clone(&compressed_read),
+            inner: reader.take(u64::from(frame.compressed_size)),
+            counter: Rc::clone(&self.compressed_read),
         };
-        let mut decoder = zstd::stream::read::Decoder::new(bounded)?;
-
-        let mut to_skip = cursor
-            .checked_sub(frame.decompressed_offset)
-            .ok_or_else(|| corrupt("tar.zst frame range gap"))?;
-        copy_or_skip_frame_bytes(
-            &mut decoder,
-            &mut scratch,
-            &mut to_skip,
-            None,
-            &policy,
-            archive_bytes,
-            base_total_bytes,
-            max_total_remaining,
-            &mut total_decompressed,
-            &compressed_read,
-            "unexpected EOF while skipping within zstd frame",
-        )?;
-
-        let frame_avail = u64::from(frame.decompressed_size)
-            .checked_sub(cursor - frame.decompressed_offset)
-            .ok_or_else(|| corrupt("tar.zst frame size underflow"))?;
-        let mut to_copy = remaining.min(frame_avail);
-        let copied = to_copy;
-        copy_or_skip_frame_bytes(
-            &mut decoder,
-            &mut scratch,
-            &mut to_copy,
-            Some(&mut guarded),
-            &policy,
-            archive_bytes,
-            base_total_bytes,
-            max_total_remaining,
-            &mut total_decompressed,
-            &compressed_read,
-            "unexpected EOF while reading entry from zstd frame",
-        )?;
-        cursor = cursor.saturating_add(copied);
-        remaining -= copied;
+        let decoder = zstd::stream::read::Decoder::new(bounded)?;
+        self.state = Some(FrameState::Active {
+            frame_idx,
+            pos: frame.decompressed_offset,
+            decoder,
+        });
+        Ok(())
     }
 
-    if remaining != 0 {
-        return Err(corrupt(
-            "tar.zst TOC frame table did not cover full entry payload",
-        ));
+    fn current_pos(&self) -> Result<u64> {
+        match &self.state {
+            Some(FrameState::Active { pos, .. }) => Ok(*pos),
+            _ => Err(corrupt("tar.zst frame decoder not active")),
+        }
     }
 
-    guarded.finish()
+    fn advance(
+        &mut self,
+        bytes: u64,
+        out: Option<&mut anvilzip_guard::GuardedFile<'_>>,
+        quota: &TocQuota<'_>,
+        eof_context: &str,
+    ) -> Result<()> {
+        let Some(FrameState::Active { pos, decoder, .. }) = self.state.as_mut() else {
+            return Err(corrupt("tar.zst frame decoder not active"));
+        };
+        let mut left = bytes;
+        copy_or_skip_frame_bytes(
+            decoder,
+            &mut self.scratch,
+            &mut left,
+            out,
+            quota,
+            &mut self.total_decompressed,
+            &self.compressed_read,
+            eof_context,
+        )?;
+        *pos = pos.saturating_add(bytes);
+        Ok(())
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -228,10 +395,7 @@ fn copy_or_skip_frame_bytes<R: Read>(
     scratch: &mut [u8],
     bytes_left: &mut u64,
     mut out: Option<&mut anvilzip_guard::GuardedFile<'_>>,
-    policy: &ExtractionPolicy,
-    archive_bytes: Option<u64>,
-    base_total_bytes: u64,
-    max_total_remaining: Option<u64>,
+    quota: &TocQuota<'_>,
     total_decompressed: &mut u64,
     compressed_read: &Cell<u64>,
     eof_context: &str,
@@ -246,10 +410,10 @@ fn copy_or_skip_frame_bytes<R: Read>(
         }
         *total_decompressed = total_decompressed.saturating_add(n as u64);
         check_decompressed_quota(
-            policy,
-            archive_bytes,
-            base_total_bytes,
-            max_total_remaining,
+            quota.policy,
+            quota.archive_bytes,
+            quota.base_total_bytes,
+            quota.max_total_remaining,
             *total_decompressed,
             compressed_read.get(),
         )?;
@@ -263,13 +427,13 @@ fn copy_or_skip_frame_bytes<R: Read>(
     Ok(())
 }
 
-fn find_covering_frames(
-    frames: &[crate::tar_zst::toc::FrameIndexEntry],
+fn find_covering_frame_range(
+    frames: &[FrameIndexEntry],
     start: u64,
     end: u64,
-) -> Result<&[crate::tar_zst::toc::FrameIndexEntry]> {
+) -> Result<Range<usize>> {
     if start == end {
-        return Ok(&[]);
+        return Ok(0..0);
     }
     let first = frames.partition_point(|f| {
         f.decompressed_offset
@@ -283,7 +447,7 @@ fn find_covering_frames(
     while last < frames.len() && frames[last].decompressed_offset < end {
         last += 1;
     }
-    Ok(&frames[first..last])
+    Ok(first..last)
 }
 
 struct CountingTakeReader<R> {
