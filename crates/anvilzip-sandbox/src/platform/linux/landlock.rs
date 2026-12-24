@@ -66,25 +66,7 @@ pub fn apply_landlock(policy: &SandboxPolicy) -> Result<(bool, Option<String>)> 
         )
     };
     if abi < 0 {
-        let err = io::Error::last_os_error();
-        if let Some(code) = err.raw_os_error()
-            && matches!(code, libc::ENOSYS | libc::EOPNOTSUPP)
-        {
-            let errno_name = if code == libc::ENOSYS {
-                "ENOSYS"
-            } else {
-                "EOPNOTSUPP"
-            };
-            let reason = format!("Landlock LSM unavailable ({errno_name}, errno {code}: {err})");
-            let detail = policy.handle_unavailable(reason)?;
-            warn!(
-                error = %err,
-                errno = code,
-                "Landlock LSM unavailable; continuing in degraded sandbox mode"
-            );
-            return Ok((false, detail));
-        }
-        return Err(AnvilZipError::Io(err));
+        return handle_probe_error(io::Error::last_os_error(), policy);
     }
 
     let mut handled = LANDLOCK_ABI_V1_HANDLED;
@@ -187,4 +169,79 @@ fn add_landlock_path_rule(
         return Err(AnvilZipError::Io(io::Error::last_os_error()));
     }
     Ok(())
+}
+
+fn handle_probe_error(err: io::Error, policy: &SandboxPolicy) -> Result<(bool, Option<String>)> {
+    // Querying the Landlock ABI version requires no privileges in Linux; `EPERM` only arises
+    // when an outer seccomp filter (such as older container profiles) blocks the syscall.
+    if let Some(code) = err.raw_os_error()
+        && let Some((errno_name, prefix)) = match code {
+            libc::ENOSYS => Some(("ENOSYS", "Landlock LSM unavailable")),
+            libc::EOPNOTSUPP => Some(("EOPNOTSUPP", "Landlock LSM unavailable")),
+            libc::EPERM => Some(("EPERM", "Landlock LSM blocked by external seccomp policy")),
+            _ => None,
+        }
+    {
+        let reason = format!("{prefix} ({errno_name}, errno {code}: {err})");
+        let detail = policy.handle_unavailable(reason)?;
+        warn!(
+            error = %err,
+            errno = code,
+            "Landlock LSM unavailable; continuing in degraded sandbox mode"
+        );
+        return Ok((false, detail));
+    }
+    Err(AnvilZipError::Io(err))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_policy(allow_degraded: bool) -> SandboxPolicy {
+        SandboxPolicy {
+            memory_limit_bytes: 0,
+            read_paths: Vec::new(),
+            write_paths: Vec::new(),
+            allow_network: false,
+            allow_degraded_sandbox: allow_degraded,
+        }
+    }
+
+    #[test]
+    fn probe_unavailable_errnos_fail_closed_and_allow_degraded() {
+        for (code, expected_name) in [
+            (libc::ENOSYS, "ENOSYS"),
+            (libc::EOPNOTSUPP, "EOPNOTSUPP"),
+            (libc::EPERM, "EPERM"),
+        ] {
+            let strict_err =
+                handle_probe_error(io::Error::from_raw_os_error(code), &test_policy(false))
+                    .unwrap_err();
+            assert!(
+                matches!(
+                    &strict_err,
+                    AnvilZipError::SandboxUnavailable { reason } if reason.contains(expected_name)
+                ),
+                "expected SandboxUnavailable containing {expected_name}, got {strict_err:?}"
+            );
+
+            let (active, detail) =
+                handle_probe_error(io::Error::from_raw_os_error(code), &test_policy(true))
+                    .expect("degraded mode should allow unavailable Landlock");
+            assert!(!active);
+            let detail = detail.expect("degraded mode should report detail");
+            assert!(detail.contains(expected_name), "{detail}");
+        }
+    }
+
+    #[test]
+    fn probe_unexpected_errno_remains_io_error() {
+        let err = handle_probe_error(
+            io::Error::from_raw_os_error(libc::EINVAL),
+            &test_policy(true),
+        )
+        .unwrap_err();
+        assert!(matches!(err, AnvilZipError::Io(_)), "{err:?}");
+    }
 }

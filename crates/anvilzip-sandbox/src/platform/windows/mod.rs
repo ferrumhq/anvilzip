@@ -180,6 +180,19 @@ pub fn to_wide_null(value: &OsStr) -> Vec<u16> {
     value.encode_wide().chain(std::iter::once(0)).collect()
 }
 
+/// Atomically moves `src` to `dst` on the same volume without overwriting an existing destination,
+/// preserving NTFS alternate data streams (including `Zone.Identifier`) on `src`.
+pub fn rename_file_noreplace(src: &std::path::Path, dst: &std::path::Path) -> io::Result<()> {
+    let src_wide = to_wide_null(src.as_os_str());
+    let dst_wide = to_wide_null(dst.as_os_str());
+    // SAFETY: Both paths are NUL-terminated UTF-16 buffers valid for the duration of the call.
+    let ok = unsafe { MoveFileExW(src_wide.as_ptr(), dst_wide.as_ptr(), 0) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Replaces `dst` with `src` on the same volume via `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`,
 /// preserving NTFS alternate data streams (including `Zone.Identifier`) on `src`.
 pub fn replace_file_atomic(src: &std::path::Path, dst: &std::path::Path) -> io::Result<()> {

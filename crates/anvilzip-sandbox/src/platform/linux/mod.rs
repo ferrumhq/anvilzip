@@ -235,3 +235,53 @@ pub fn query_volume_space(path: &Path) -> io::Result<crate::platform::VolumeSpac
         available_bytes,
     })
 }
+
+const RENAME_NOREPLACE: libc::c_uint = 1;
+
+/// Atomically moves `src` to `dst` without overwriting an existing destination.
+///
+/// Uses Linux `renameat2(RENAME_NOREPLACE)` and falls back to `hard_link` + `remove_file`
+/// when the underlying filesystem does not support `RENAME_NOREPLACE`.
+pub fn rename_file_noreplace(src: &Path, dst: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_src = CString::new(src.as_os_str().as_bytes()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "source path contains interior NUL byte",
+        )
+    })?;
+    let c_dst = CString::new(dst.as_os_str().as_bytes()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "destination path contains interior NUL byte",
+        )
+    })?;
+
+    // SAFETY: `c_src` and `c_dst` are valid NUL-terminated paths for the duration of the syscall.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            c_src.as_ptr(),
+            libc::AT_FDCWD,
+            c_dst.as_ptr(),
+            RENAME_NOREPLACE,
+        )
+    };
+    if rc == 0 {
+        return Ok(());
+    }
+
+    let err = io::Error::last_os_error();
+    if matches!(
+        err.raw_os_error(),
+        Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
+    ) {
+        std::fs::hard_link(src, dst)?;
+        std::fs::remove_file(src)?;
+        return Ok(());
+    }
+    Err(err)
+}
