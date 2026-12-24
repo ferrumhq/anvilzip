@@ -9,9 +9,12 @@ use anvilzip_types::{
 };
 use tracing::warn;
 
+use crate::system_icons::IconKey;
+
 mod format;
 pub use format::{
-    SortKey, SortSpec, filter_local_rows, format_size, format_timestamp, sort_rows, type_label,
+    SortKey, SortSpec, filter_local_rows, format_size, format_timestamp, init_local_utc_offset,
+    sort_rows, type_label_for,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +113,27 @@ pub struct BrowserRow {
     pub kind: RowKind,
     pub size: u64,
     pub size_known: bool,
+    pub size_text: String,
+    pub packed: Option<u64>,
+    pub packed_text: String,
+    pub method: Option<CompressionMethod>,
+    pub modified_unix_secs: Option<i64>,
+    pub modified_text: String,
+    pub type_text: String,
+    pub encrypted: bool,
+    pub has_custom_icon: bool,
+    pub local_path: Option<PathBuf>,
+    pub archive_entry_path: Option<String>,
+    pub icon_key: IconKey,
+}
+
+pub(crate) struct RowFields {
+    pub key: String,
+    pub name: String,
+    pub location_hint: Option<String>,
+    pub kind: RowKind,
+    pub size: u64,
+    pub size_known: bool,
     pub packed: Option<u64>,
     pub method: Option<CompressionMethod>,
     pub modified_unix_secs: Option<i64>,
@@ -117,6 +141,52 @@ pub struct BrowserRow {
     pub has_custom_icon: bool,
     pub local_path: Option<PathBuf>,
     pub archive_entry_path: Option<String>,
+}
+
+impl BrowserRow {
+    #[must_use]
+    pub(crate) fn with_display_fields(fields: RowFields) -> Self {
+        let size_text = if fields.size_known {
+            format_size(fields.size)
+        } else {
+            String::new()
+        };
+        let packed_text = fields.packed.map_or_else(String::new, format_size);
+        let modified_text = format_timestamp(fields.modified_unix_secs);
+        let type_text = type_label_for(fields.kind, &fields.name);
+        let icon_key = IconKey::for_row_parts(
+            fields.kind,
+            &fields.name,
+            fields.local_path.as_deref(),
+            fields.has_custom_icon,
+        );
+        Self {
+            key: fields.key,
+            name: fields.name,
+            location_hint: fields.location_hint,
+            kind: fields.kind,
+            size: fields.size,
+            size_known: fields.size_known,
+            size_text,
+            packed: fields.packed,
+            packed_text,
+            method: fields.method,
+            modified_unix_secs: fields.modified_unix_secs,
+            modified_text,
+            type_text,
+            encrypted: fields.encrypted,
+            has_custom_icon: fields.has_custom_icon,
+            local_path: fields.local_path,
+            archive_entry_path: fields.archive_entry_path,
+            icon_key,
+        }
+    }
+
+    pub fn set_size(&mut self, bytes: u64) {
+        self.size = bytes;
+        self.size_known = true;
+        self.size_text = format_size(bytes);
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -202,7 +272,7 @@ impl ArchiveTree {
                     } else {
                         Some(parents.join("/"))
                     };
-                    let row = BrowserRow {
+                    let row = BrowserRow::with_display_fields(RowFields {
                         key: full.to_owned(),
                         name: name.to_owned(),
                         location_hint: None,
@@ -216,7 +286,7 @@ impl ArchiveTree {
                         has_custom_icon: false,
                         local_path: None,
                         archive_entry_path: Some(full.to_owned()),
-                    };
+                    });
                     dir.entries.push(row.clone());
 
                     let mut search_row = row;
@@ -252,21 +322,22 @@ impl ArchiveTree {
             } else {
                 Some(prefix.join("/"))
             };
-            self.all_entries.push(BrowserRow {
-                key: format!("dir:{full}"),
-                name: name.clone(),
-                location_hint: parent_hint,
-                kind: RowKind::Folder,
-                size: total_size,
-                size_known: true,
-                packed: Some(total_packed),
-                method: None,
-                modified_unix_secs: modified,
-                encrypted,
-                has_custom_icon: false,
-                local_path: None,
-                archive_entry_path: Some(full),
-            });
+            self.all_entries
+                .push(BrowserRow::with_display_fields(RowFields {
+                    key: format!("dir:{full}"),
+                    name: name.clone(),
+                    location_hint: parent_hint,
+                    kind: RowKind::Folder,
+                    size: total_size,
+                    size_known: true,
+                    packed: Some(total_packed),
+                    method: None,
+                    modified_unix_secs: modified,
+                    encrypted,
+                    has_custom_icon: false,
+                    local_path: None,
+                    archive_entry_path: Some(full),
+                }));
             self.index_directories(&next_prefix, &grandchildren);
         }
     }
@@ -291,7 +362,7 @@ impl ArchiveTree {
             } else {
                 format!("{}/{name}", inner_dir.join("/"))
             };
-            out.push(BrowserRow {
+            out.push(BrowserRow::with_display_fields(RowFields {
                 key: format!("dir:{full}"),
                 name: name.clone(),
                 location_hint: None,
@@ -305,7 +376,7 @@ impl ArchiveTree {
                 has_custom_icon: false,
                 local_path: None,
                 archive_entry_path: Some(full),
-            });
+            }));
         }
         out.extend(node.entries.iter().cloned());
         out
@@ -502,17 +573,28 @@ pub fn read_local_dir_with_hidden(dir: &Path, show_hidden: bool) -> io::Result<V
                 continue;
             }
         };
-        let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
-        let meta = match fs::metadata(&path) {
+        if !show_hidden && name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let is_symlink = match entry.file_type() {
+            Ok(ft) => ft.is_symlink(),
+            Err(err) => {
+                warn!(path = %path.display(), error = %err, "failed to read entry file type");
+                false
+            }
+        };
+        let meta_res = if is_symlink {
+            fs::metadata(&path).or_else(|_| entry.metadata())
+        } else {
+            entry.metadata()
+        };
+        let meta = match meta_res {
             Ok(m) => m,
             Err(err) => {
-                if let Ok(m) = fs::symlink_metadata(&path) {
-                    m
-                } else {
-                    warn!(path = %path.display(), error = %err, "failed to read entry metadata");
-                    continue;
-                }
+                warn!(path = %path.display(), error = %err, "failed to read entry metadata");
+                continue;
             }
         };
         if !show_hidden && is_hidden_entry(&name, &meta) {
@@ -531,7 +613,7 @@ pub fn read_local_dir_with_hidden(dir: &Path, show_hidden: bool) -> io::Result<V
                 .and_then(|d| i64::try_from(d.as_secs()).ok())
         });
         let has_custom_icon = meta.is_dir() && dir_has_custom_icon(&path, &meta);
-        rows.push(BrowserRow {
+        rows.push(BrowserRow::with_display_fields(RowFields {
             key: path.to_string_lossy().into_owned(),
             name,
             location_hint: None,
@@ -545,7 +627,7 @@ pub fn read_local_dir_with_hidden(dir: &Path, show_hidden: bool) -> io::Result<V
             has_custom_icon,
             local_path: Some(path),
             archive_entry_path: None,
-        });
+        }));
     }
     Ok(rows)
 }

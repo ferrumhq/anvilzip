@@ -10,22 +10,22 @@ const MAX_FONT_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_FONT_SCAN_DEPTH: usize = 4;
 
 #[cfg(windows)]
-const PROPORTIONAL_CANDIDATES: &[&str] = &["SegUIVar.ttf", "segoeui.ttf"];
+const PROPORTIONAL_CANDIDATES: &[&str] = &["segoeui.ttf", "SegUIVar.ttf"];
 
 #[cfg(windows)]
-const MONOSPACE_CANDIDATES: &[&str] = &["CascadiaMono.ttf", "consola.ttf"];
+const MONOSPACE_CANDIDATES: &[&str] = &["consola.ttf", "CascadiaMono.ttf"];
 
 #[cfg(target_os = "linux")]
 const PROPORTIONAL_CANDIDATES: &[&str] = &[
-    "InterVariable.ttf",
     "Inter-Regular.ttf",
-    "Cantarell-VF.otf",
     "Cantarell-Regular.otf",
     "NotoSans-Regular.ttf",
     "UbuntuSans-Regular.ttf",
     "Ubuntu-R.ttf",
     "DejaVuSans.ttf",
     "LiberationSans-Regular.ttf",
+    "InterVariable.ttf",
+    "Cantarell-VF.otf",
 ];
 
 #[cfg(target_os = "linux")]
@@ -47,8 +47,12 @@ pub fn install_system_fonts(ctx: &Context) {
     if dirs.is_empty() {
         return;
     }
-    let proportional = load_first_font(&dirs, PROPORTIONAL_CANDIDATES, MAX_FONT_SCAN_DEPTH);
-    let monospace = load_first_font(&dirs, MONOSPACE_CANDIDATES, MAX_FONT_SCAN_DEPTH);
+    let (proportional, monospace) = load_font_pair(
+        &dirs,
+        PROPORTIONAL_CANDIDATES,
+        MONOSPACE_CANDIDATES,
+        MAX_FONT_SCAN_DEPTH,
+    );
     if proportional.is_none() && monospace.is_none() {
         return;
     }
@@ -104,15 +108,47 @@ fn build_font_definitions(
     defs
 }
 
-fn load_first_font<'a>(
-    dirs: &[PathBuf],
-    candidates: &[&'a str],
-    max_depth: usize,
-) -> Option<(&'a str, Vec<u8>)> {
-    if dirs.is_empty() || candidates.is_empty() {
-        return None;
+type LoadedFont<'a> = (&'a str, Vec<u8>);
+
+fn try_load_top_candidate<'a>(dirs: &[PathBuf], candidates: &[&'a str]) -> Option<LoadedFont<'a>> {
+    let first = *candidates.first()?;
+    for dir in dirs {
+        if let Some(bytes) = read_font_file(&dir.join(first)) {
+            return Some((first, bytes));
+        }
     }
-    let mut matches: Vec<Vec<PathBuf>> = vec![Vec::new(); candidates.len()];
+    None
+}
+
+fn load_font_pair<'a>(
+    dirs: &[PathBuf],
+    prop_candidates: &[&'a str],
+    mono_candidates: &[&'a str],
+    max_depth: usize,
+) -> (Option<LoadedFont<'a>>, Option<LoadedFont<'a>>) {
+    if dirs.is_empty() {
+        return (None, None);
+    }
+    let mut proportional = try_load_top_candidate(dirs, prop_candidates);
+    let mut monospace = try_load_top_candidate(dirs, mono_candidates);
+
+    let need_prop = proportional.is_none() && !prop_candidates.is_empty();
+    let need_mono = monospace.is_none() && !mono_candidates.is_empty();
+    if !need_prop && !need_mono {
+        return (proportional, monospace);
+    }
+
+    let mut prop_matches: Vec<Vec<PathBuf>> = if need_prop {
+        vec![Vec::new(); prop_candidates.len()]
+    } else {
+        Vec::new()
+    };
+    let mut mono_matches: Vec<Vec<PathBuf>> = if need_mono {
+        vec![Vec::new(); mono_candidates.len()]
+    } else {
+        Vec::new()
+    };
+
     for root in dirs {
         let mut stack = vec![(root.clone(), 0usize)];
         while let Some((dir, depth)) = stack.pop() {
@@ -141,20 +177,60 @@ fn load_first_font<'a>(
                         continue;
                     }
                 };
-                let path = entry.path();
-                if let Some(name) = entry.file_name().to_str()
-                    && let Some(idx) = candidates.iter().position(|c| name.eq_ignore_ascii_case(c))
-                {
-                    matches[idx].push(path);
+                let mut matched = false;
+                if let Some(name) = entry.file_name().to_str() {
+                    if need_prop
+                        && let Some(idx) = prop_candidates
+                            .iter()
+                            .position(|c| name.eq_ignore_ascii_case(c))
+                    {
+                        prop_matches[idx].push(entry.path());
+                        matched = true;
+                    }
+                    if need_mono
+                        && let Some(idx) = mono_candidates
+                            .iter()
+                            .position(|c| name.eq_ignore_ascii_case(c))
+                    {
+                        mono_matches[idx].push(entry.path());
+                        matched = true;
+                    }
+                }
+                if matched || depth >= max_depth {
                     continue;
                 }
-                if depth < max_depth && is_non_symlink_dir(&path) {
-                    stack.push((path, depth + 1));
+                match entry.file_type() {
+                    Ok(ft) if !ft.is_symlink() && ft.is_dir() => {
+                        stack.push((entry.path(), depth + 1));
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        if err.kind() != io::ErrorKind::NotFound {
+                            warn!(
+                                path = %entry.path().display(),
+                                error = %err,
+                                "failed to inspect system font entry type"
+                            );
+                        }
+                    }
                 }
             }
         }
     }
 
+    if need_prop {
+        proportional = resolve_first_match(prop_candidates, prop_matches);
+    }
+    if need_mono {
+        monospace = resolve_first_match(mono_candidates, mono_matches);
+    }
+    (proportional, monospace)
+}
+
+fn resolve_first_match<'a>(
+    candidates: &[&'a str],
+    matches: Vec<Vec<PathBuf>>,
+) -> Option<LoadedFont<'a>> {
     for (idx, paths) in matches.into_iter().enumerate() {
         for path in paths {
             if let Some(bytes) = read_font_file(&path) {
@@ -163,18 +239,6 @@ fn load_first_font<'a>(
         }
     }
     None
-}
-
-fn is_non_symlink_dir(path: &Path) -> bool {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => !meta.file_type().is_symlink() && meta.file_type().is_dir(),
-        Err(err) => {
-            if err.kind() != io::ErrorKind::NotFound {
-                warn!(path = %path.display(), error = %err, "failed to stat system font entry");
-            }
-            false
-        }
-    }
 }
 
 fn read_font_file(path: &Path) -> Option<Vec<u8>> {
@@ -231,6 +295,14 @@ fn read_font_file(path: &Path) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
+    fn load_first_font<'a>(
+        dirs: &[PathBuf],
+        candidates: &[&'a str],
+        max_depth: usize,
+    ) -> Option<LoadedFont<'a>> {
+        load_font_pair(dirs, candidates, &[], max_depth).0
+    }
+
     #[test]
     fn build_font_definitions_prepends_system_fonts_and_keeps_fallbacks() {
         let base = FontDefinitions::default();
@@ -240,18 +312,18 @@ mod tests {
         assert_ne!(base_mono.len(), 0);
 
         let defs = build_font_definitions(
-            Some(("SegUIVar.ttf", vec![1, 2, 3, 4])),
-            Some(("CascadiaMono.ttf", vec![5, 6, 7, 8])),
+            Some(("segoeui.ttf", vec![1, 2, 3, 4])),
+            Some(("consola.ttf", vec![5, 6, 7, 8])),
         );
         let prop = &defs.families[&FontFamily::Proportional];
         let mono = &defs.families[&FontFamily::Monospace];
 
-        assert_eq!(prop[0], "SegUIVar.ttf");
+        assert_eq!(prop[0], "segoeui.ttf");
         assert_eq!(&prop[1..], base_prop.as_slice());
-        assert_eq!(mono[0], "CascadiaMono.ttf");
+        assert_eq!(mono[0], "consola.ttf");
         assert_eq!(&mono[1..], base_mono.as_slice());
-        assert!(defs.font_data.contains_key("SegUIVar.ttf"));
-        assert!(defs.font_data.contains_key("CascadiaMono.ttf"));
+        assert!(defs.font_data.contains_key("segoeui.ttf"));
+        assert!(defs.font_data.contains_key("consola.ttf"));
     }
 
     #[test]
@@ -292,5 +364,37 @@ mod tests {
             .expect("should skip oversized file and use fallback");
         assert_eq!(fallback.0, "Second.ttf");
         assert_eq!(fallback.1, b"ok-font");
+    }
+
+    #[test]
+    fn load_font_pair_uses_direct_fast_path_and_single_walk_fallback() {
+        let fast = tempfile::TempDir::new().expect("tempdir");
+        fs::write(fast.path().join("PropTop.ttf"), b"prop-fast").expect("write prop");
+        fs::write(fast.path().join("MonoTop.ttf"), b"mono-fast").expect("write mono");
+
+        let (prop, mono) = load_font_pair(
+            &[fast.path().to_path_buf()],
+            &["PropTop.ttf", "PropAlt.ttf"],
+            &["MonoTop.ttf", "MonoAlt.ttf"],
+            0,
+        );
+        assert_eq!(prop, Some(("PropTop.ttf", b"prop-fast".to_vec())));
+        assert_eq!(mono, Some(("MonoTop.ttf", b"mono-fast".to_vec())));
+
+        let mixed = tempfile::TempDir::new().expect("tempdir");
+        let sub = mixed.path().join("nested");
+        fs::create_dir_all(&sub).expect("create sub");
+        fs::write(mixed.path().join("PropTop.ttf"), b"prop-direct").expect("write prop");
+        fs::write(mixed.path().join("MonoAlt.ttf"), b"mono-alt").expect("write mono alt");
+        fs::write(sub.join("MONOTOP.TTF"), b"mono-nested").expect("write mono top");
+
+        let (prop, mono) = load_font_pair(
+            &[mixed.path().to_path_buf()],
+            &["PropTop.ttf", "PropAlt.ttf"],
+            &["MonoTop.ttf", "MonoAlt.ttf"],
+            MAX_FONT_SCAN_DEPTH,
+        );
+        assert_eq!(prop, Some(("PropTop.ttf", b"prop-direct".to_vec())));
+        assert_eq!(mono, Some(("MonoTop.ttf", b"mono-nested".to_vec())));
     }
 }

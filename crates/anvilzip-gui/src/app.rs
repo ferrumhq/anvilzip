@@ -81,6 +81,7 @@ pub struct AnvilZipApp {
 impl AnvilZipApp {
     #[must_use]
     pub fn new(cc: &eframe::CreationContext<'_>, launch: GuiLaunchAction) -> Self {
+        crate::fs_model::init_local_utc_offset();
         egui_extras::install_image_loaders(&cc.egui_ctx);
         crate::fonts::install_system_fonts(&cc.egui_ctx);
         let settings = GuiSettings::load();
@@ -301,8 +302,7 @@ impl AnvilZipApp {
                             .folder_size_cache
                             .get_fresh(path, row.modified_unix_secs)
                     {
-                        row.size = stats.bytes;
-                        row.size_known = true;
+                        row.set_size(stats.bytes);
                     }
                 }
                 self.local_rows = rows;
@@ -493,8 +493,7 @@ impl AnvilZipApp {
         let mut updated_local = false;
         for row in &mut self.local_rows {
             if row.local_path.as_deref() == Some(path) {
-                row.size = stats.bytes;
-                row.size_known = true;
+                row.set_size(stats.bytes);
                 row_modified = row.modified_unix_secs;
                 updated_local = true;
             }
@@ -510,8 +509,7 @@ impl AnvilZipApp {
         let mut updated_visible = false;
         for row in &mut self.visible_rows {
             if row.local_path.as_deref() == Some(path) {
-                row.size = stats.bytes;
-                row.size_known = true;
+                row.set_size(stats.bytes);
                 updated_visible = true;
             }
         }

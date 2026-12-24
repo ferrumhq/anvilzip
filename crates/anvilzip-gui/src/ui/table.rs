@@ -1,11 +1,13 @@
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
 use egui::text::{CCursor, CCursorRange};
 use egui::{Align, CornerRadius, Key, Layout, RichText, Sense, Stroke, TextEdit, Ui, Vec2, pos2};
 use egui_extras::{Column, TableBuilder};
 
 use crate::file_ops::rename_selection_chars;
-use crate::fs_model::{BrowserRow, SortKey, SortSpec, format_size, format_timestamp, type_label};
+use crate::folder_size::FolderSizeHandle;
+use crate::fs_model::{BrowserRow, SortKey, SortSpec, format_size};
 use crate::icons::Icon;
 use crate::system_icons::{IconKey, SystemIconCache};
 use crate::theme::{Theme, size};
@@ -45,7 +47,7 @@ pub struct TableFlags {
 pub struct TableView<'a> {
     pub rows: &'a [BrowserRow],
     pub selected: &'a HashSet<String>,
-    pub live_folder_sizes: &'a HashMap<String, u64>,
+    pub folder_size_jobs: &'a HashMap<PathBuf, FolderSizeHandle>,
     pub sort: SortSpec,
     pub flags: TableFlags,
     pub row_height: f32,
@@ -412,8 +414,7 @@ fn render_data_row(
                 .rect_filled(mark, CornerRadius::same(1), theme.accent);
         }
         ui.add_space(8.0);
-        let icon_key = IconKey::for_browser_row(item);
-        icons.paint_icon(ui, &icon_key, size::ROW_ICON);
+        icons.paint_icon(ui, &item.icon_key, size::ROW_ICON);
         ui.add_space(4.0);
         if let Some(rename) = inline_rename.filter(|r| r.key == item.key) {
             render_inline_rename(ui, rename, action);
@@ -429,15 +430,22 @@ fn render_data_row(
     row.col(|ui| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.add_space(12.0);
-            if let Some(&live_bytes) = view.live_folder_sizes.get(&item.key) {
-                let text = if live_bytes > 0 {
-                    format!("~{}", format_size(live_bytes))
+            if !item.size_known
+                && !view.folder_size_jobs.is_empty()
+                && let Some(path) = item.local_path.as_deref()
+                && let Some(job) = view.folder_size_jobs.get(path)
+            {
+                let live_bytes = job.snapshot().bytes;
+                if live_bytes > 0 {
+                    ui.label(
+                        RichText::new(format!("~{}", format_size(live_bytes)))
+                            .color(theme.text_off),
+                    );
                 } else {
-                    "...".to_owned()
-                };
-                ui.label(RichText::new(text).color(theme.text_off));
+                    ui.label(RichText::new("...").color(theme.text_off));
+                }
             } else if item.size_known {
-                ui.label(RichText::new(format_size(item.size)).color(theme.text_2));
+                ui.label(RichText::new(&item.size_text).color(theme.text_2));
             }
         });
     });
@@ -446,8 +454,8 @@ fn render_data_row(
         row.col(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(12.0);
-                if let Some(packed) = item.packed {
-                    ui.label(RichText::new(format_size(packed)).color(theme.text_2));
+                if item.packed.is_some() {
+                    ui.label(RichText::new(&item.packed_text).color(theme.text_2));
                 }
             });
         });
@@ -455,10 +463,10 @@ fn render_data_row(
 
     row.col(|ui| {
         ui.add_space(12.0);
-        let text = if view.flags.searching && view.flags.in_archive {
-            item.location_hint.clone().unwrap_or_else(|| "/".to_owned())
+        let text: &str = if view.flags.searching && view.flags.in_archive {
+            item.location_hint.as_deref().unwrap_or("/")
         } else {
-            type_label(item)
+            &item.type_text
         };
         ui.add(egui::Label::new(RichText::new(text).color(theme.text_2)).truncate());
         ui.add_space(8.0);
@@ -466,12 +474,7 @@ fn render_data_row(
 
     row.col(|ui| {
         ui.add_space(10.0);
-        ui.add(
-            egui::Label::new(
-                RichText::new(format_timestamp(item.modified_unix_secs)).color(theme.text_2),
-            )
-            .truncate(),
-        );
+        ui.add(egui::Label::new(RichText::new(&item.modified_text).color(theme.text_2)).truncate());
         ui.add_space(8.0);
     });
 

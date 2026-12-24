@@ -1,8 +1,23 @@
 use std::cmp::Ordering;
+use std::sync::OnceLock;
 
 use time::{OffsetDateTime, UtcOffset};
 
 use super::{BrowserRow, RowKind};
+
+static LOCAL_UTC_OFFSET: OnceLock<UtcOffset> = OnceLock::new();
+
+pub fn init_local_utc_offset() {
+    LOCAL_UTC_OFFSET.get_or_init(resolve_local_utc_offset);
+}
+
+fn cached_local_offset() -> UtcOffset {
+    *LOCAL_UTC_OFFSET.get_or_init(resolve_local_utc_offset)
+}
+
+fn resolve_local_utc_offset() -> UtcOffset {
+    UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortKey {
@@ -52,7 +67,7 @@ pub fn sort_rows(rows: &mut [BrowserRow], sort: SortSpec) {
             SortKey::Name => natural_cmp(&a.name, &b.name),
             SortKey::Size => a.size.cmp(&b.size),
             SortKey::Packed => a.packed.unwrap_or(0).cmp(&b.packed.unwrap_or(0)),
-            SortKey::Type => natural_cmp(&type_label(a), &type_label(b)),
+            SortKey::Type => natural_cmp(&a.type_text, &b.type_text),
             SortKey::Modified => a
                 .modified_unix_secs
                 .unwrap_or(i64::MIN)
@@ -63,57 +78,60 @@ pub fn sort_rows(rows: &mut [BrowserRow], sort: SortSpec) {
     });
 }
 
-fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let mut ai = a.chars().peekable();
-    let mut bi = b.chars().peekable();
+pub(super) fn natural_cmp(mut a: &str, mut b: &str) -> Ordering {
     loop {
-        match (ai.peek().copied(), bi.peek().copied()) {
-            (None, None) => return Ordering::Equal,
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (Some(ac), Some(bc)) if ac.is_ascii_digit() && bc.is_ascii_digit() => {
-                let mut an = String::new();
-                while ai.peek().is_some_and(char::is_ascii_digit) {
-                    if let Some(ch) = ai.next() {
-                        an.push(ch);
-                    }
-                }
-                let mut bn = String::new();
-                while bi.peek().is_some_and(char::is_ascii_digit) {
-                    if let Some(ch) = bi.next() {
-                        bn.push(ch);
-                    }
-                }
-                let at = an.trim_start_matches('0');
-                let bt = bn.trim_start_matches('0');
-                let num_ord = at
-                    .len()
-                    .cmp(&bt.len())
-                    .then_with(|| at.cmp(bt))
-                    .then_with(|| an.len().cmp(&bn.len()));
-                if num_ord != Ordering::Equal {
-                    return num_ord;
-                }
+        let (Some(&ab), Some(&bb)) = (a.as_bytes().first(), b.as_bytes().first()) else {
+            return a.len().cmp(&b.len());
+        };
+        if ab.is_ascii_digit() && bb.is_ascii_digit() {
+            let a_len = a.bytes().take_while(u8::is_ascii_digit).count();
+            let b_len = b.bytes().take_while(u8::is_ascii_digit).count();
+            let (an, a_rest) = a.split_at(a_len);
+            let (bn, b_rest) = b.split_at(b_len);
+            a = a_rest;
+            b = b_rest;
+            let at = an.trim_start_matches('0');
+            let bt = bn.trim_start_matches('0');
+            let num_ord = at
+                .len()
+                .cmp(&bt.len())
+                .then_with(|| at.cmp(bt))
+                .then_with(|| an.len().cmp(&bn.len()));
+            if num_ord != Ordering::Equal {
+                return num_ord;
             }
-            (Some(ac), Some(bc)) => {
-                ai.next();
-                bi.next();
-                let ord = ac.to_lowercase().cmp(bc.to_lowercase());
-                if ord != Ordering::Equal {
-                    return ord;
-                }
+            continue;
+        }
+        if ab.is_ascii() && bb.is_ascii() {
+            let ord = ab.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+            if ord != Ordering::Equal {
+                return ord;
             }
+            a = &a[1..];
+            b = &b[1..];
+            continue;
+        }
+        let mut acs = a.chars();
+        let mut bcs = b.chars();
+        let (Some(ac), Some(bc)) = (acs.next(), bcs.next()) else {
+            return a.len().cmp(&b.len());
+        };
+        a = acs.as_str();
+        b = bcs.as_str();
+        let ord = ac.to_lowercase().cmp(bc.to_lowercase());
+        if ord != Ordering::Equal {
+            return ord;
         }
     }
 }
 
 #[must_use]
-pub fn type_label(row: &BrowserRow) -> String {
-    match row.kind {
+pub fn type_label_for(kind: RowKind, name: &str) -> String {
+    match kind {
         RowKind::Folder => "Folder".to_owned(),
         RowKind::Link => "Link".to_owned(),
         RowKind::Archive(fmt) => format!("{} archive", fmt.extension().to_ascii_uppercase()),
-        RowKind::File => match row.name.rsplit_once('.') {
+        RowKind::File => match name.rsplit_once('.') {
             Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => {
                 match ext.to_ascii_lowercase().as_str() {
                     "txt" => "Text file".to_owned(),
@@ -163,8 +181,7 @@ pub fn format_timestamp(unix_secs: Option<i64>) -> String {
     let Ok(utc) = OffsetDateTime::from_unix_timestamp(secs) else {
         return String::new();
     };
-    let offset = UtcOffset::local_offset_at(utc).unwrap_or(UtcOffset::UTC);
-    let dt = utc.to_offset(offset);
+    let dt = utc.to_offset(cached_local_offset());
     format!(
         "{:04}-{:02}-{:02} {:02}:{:02}",
         dt.year(),

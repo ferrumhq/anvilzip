@@ -242,3 +242,89 @@ fn archive_tree_aggregates_folder_sizes_and_sorts_folders_above_files() {
         vec!["empty", "small", "big", "huge_file.bin"]
     );
 }
+
+#[test]
+fn browser_row_precomputes_display_fields_and_set_size_keeps_text_synced() {
+    let entries = vec![
+        sample_file("report.pdf", 2048, 1024, Some(1_700_000_000), false),
+        sample_dir("docs", Some(1_700_000_000)),
+    ];
+    let tree = ArchiveTree::from_entries(&entries);
+    let rows = tree.rows_in_dir(&[]);
+
+    let file = rows
+        .iter()
+        .find(|r| r.name == "report.pdf")
+        .expect("report.pdf");
+    assert_eq!(file.size_text, format_size(2048));
+    assert_eq!(file.packed_text, format_size(1024));
+    assert_eq!(file.modified_text, format_timestamp(Some(1_700_000_000)));
+    assert_eq!(file.type_text, "PDF document");
+    assert_eq!(file.icon_key, IconKey::Extension("pdf".to_owned()));
+
+    let dir = rows.iter().find(|r| r.name == "docs").expect("docs");
+    assert_eq!(dir.type_text, "Folder");
+    assert_eq!(dir.icon_key, IconKey::Folder);
+
+    let tmp = TempDir::new().expect("temp dir");
+    fs::create_dir(tmp.path().join("folder")).expect("mkdir");
+    let mut local_rows = read_local_dir(tmp.path()).expect("read dir");
+    let local_dir = local_rows
+        .iter_mut()
+        .find(|r| r.name == "folder")
+        .expect("folder");
+    assert!(!local_dir.size_known);
+    assert_eq!(local_dir.size_text, "");
+
+    local_dir.set_size(4096);
+    assert!(local_dir.size_known);
+    assert_eq!(local_dir.size, 4096);
+    assert_eq!(local_dir.size_text, format_size(4096));
+}
+
+#[test]
+fn natural_cmp_handles_leading_zeros_case_and_unicode() {
+    use std::cmp::Ordering;
+
+    assert_eq!(
+        format::natural_cmp("item2.txt", "item10.txt"),
+        Ordering::Less
+    );
+    assert_eq!(
+        format::natural_cmp("Item2.txt", "item2.txt"),
+        Ordering::Equal
+    );
+    assert_eq!(format::natural_cmp("a1", "a01"), Ordering::Less);
+    assert_eq!(format::natural_cmp("a002", "a02"), Ordering::Greater);
+    assert_eq!(format::natural_cmp("000", "0"), Ordering::Greater);
+    assert_eq!(format::natural_cmp("Äpfel2", "äpfel10"), Ordering::Less);
+    assert_eq!(format::natural_cmp("ФАЙЛ2", "файл10"), Ordering::Less);
+    assert_eq!(format::natural_cmp("a", "ab"), Ordering::Less);
+}
+
+#[test]
+fn read_local_dir_with_hidden_filters_dotfiles_and_sorts_by_type() {
+    let tmp = TempDir::new().expect("temp dir");
+    fs::write(tmp.path().join(".hidden"), b"secret").expect("write dotfile");
+    fs::write(tmp.path().join("alpha.txt"), b"text").expect("write txt");
+    fs::write(tmp.path().join("beta.rs"), b"fn main() {}").expect("write rs");
+    fs::create_dir(tmp.path().join("sub")).expect("mkdir");
+
+    let visible_only = read_local_dir_with_hidden(tmp.path(), false).expect("read visible");
+    assert!(visible_only.iter().all(|r| r.name != ".hidden"));
+    assert_eq!(visible_only.len(), 3);
+
+    let mut all_rows = read_local_dir_with_hidden(tmp.path(), true).expect("read all");
+    assert!(all_rows.iter().any(|r| r.name == ".hidden"));
+    assert_eq!(all_rows.len(), 4);
+
+    sort_rows(
+        &mut all_rows,
+        SortSpec {
+            key: SortKey::Type,
+            asc: true,
+        },
+    );
+    let types: Vec<&str> = all_rows.iter().map(|r| r.type_text.as_str()).collect();
+    assert_eq!(types, vec!["Folder", "File", "Rust source", "Text file"]);
+}
