@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=AnvilZip
+GenericName=Archive Manager
+Comment=Security-first archive manager for ZIP, 7Z, TAR.ZST, TAR.GZ, TAR.XZ, and RAR
+Exec=anvilzip %F
+Icon=anvilzip
+Terminal=false
+Categories=Utility;Archiving;Compression;
+MimeType=application/zip;application/x-7z-compressed;application/zstd;application/x-zstd-compressed-tar;application/gzip;application/x-compressed-tar;application/x-xz;application/x-xz-compressed-tar;application/vnd.rar;
+StartupWMClass=anvilzip
