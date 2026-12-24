@@ -1,17 +1,20 @@
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::fs::{self, OpenOptions};
+use std::io;
 use std::path::{Path, PathBuf};
 
-use anvilzip_types::{
-    AnvilZipError, EntryKind, EntryMetadata, QuotaKind, Result, SafeRelativePath,
-};
+use anvilzip_types::{AnvilZipError, EntryKind, EntryMetadata, QuotaKind, Result};
 use serde::{Deserialize, Serialize};
-use tracing::warn;
 
 use crate::fs_guard::{ensure_parent_dirs, resolve_within_root};
-use crate::motw::{MotwTag, propagate_motw, read_motw};
-use crate::quota::{QuotaConfig, QuotaWriter, extract_anvilzip_error};
+use crate::motw::{MotwTag, read_motw};
+use crate::quota::{QuotaConfig, QuotaWriter};
+
+#[path = "guarded_file.rs"]
+mod guarded_file;
+
+pub use guarded_file::GuardedFile;
+use guarded_file::GuardedWriter;
 
 const GIB: u64 = 1024 * 1024 * 1024;
 const MIB: u64 = 1024 * 1024;
@@ -19,7 +22,6 @@ const GLOBAL_RATIO_MIN_BYTES: u64 = 16 * MIB;
 const MIN_ADAPTIVE_RESERVE_BYTES: u64 = 256 * MIB;
 const MAX_ADAPTIVE_RESERVE_BYTES: u64 = 4 * GIB;
 const DISK_SPACE_CHECK_STRIDE_BYTES: u64 = 16 * MIB;
-const PROGRESS_WRITE_STRIDE_BYTES: u64 = 256 * 1024;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ProgressSnapshot {
@@ -136,14 +138,14 @@ impl ExtractionPolicy {
 /// and Mark-of-the-Web propagation across a single extraction session.
 pub struct GuardContext {
     canonical_root: PathBuf,
-    policy: ExtractionPolicy,
+    pub(super) policy: ExtractionPolicy,
     entries_seen: u64,
-    files_extracted: u64,
+    pub(super) files_extracted: u64,
     dirs_created: u64,
-    total_bytes_written: u64,
-    total_bytes_processed: u64,
+    pub(super) total_bytes_written: u64,
+    pub(super) total_bytes_processed: u64,
     archive_bytes: Option<u64>,
-    source_motw: Option<MotwTag>,
+    pub(super) source_motw: Option<MotwTag>,
     progress_cb: Option<ProgressCallback>,
     free_space: Option<FreeSpaceGuard>,
 }
@@ -269,7 +271,7 @@ impl GuardContext {
         self
     }
 
-    fn notify_progress(&mut self, in_flight_bytes: u64) {
+    pub(super) fn notify_progress(&mut self, in_flight_bytes: u64) {
         if let Some(cb) = self.progress_cb.as_mut() {
             cb(ProgressSnapshot {
                 files_extracted: self.files_extracted,
@@ -309,7 +311,11 @@ impl GuardContext {
         self.archive_bytes
     }
 
-    fn check_free_space(&mut self, newly_written: u64, force_initial: bool) -> Result<()> {
+    pub(super) fn check_free_space(
+        &mut self,
+        newly_written: u64,
+        force_initial: bool,
+    ) -> Result<()> {
         let Some(guard) = self.free_space.as_mut() else {
             return Ok(());
         };
@@ -481,132 +487,5 @@ impl GuardContext {
             skipped,
             committed: false,
         })
-    }
-}
-
-enum GuardedWriter {
-    File(File),
-    Sink(io::Sink),
-}
-
-impl Write for GuardedWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        match self {
-            Self::File(file) => file.write(buf),
-            Self::Sink(sink) => sink.write(buf),
-        }
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        match self {
-            Self::File(file) => file.flush(),
-            Self::Sink(sink) => sink.flush(),
-        }
-    }
-}
-
-/// Quota-checked output file handle. Removes the partial file on drop unless
-/// [`GuardedFile::finish`] completes successfully or the entry was skipped.
-pub struct GuardedFile<'a> {
-    ctx: &'a mut GuardContext,
-    entry_path: SafeRelativePath,
-    dest_path: PathBuf,
-    writer: Option<QuotaWriter<GuardedWriter>>,
-    last_reported_bytes: u64,
-    skipped: bool,
-    committed: bool,
-}
-
-impl GuardedFile<'_> {
-    #[must_use]
-    pub fn path(&self) -> &Path {
-        &self.dest_path
-    }
-
-    /// Flushes the file, closes the handle, records bytes written against the session
-    /// quota, and propagates Mark-of-the-Web metadata if present.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AnvilZipError::QuotaExceeded`], [`AnvilZipError::MotwPropagationFailed`],
-    /// or [`AnvilZipError::Io`].
-    pub fn finish(mut self) -> Result<u64> {
-        let written = if let Some(mut writer) = self.writer.take() {
-            writer.flush().map_err(extract_anvilzip_error)?;
-            let bytes = writer.bytes_written();
-            drop(writer);
-            bytes
-        } else {
-            0
-        };
-
-        self.ctx.total_bytes_processed = self.ctx.total_bytes_processed.saturating_add(written);
-        if self.skipped {
-            self.committed = true;
-            return Ok(0);
-        }
-
-        if self.ctx.policy.propagate_motw
-            && let Some(motw) = self.ctx.source_motw.clone()
-        {
-            propagate_motw(&self.dest_path, &motw, &self.entry_path)?;
-        }
-
-        self.ctx.total_bytes_written = self.ctx.total_bytes_written.saturating_add(written);
-        self.ctx.files_extracted = self.ctx.files_extracted.saturating_add(1);
-        self.committed = true;
-        self.ctx.notify_progress(0);
-        Ok(written)
-    }
-}
-
-impl Write for GuardedFile<'_> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let written = match self.writer.as_mut() {
-            Some(writer) => writer.write(buf)?,
-            None => {
-                return Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "guarded file already finalized",
-                ));
-            }
-        };
-        if !self.skipped {
-            self.ctx
-                .check_free_space(written as u64, false)
-                .map_err(io::Error::other)?;
-            if let Some(writer) = self.writer.as_ref() {
-                let current = writer.bytes_written();
-                if current.saturating_sub(self.last_reported_bytes) >= PROGRESS_WRITE_STRIDE_BYTES {
-                    self.last_reported_bytes = current;
-                    self.ctx.notify_progress(current);
-                }
-            }
-        }
-        Ok(written)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        match self.writer.as_mut() {
-            Some(writer) => writer.flush(),
-            None => Ok(()),
-        }
-    }
-}
-
-impl Drop for GuardedFile<'_> {
-    fn drop(&mut self) {
-        if !self.committed && !self.skipped {
-            drop(self.writer.take());
-            if let Err(err) = fs::remove_file(&self.dest_path)
-                && err.kind() != io::ErrorKind::NotFound
-            {
-                warn!(
-                    path = %self.dest_path.display(),
-                    error = %err,
-                    "failed to remove uncommitted guarded file"
-                );
-            }
-        }
     }
 }
