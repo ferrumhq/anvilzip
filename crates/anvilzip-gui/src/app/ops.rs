@@ -55,6 +55,28 @@ impl AnvilZipApp {
         }
     }
 
+    pub(super) fn can_extract_current(&self) -> bool {
+        if self.open_archive.is_some() {
+            if self.selected.is_empty() {
+                return true;
+            }
+            return self
+                .visible_rows
+                .iter()
+                .any(|r| self.selected.contains(&r.key));
+        }
+        if self.location.is_in_archive() || self.selected.len() != 1 {
+            return false;
+        }
+        let Some(key) = self.selected.iter().next() else {
+            return false;
+        };
+        self.visible_rows
+            .iter()
+            .find(|r| &r.key == key)
+            .is_some_and(|r| matches!(r.kind, crate::fs_model::RowKind::Archive(_)))
+    }
+
     pub(super) fn resolve_extract_target(&self) -> Option<ExtractTarget> {
         if let Some(oa) = &self.open_archive {
             if self.selected.is_empty() {

@@ -97,7 +97,7 @@ impl Default for GuiSettings {
             compact_rows: false,
             scroll_speed: 3,
             show_hidden_files: true,
-            auto_folder_sizes: true,
+            auto_folder_sizes: false,
             confirm_delete: true,
             delete_to_trash: true,
             default_archive_format: DefaultArchiveFormat::Zip,
@@ -138,7 +138,8 @@ impl GuiSettings {
             }
         };
 
-        match serde_json::from_str(&raw) {
+        let json = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
+        match serde_json::from_str(json) {
             Ok(settings) => settings,
             Err(err) => {
                 warn!(path = %path.display(), error = %err, "failed to parse GUI settings; using defaults");
@@ -209,5 +210,12 @@ mod tests {
 
         fs::write(&path, "{not valid json").expect("write invalid json");
         assert_eq!(GuiSettings::load_from(&path), GuiSettings::default());
+
+        let with_bom = format!(
+            "\u{FEFF}{}",
+            serde_json::to_string_pretty(&custom).expect("serialize custom")
+        );
+        fs::write(&path, with_bom).expect("write bom json");
+        assert_eq!(GuiSettings::load_from(&path), custom);
     }
 }

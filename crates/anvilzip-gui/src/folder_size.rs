@@ -13,6 +13,8 @@ use tracing::warn;
 
 const REPAINT_COALESCE_MS: u64 = 180;
 const FOLDER_SIZE_CACHE_CAPACITY: usize = 2048;
+const FOLDER_SIZE_WORKERS: usize = 2;
+const MAX_AUTO_SCAN_WORKERS: usize = 1;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FolderSizeStats {
@@ -190,6 +192,7 @@ struct EngineQueue {
     active_tasks: Vec<Arc<FolderScanTask>>,
     priority_stack: VecDeque<WorkItem>,
     auto_stack: Vec<WorkItem>,
+    active_auto_workers: usize,
     completed: Vec<(u64, PathBuf, FolderSizeStats)>,
     shutdown: bool,
 }
@@ -240,7 +243,7 @@ pub struct FolderSizeEngine {
 impl FolderSizeEngine {
     #[must_use]
     pub fn new(ctx: Context) -> Self {
-        let thread_count = thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 8));
+        let thread_count = FOLDER_SIZE_WORKERS;
         let shared = Arc::new(EngineShared {
             queue: Mutex::new(EngineQueue::default()),
             cvar: Condvar::new(),
@@ -353,107 +356,126 @@ fn worker_loop(shared: &EngineShared) {
     let mut local_subdirs: Vec<PathBuf> = Vec::new();
 
     loop {
-        let item = {
+        let (item, is_auto) = {
             let mut queue = lock_unpoisoned(&shared.queue);
             loop {
                 if queue.shutdown {
                     return;
                 }
                 if let Some(item) = queue.priority_stack.pop_front() {
-                    break item;
+                    break (item, false);
                 }
-                if let Some(item) = queue.auto_stack.pop() {
-                    break item;
+                if queue.active_auto_workers < MAX_AUTO_SCAN_WORKERS
+                    && let Some(item) = queue.auto_stack.pop()
+                {
+                    queue.active_auto_workers += 1;
+                    break (item, true);
                 }
                 queue = wait_unpoisoned(&shared.cvar, queue);
             }
         };
 
-        if item.task.cancel.load(Ordering::Relaxed) {
-            item.task.pending_dirs.fetch_sub(1, Ordering::AcqRel);
-            continue;
-        }
+        process_work_item(shared, &item, &mut local_subdirs);
 
-        local_subdirs.clear();
-        let should_scan = if item.is_root {
-            match is_unfollowed_dir_entry(&item.dir) {
-                Ok(unfollowed) => !unfollowed,
-                Err(err) => {
-                    warn!(path = %item.dir.display(), error = %err, "failed to inspect directory metadata");
-                    false
+        if is_auto {
+            release_auto_slot(shared);
+        }
+    }
+}
+
+fn process_work_item(shared: &EngineShared, item: &WorkItem, local_subdirs: &mut Vec<PathBuf>) {
+    if item.task.cancel.load(Ordering::Relaxed) {
+        item.task.pending_dirs.fetch_sub(1, Ordering::AcqRel);
+        return;
+    }
+
+    local_subdirs.clear();
+    let should_scan = if item.is_root {
+        match is_unfollowed_dir_entry(&item.dir) {
+            Ok(unfollowed) => !unfollowed,
+            Err(err) => {
+                warn!(path = %item.dir.display(), error = %err, "failed to inspect directory metadata");
+                false
+            }
+        }
+    } else {
+        true
+    };
+
+    if should_scan {
+        match scan_dir_immediate(&item.dir, local_subdirs) {
+            Ok((bytes, files, dirs)) => {
+                if bytes > 0 || files > 0 || dirs > 0 {
+                    item.task.add(bytes, files, dirs);
+                    shared.maybe_request_repaint();
                 }
             }
-        } else {
-            true
+            Err(err) => {
+                warn!(path = %item.dir.display(), error = %err, "skipped unreadable directory during size scan");
+            }
+        }
+    }
+
+    if !local_subdirs.is_empty() && !item.task.cancel.load(Ordering::Relaxed) {
+        let added = local_subdirs.len();
+        item.task.pending_dirs.fetch_add(added, Ordering::AcqRel);
+        let pushed = {
+            let mut queue = lock_unpoisoned(&shared.queue);
+            if queue.shutdown || item.task.cancel.load(Ordering::Relaxed) {
+                item.task.pending_dirs.fetch_sub(added, Ordering::AcqRel);
+                0
+            } else {
+                for subdir in local_subdirs.drain(..) {
+                    let work = WorkItem {
+                        task: Arc::clone(&item.task),
+                        dir: subdir,
+                        is_root: false,
+                    };
+                    if item.task.priority {
+                        queue.priority_stack.push_front(work);
+                    } else {
+                        queue.auto_stack.push(work);
+                    }
+                }
+                added
+            }
         };
-
-        if should_scan {
-            match scan_dir_immediate(&item.dir, &mut local_subdirs) {
-                Ok((bytes, files, dirs)) => {
-                    if bytes > 0 || files > 0 || dirs > 0 {
-                        item.task.add(bytes, files, dirs);
-                        shared.maybe_request_repaint();
-                    }
-                }
-                Err(err) => {
-                    warn!(path = %item.dir.display(), error = %err, "skipped unreadable directory during size scan");
-                }
-            }
+        if item.task.priority && pushed > 1 {
+            shared.cvar.notify_all();
+        } else if item.task.priority && pushed >= 1 {
+            shared.cvar.notify_one();
         }
+    }
 
-        if !local_subdirs.is_empty() && !item.task.cancel.load(Ordering::Relaxed) {
-            let added = local_subdirs.len();
-            item.task.pending_dirs.fetch_add(added, Ordering::AcqRel);
-            let pushed = {
-                let mut queue = lock_unpoisoned(&shared.queue);
-                if queue.shutdown || item.task.cancel.load(Ordering::Relaxed) {
-                    item.task.pending_dirs.fetch_sub(added, Ordering::AcqRel);
-                    0
-                } else {
-                    for subdir in local_subdirs.drain(..) {
-                        let work = WorkItem {
-                            task: Arc::clone(&item.task),
-                            dir: subdir,
-                            is_root: false,
-                        };
-                        if item.task.priority {
-                            queue.priority_stack.push_front(work);
-                        } else {
-                            queue.auto_stack.push(work);
-                        }
-                    }
-                    added
+    if item.task.pending_dirs.fetch_sub(1, Ordering::AcqRel) == 1
+        && !item.task.cancel.load(Ordering::Acquire)
+    {
+        let stats = item.task.snapshot();
+        let completed = {
+            let mut queue = lock_unpoisoned(&shared.queue);
+            if !queue.shutdown && !item.task.cancel.load(Ordering::Acquire) {
+                item.task.done.store(true, Ordering::Release);
+                if item.task.epoch == queue.epoch {
+                    queue
+                        .completed
+                        .push((item.task.epoch, item.task.root.clone(), stats));
                 }
-            };
-            if pushed > 1 {
-                shared.cvar.notify_all();
-            } else if pushed == 1 {
-                shared.cvar.notify_one();
+                true
+            } else {
+                false
             }
+        };
+        if completed {
+            shared.force_request_repaint();
         }
+    }
+}
 
-        if item.task.pending_dirs.fetch_sub(1, Ordering::AcqRel) == 1
-            && !item.task.cancel.load(Ordering::Acquire)
-        {
-            let stats = item.task.snapshot();
-            let completed = {
-                let mut queue = lock_unpoisoned(&shared.queue);
-                if !queue.shutdown && !item.task.cancel.load(Ordering::Acquire) {
-                    item.task.done.store(true, Ordering::Release);
-                    if item.task.epoch == queue.epoch {
-                        queue
-                            .completed
-                            .push((item.task.epoch, item.task.root.clone(), stats));
-                    }
-                    true
-                } else {
-                    false
-                }
-            };
-            if completed {
-                shared.force_request_repaint();
-            }
-        }
+fn release_auto_slot(shared: &EngineShared) {
+    let mut queue = lock_unpoisoned(&shared.queue);
+    queue.active_auto_workers = queue.active_auto_workers.saturating_sub(1);
+    if !queue.auto_stack.is_empty() && queue.active_auto_workers < MAX_AUTO_SCAN_WORKERS {
+        shared.cvar.notify_one();
     }
 }
 

@@ -227,7 +227,7 @@ impl AnvilZipApp {
     fn show_top_chrome(&mut self, ui: &mut egui::Ui, ctx: &Context, theme: &Theme) {
         let busy = self.is_busy();
         let can_add = !busy && !self.location.is_in_archive();
-        let can_extract = !busy && self.resolve_extract_target().is_some();
+        let can_extract = !busy && self.can_extract_current();
         let can_view = self.can_view_selected();
         let accent = if busy {
             None

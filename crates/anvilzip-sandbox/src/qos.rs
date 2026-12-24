@@ -83,9 +83,9 @@ mod windows_impl {
         WIN32_FIND_DATAW,
     };
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, SetThreadInformation, SetThreadPriority,
+        GetCurrentThread, SetThreadInformation, SetThreadPriority, SetThreadPriorityBoost,
         THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED,
-        THREAD_POWER_THROTTLING_STATE, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST,
+        THREAD_POWER_THROTTLING_STATE, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_IDLE,
         ThreadPowerThrottling,
     };
 
@@ -104,11 +104,19 @@ mod windows_impl {
 
     pub(super) fn enter_eco_background_qos() {
         // SAFETY: `GetCurrentThread` returns the current thread pseudo-handle;
-        // avoid `THREAD_MODE_BACKGROUND_BEGIN` to prevent heap lock priority inversion.
-        if unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST) } == 0 {
+        // avoid `THREAD_MODE_BACKGROUND_BEGIN` to prevent heap lock priority inversion,
+        // and disable dynamic I/O boost so background metadata scans never preempt GUI/DWM.
+        if unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE) } == 0 {
             warn!(
                 error = %io::Error::last_os_error(),
-                "SetThreadPriority(THREAD_PRIORITY_LOWEST) failed"
+                "SetThreadPriority(THREAD_PRIORITY_IDLE) failed"
+            );
+        }
+        // SAFETY: `GetCurrentThread` is valid; `1` disables dynamic priority boosts on this thread.
+        if unsafe { SetThreadPriorityBoost(GetCurrentThread(), 1) } == 0 {
+            debug!(
+                error = %io::Error::last_os_error(),
+                "SetThreadPriorityBoost(disable) failed"
             );
         }
 
