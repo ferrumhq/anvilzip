@@ -2,6 +2,7 @@ pub mod broker;
 pub mod cancel;
 pub mod ipc;
 pub mod platform;
+pub mod qos;
 pub mod secure_temp;
 pub mod worker;
 

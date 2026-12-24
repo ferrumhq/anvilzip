@@ -11,7 +11,10 @@ use anvilzip_types::{AnvilZipError, ArchiveFormat, CompressionMethod};
 use tempfile::TempDir;
 use zeroize::Zeroizing;
 
-use super::{PackJobSpec, SevenZMode, ZipMode, run_pack_job, run_pack_job_with_verifier};
+use super::{
+    PackJobSpec, SevenZMode, ZipMode, default_pack_threads, run_pack_job,
+    run_pack_job_with_verifier,
+};
 
 fn sample_dir() -> (TempDir, PathBuf) {
     let dir = TempDir::new().expect("temp dir");
@@ -195,4 +198,10 @@ fn test_after_creation_verifies_archive_and_marks_outcome() {
 
     assert!(outcome.tested);
     assert_eq!(verified_path, Some((out, ArchiveFormat::Zip, None)));
+}
+
+#[test]
+fn default_pack_threads_uses_full_available_parallelism() {
+    let expected = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    assert_eq!(default_pack_threads(), expected);
 }

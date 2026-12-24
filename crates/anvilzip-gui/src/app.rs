@@ -1,6 +1,7 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::UNIX_EPOCH;
 
 use anvilzip_sandbox::SecureTempDir;
 use anvilzip_types::ArchiveFormat;
@@ -13,7 +14,9 @@ use crate::dialogs::{
     AddDialogState, DeleteConfirmState, ExtractDialogState, InfoDialogState, NewFolderDialogState,
     PasswordDialogState, SettingsDialogState, ViewerState,
 };
-use crate::folder_size::{FolderSizePoll, FolderSizeStats, PendingFolderSize};
+use crate::folder_size::{
+    FolderSizeCache, FolderSizeEngine, FolderSizeHandle, FolderSizePoll, FolderSizeStats,
+};
 use crate::fs_model::{
     ArchiveTree, BrowserRow, Location, RowKind, SortKey, SortSpec, detect_openable_archive,
     filter_local_rows, read_local_dir_with_hidden, resolve_address_input, sort_rows,
@@ -25,8 +28,6 @@ use crate::system_icons::SystemIconCache;
 use crate::theme::{SystemThemeObserver, Theme};
 use crate::ui::table::InlineRenameState;
 use crate::ui::table_marquee::TableMarqueeState;
-
-const MAX_CONCURRENT_FOLDER_SCANS: usize = 1;
 
 struct OpenArchive {
     archive_path: PathBuf,
@@ -44,9 +45,9 @@ pub struct AnvilZipApp {
     history: Vec<Location>,
     history_index: usize,
     local_rows: Vec<BrowserRow>,
-    folder_size_cache: HashMap<PathBuf, FolderSizeStats>,
-    folder_size_jobs: HashMap<PathBuf, PendingFolderSize>,
-    folder_size_queue: VecDeque<PathBuf>,
+    folder_size_engine: FolderSizeEngine,
+    folder_size_cache: FolderSizeCache,
+    folder_size_jobs: HashMap<PathBuf, FolderSizeHandle>,
     open_archive: Option<OpenArchive>,
     archive_list_cache: ArchiveListCache,
     visible_rows: Vec<BrowserRow>,
@@ -98,9 +99,9 @@ impl AnvilZipApp {
             history: vec![Location::LocalDir(fallback_dir.clone())],
             history_index: 0,
             local_rows: Vec::new(),
-            folder_size_cache: HashMap::new(),
+            folder_size_engine: FolderSizeEngine::new(cc.egui_ctx.clone()),
+            folder_size_cache: FolderSizeCache::default(),
             folder_size_jobs: HashMap::new(),
-            folder_size_queue: VecDeque::new(),
             open_archive: None,
             archive_list_cache: ArchiveListCache::default(),
             visible_rows: Vec::new(),
@@ -281,7 +282,6 @@ impl AnvilZipApp {
     ) {
         self.cancel_pending_list();
         self.cancel_folder_size_jobs();
-        self.folder_size_cache.clear();
         self.inline_rename = None;
         self.table_marquee.reset();
         // Leaving any open archive drops and zeroizes its session password immediately.
@@ -293,7 +293,18 @@ impl AnvilZipApp {
         self.path_input = self.location.display_path();
 
         match read_local_dir_with_hidden(dir, self.settings.show_hidden_files) {
-            Ok(rows) => {
+            Ok(mut rows) => {
+                for row in &mut rows {
+                    if matches!(row.kind, RowKind::Folder)
+                        && let Some(path) = row.local_path.as_deref()
+                        && let Some(stats) = self
+                            .folder_size_cache
+                            .get_fresh(path, row.modified_unix_secs)
+                    {
+                        row.size = stats.bytes;
+                        row.size_known = true;
+                    }
+                }
                 self.local_rows = rows;
                 self.banner_error = None;
             }
@@ -417,60 +428,49 @@ impl AnvilZipApp {
     }
 
     pub(super) fn cancel_folder_size_jobs(&mut self) {
-        for job in self.folder_size_jobs.values() {
-            job.cancel();
-        }
+        self.folder_size_engine.cancel_epoch();
         self.folder_size_jobs.clear();
-        self.folder_size_queue.clear();
     }
 
-    pub(super) fn enqueue_all_local_folder_sizes(&mut self, ctx: &Context) {
+    pub(super) fn enqueue_all_local_folder_sizes(&mut self, _ctx: &Context) {
         if self.location.is_in_archive() {
             return;
         }
-        for row in &self.visible_rows {
-            if matches!(row.kind, RowKind::Folder)
-                && let Some(path) = &row.local_path
-                && !self.folder_size_cache.contains_key(path)
-                && !self.folder_size_jobs.contains_key(path)
-                && !self.folder_size_queue.contains(path)
-            {
-                self.folder_size_queue.push_back(path.clone());
-            }
-        }
-        self.drain_folder_size_queue(ctx);
-    }
-
-    fn drain_folder_size_queue(&mut self, ctx: &Context) {
-        while self.folder_size_jobs.len() < MAX_CONCURRENT_FOLDER_SCANS {
-            let Some(next) = self.folder_size_queue.pop_front() else {
-                break;
-            };
-            if !self.folder_size_cache.contains_key(&next)
-                && !self.folder_size_jobs.contains_key(&next)
-            {
-                let job = PendingFolderSize::spawn(next.clone(), ctx);
-                self.folder_size_jobs.insert(next, job);
+        // Push in reverse visual order so LIFO auto_stack scans top rows first.
+        let paths: Vec<PathBuf> = self
+            .visible_rows
+            .iter()
+            .rev()
+            .filter(|row| matches!(row.kind, RowKind::Folder) && !row.size_known)
+            .filter_map(|row| row.local_path.clone())
+            .collect();
+        for path in paths {
+            if !self.folder_size_jobs.contains_key(&path) {
+                let handle = self.folder_size_engine.enqueue_auto(path.clone());
+                self.folder_size_jobs.insert(path, handle);
             }
         }
     }
 
-    pub(super) fn request_folder_size(&mut self, path: PathBuf, ctx: &Context) {
-        if self.location.is_in_archive()
-            || self.folder_size_cache.contains_key(&path)
-            || self.folder_size_jobs.contains_key(&path)
+    pub(super) fn request_folder_size(&mut self, path: PathBuf, _ctx: &Context) {
+        if self.location.is_in_archive() {
+            return;
+        }
+        if self
+            .local_rows
+            .iter()
+            .any(|r| r.local_path.as_deref() == Some(path.as_path()) && r.size_known)
         {
             return;
         }
-        if let Some(pos) = self
-            .folder_size_queue
-            .iter()
-            .position(|queued| queued == &path)
-        {
-            self.folder_size_queue.remove(pos);
+        if let Some(existing) = self.folder_size_jobs.get(&path) {
+            if existing.is_priority() {
+                return;
+            }
+            existing.cancel();
         }
-        self.folder_size_queue.push_front(path);
-        self.drain_folder_size_queue(ctx);
+        let handle = self.folder_size_engine.enqueue_priority(path.clone());
+        self.folder_size_jobs.insert(path, handle);
     }
 
     pub(super) fn request_selected_folder_sizes(&mut self, ctx: &Context) {
@@ -489,39 +489,68 @@ impl AnvilZipApp {
     }
 
     pub(super) fn apply_folder_size_stats(&mut self, path: &Path, stats: FolderSizeStats) {
-        self.folder_size_cache.insert(path.to_path_buf(), stats);
-        let mut updated = false;
+        let mut row_modified = None;
+        let mut updated_local = false;
         for row in &mut self.local_rows {
             if row.local_path.as_deref() == Some(path) {
                 row.size = stats.bytes;
                 row.size_known = true;
-                updated = true;
+                row_modified = row.modified_unix_secs;
+                updated_local = true;
             }
         }
-        if updated {
-            self.rebuild_visible_rows();
+        let modified = if updated_local {
+            row_modified
+        } else {
+            dir_modified_unix_secs(path)
+        };
+        self.folder_size_cache
+            .insert(path.to_path_buf(), stats, modified);
+
+        let mut updated_visible = false;
+        for row in &mut self.visible_rows {
+            if row.local_path.as_deref() == Some(path) {
+                row.size = stats.bytes;
+                row.size_known = true;
+                updated_visible = true;
+            }
+        }
+        if (updated_local || updated_visible) && self.sort.key == SortKey::Size {
+            sort_rows(&mut self.visible_rows, self.sort);
         }
     }
 
-    pub(super) fn poll_folder_size_jobs(&mut self, ctx: &Context) {
-        if self.folder_size_jobs.is_empty() && self.folder_size_queue.is_empty() {
-            return;
-        }
-        let mut finished = Vec::new();
-        for (path, job) in &self.folder_size_jobs {
-            match job.poll() {
-                FolderSizePoll::Pending => {}
-                FolderSizePoll::Ready(stats) => finished.push((path.clone(), Some(stats))),
-                FolderSizePoll::Cancelled => finished.push((path.clone(), None)),
-            }
-        }
-        for (path, outcome) in finished {
+    pub(super) fn poll_folder_size_jobs(&mut self, _ctx: &Context) {
+        let completed = self.folder_size_engine.poll_completed();
+        for (path, stats) in completed {
             self.folder_size_jobs.remove(&path);
-            if let Some(stats) = outcome {
-                self.apply_folder_size_stats(&path, stats);
-            }
+            self.apply_folder_size_stats(&path, stats);
         }
-        self.drain_folder_size_queue(ctx);
+        if !self.folder_size_jobs.is_empty() {
+            self.folder_size_jobs
+                .retain(|_, handle| !matches!(handle.poll(), FolderSizePoll::Cancelled));
+        }
+    }
+}
+
+fn dir_modified_unix_secs(path: &Path) -> Option<i64> {
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(err) => {
+            tracing::debug!(path = %path.display(), error = %err, "failed to read folder mtime for size cache");
+            return None;
+        }
+    };
+    let modified = match meta.modified() {
+        Ok(modified) => modified,
+        Err(err) => {
+            tracing::debug!(path = %path.display(), error = %err, "failed to query folder mtime");
+            return None;
+        }
+    };
+    match modified.duration_since(UNIX_EPOCH) {
+        Ok(dur) => i64::try_from(dur.as_secs()).ok(),
+        Err(err) => i64::try_from(err.duration().as_secs()).ok().map(|s| -s),
     }
 }
 
