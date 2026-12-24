@@ -26,7 +26,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::SystemServices::SECURITY_DESCRIPTOR_REVISION;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-use super::appcontainer::AppContainerProfile;
+use super::appcontainer::AppContainerIdentity;
 use super::{OwnedHandle, to_wide_null};
 
 mod dacl;
@@ -80,8 +80,16 @@ fn ensure_executable_ace_with(
 ) -> Result<AceEnsureOutcome> {
     let mut sid_buf = [0u8; SECURITY_MAX_SID_SIZE as usize];
     let sid = all_application_packages_sid(&mut sid_buf)?;
-    let _dacl_lock = NamedDaclLock::acquire()?;
     let mut wide = to_wide_null(executable.as_os_str());
+    // Fast read-only check avoids creating/acquiring the inter-process mutex when the ACE
+    // is already present (e.g. repeated runs or binaries under `Program Files`).
+    {
+        let (old_dacl, _sd_guard) = read_path_dacl(wide.as_ptr())?;
+        if dacl_grants_rights(old_dacl, sid, EXEC_RIGHTS)? {
+            return Ok(AceEnsureOutcome::AlreadyPresent);
+        }
+    }
+    let _dacl_lock = NamedDaclLock::acquire()?;
     let (old_dacl, _sd_guard) = read_path_dacl(wide.as_ptr())?;
     if dacl_grants_rights(old_dacl, sid, EXEC_RIGHTS)? {
         return Ok(AceEnsureOutcome::AlreadyPresent);
@@ -118,25 +126,25 @@ fn all_application_packages_sid(buf: &mut [u8; SECURITY_MAX_SID_SIZE as usize]) 
     Ok(buf.as_mut_ptr().cast())
 }
 
-/// Temporarily grants a worker's ephemeral `AppContainer` SID write/delete access to a
+/// Temporarily grants a worker's `AppContainer` SID write/delete access to a
 /// directory and revokes that SID's ACE automatically when dropped.
 pub struct TempAclGrant {
     path: PathBuf,
-    profile: Rc<AppContainerProfile>,
+    identity: Rc<AppContainerIdentity>,
 }
 
 impl TempAclGrant {
-    pub fn grant_directory(dir: &Path, profile: Rc<AppContainerProfile>) -> Result<Self> {
+    pub fn grant_directory(dir: &Path, identity: Rc<AppContainerIdentity>) -> Result<Self> {
         modify_path_ace(
             dir,
-            profile.as_psid(),
+            identity.as_psid(),
             WRITE_DIR_RIGHTS,
             SUB_CONTAINERS_AND_OBJECTS_INHERIT,
             true,
         )?;
         Ok(Self {
             path: dir.to_path_buf(),
-            profile,
+            identity,
         })
     }
 }
@@ -145,7 +153,7 @@ impl Drop for TempAclGrant {
     fn drop(&mut self) {
         if let Err(err) = modify_path_ace(
             &self.path,
-            self.profile.as_psid(),
+            self.identity.as_psid(),
             0,
             SUB_CONTAINERS_AND_OBJECTS_INHERIT,
             false,

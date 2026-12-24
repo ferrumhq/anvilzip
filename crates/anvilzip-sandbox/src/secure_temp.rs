@@ -11,7 +11,7 @@ use tracing::warn;
 
 mod wipe;
 pub use self::wipe::zeroize_and_remove_file;
-use self::wipe::{create_private_dir, create_private_file, zeroize_dir_files};
+use self::wipe::{create_private_dir, create_private_file, is_reparse_point, zeroize_dir_files};
 
 pub const DEFAULT_HANDOFF_GRACE: Duration = Duration::from_millis(1000);
 pub const DEFAULT_EXCLUSIVE_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -67,10 +67,14 @@ impl ViewerWatchOptions {
 #[derive(Debug)]
 struct SecureTempDirInner {
     path: PathBuf,
+    disarmed: AtomicBool,
 }
 
 impl Drop for SecureTempDirInner {
     fn drop(&mut self) {
+        if self.disarmed.load(Ordering::SeqCst) {
+            return;
+        }
         zeroize_dir_files(&self.path);
         if let Err(err) = fs::remove_dir_all(&self.path)
             && err.kind() != io::ErrorKind::NotFound
@@ -113,7 +117,10 @@ impl SecureTempDir {
             match create_private_dir(&candidate) {
                 Ok(()) => {
                     return Ok(Self {
-                        inner: Arc::new(SecureTempDirInner { path: candidate }),
+                        inner: Arc::new(SecureTempDirInner {
+                            path: candidate,
+                            disarmed: AtomicBool::new(false),
+                        }),
                     });
                 }
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
@@ -155,6 +162,25 @@ impl SecureTempDir {
             dir: Some(Arc::clone(&self.inner)),
         })
     }
+
+    /// Wraps a regular file already extracted inside this directory (for example by a
+    /// sandboxed worker) so it is zeroized and removed on drop or viewer exit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AnvilZipError::RootEscape`] if canonical resolution escapes `self.path()`,
+    /// or [`AnvilZipError::Io`] if `name` does not exist or is not a regular file.
+    pub fn track_existing_file(&self, name: &SafeRelativePath) -> Result<SecureTempFile> {
+        let dest = name.join_onto(&self.inner.path);
+        ensure_regular_file(&dest)?;
+        ensure_within_root(&self.inner.path, &dest)?;
+
+        Ok(SecureTempFile {
+            path: dest,
+            shredded: false,
+            dir: Some(Arc::clone(&self.inner)),
+        })
+    }
 }
 
 /// Tracked temporary file whose on-disk contents are overwritten with zeroes (`zeroize`)
@@ -176,8 +202,66 @@ impl SecureTempFile {
     }
 
     #[must_use]
+    pub fn dir_path(&self) -> Option<&Path> {
+        self.dir.as_deref().map(|d| d.path.as_path())
+    }
+
+    #[must_use]
     pub const fn is_shredded(&self) -> bool {
         self.shredded
+    }
+
+    /// Disarms automatic shredding and directory cleanup so ownership can be handed off
+    /// to another process that has already adopted the file via [`SecureTempFile::adopt_existing`].
+    #[must_use]
+    pub fn disarm_for_handoff(mut self) -> (PathBuf, Option<PathBuf>) {
+        self.shredded = true;
+        let dir_path = self.dir.take().map(|dir| {
+            dir.disarmed.store(true, Ordering::SeqCst);
+            dir.path.clone()
+        });
+        let file_path = std::mem::take(&mut self.path);
+        (file_path, dir_path)
+    }
+
+    /// Adopts an existing regular file (and optional owning secure temp directory) handed off
+    /// from another process so it is zeroized and removed when the returned handle finishes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AnvilZipError::RootEscape`] if `dir_path` is provided and `file_path`
+    /// canonically resolves outside `dir_path`, or [`AnvilZipError::Io`] if `file_path`
+    /// does not exist or is not a regular file (or `dir_path` is not a regular directory).
+    pub fn adopt_existing(file_path: PathBuf, dir_path: Option<PathBuf>) -> Result<Self> {
+        ensure_regular_file(&file_path)?;
+        let dir = match dir_path {
+            Some(dir_path) => {
+                let dir_meta = fs::symlink_metadata(&dir_path)?;
+                if dir_meta.file_type().is_symlink()
+                    || is_reparse_point(&dir_meta)
+                    || !dir_meta.is_dir()
+                {
+                    return Err(AnvilZipError::Io(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "secure temp directory `{}` is not a regular directory",
+                            dir_path.display()
+                        ),
+                    )));
+                }
+                ensure_within_root(&dir_path, &file_path)?;
+                Some(Arc::new(SecureTempDirInner {
+                    path: dir_path,
+                    disarmed: AtomicBool::new(false),
+                }))
+            }
+            None => None,
+        };
+        Ok(Self {
+            path: file_path,
+            shredded: false,
+            dir,
+        })
     }
 
     /// Waits for an external viewer `child` process (and on Windows its entire Job Object
@@ -315,6 +399,32 @@ impl Drop for SecureTempFile {
             );
         }
     }
+}
+
+fn ensure_regular_file(path: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || is_reparse_point(&meta) || !meta.is_file() {
+        return Err(AnvilZipError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "secure temp target `{}` is not a regular file",
+                path.display()
+            ),
+        )));
+    }
+    Ok(())
+}
+
+fn ensure_within_root(root: &Path, path: &Path) -> Result<()> {
+    let canonical_root = fs::canonicalize(root)?;
+    let canonical_path = fs::canonicalize(path)?;
+    if !canonical_path.starts_with(&canonical_root) {
+        return Err(AnvilZipError::RootEscape {
+            root: canonical_root,
+            path: canonical_path,
+        });
+    }
+    Ok(())
 }
 
 fn sleep_interruptible(
