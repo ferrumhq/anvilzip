@@ -7,7 +7,7 @@
 #endif
 
 [Setup]
-AppId={{7B6F8C91-3D4A-4B2E-9F51-6E8A2C1D4B30}}
+AppId={{7B6F8C91-3D4A-4B2E-9F51-6E8A2C1D4B30}
 AppName=AnvilZip
 AppVersion={#AppVersion}
 AppPublisher=FerrumHQ
@@ -19,9 +19,13 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
-UninstallDisplayIcon={app}\anvilzip.exe
+SetupIconFile=..\icons\anvilzip.ico
+WizardSmallImageFile=..\windows\wizard-small.bmp
+UninstallDisplayIcon={app}\anvilzip.exe,0
 ChangesAssociations=yes
 ChangesEnvironment=yes
+CloseApplications=yes
+RestartApplications=no
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
@@ -43,8 +47,8 @@ Source: "..\..\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\AnvilZip"; Filename: "{app}\anvilzip.exe"
-Name: "{autodesktop}\AnvilZip"; Filename: "{app}\anvilzip.exe"; Tasks: desktopicon
+Name: "{group}\AnvilZip"; Filename: "{app}\anvilzip.exe"; IconFilename: "{app}\anvilzip.exe"
+Name: "{autodesktop}\AnvilZip"; Filename: "{app}\anvilzip.exe"; IconFilename: "{app}\anvilzip.exe"; Tasks: desktopicon
 
 [Registry]
 ; ProgID for supported archives
@@ -66,23 +70,23 @@ Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.{#Ext}\shell\AnvilZ
 #endsub
 
 #define Ext "zip"
-#insert RegisterArchiveExt
+#expr RegisterArchiveExt
 #define Ext "7z"
-#insert RegisterArchiveExt
+#expr RegisterArchiveExt
 #define Ext "zst"
-#insert RegisterArchiveExt
+#expr RegisterArchiveExt
 #define Ext "tzst"
-#insert RegisterArchiveExt
+#expr RegisterArchiveExt
 #define Ext "gz"
-#insert RegisterArchiveExt
+#expr RegisterArchiveExt
 #define Ext "tgz"
-#insert RegisterArchiveExt
+#expr RegisterArchiveExt
 #define Ext "xz"
-#insert RegisterArchiveExt
+#expr RegisterArchiveExt
 #define Ext "txz"
-#insert RegisterArchiveExt
+#expr RegisterArchiveExt
 #define Ext "rar"
-#insert RegisterArchiveExt
+#expr RegisterArchiveExt
 
 ; Context menu for all files and folders
 Root: HKA; Subkey: "Software\Classes\*\shell\AnvilZipAdd"; ValueType: string; ValueData: "Add to AnvilZip archive..."; Flags: uninsdeletekey; Tasks: contextmenu
@@ -101,10 +105,38 @@ begin
   Result := RemoveBackslashUnlessRoot(Trim(S));
 end;
 
+function PathContainsDir(const PathValue, NormalizedDir: string): Boolean;
+var
+  Remaining, Segment: string;
+  SepPos: Integer;
+begin
+  Result := False;
+  Remaining := PathValue;
+  while Remaining <> '' do
+  begin
+    SepPos := Pos(';', Remaining);
+    if SepPos > 0 then
+    begin
+      Segment := Copy(Remaining, 1, SepPos - 1);
+      Delete(Remaining, 1, SepPos);
+    end
+    else
+    begin
+      Segment := Remaining;
+      Remaining := '';
+    end;
+
+    if CompareText(NormalizePathSegment(Segment), NormalizedDir) = 0 then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+end;
+
 procedure AddDirToUserPath(const Dir: string);
 var
-  CurrentPath, NormalizedDir, Remaining, Segment, Updated: string;
-  SepPos: Integer;
+  CurrentPath, NormalizedDir, Updated: string;
 begin
   NormalizedDir := NormalizePathSegment(Dir);
   if NormalizedDir = '' then
@@ -113,36 +145,16 @@ begin
   if not RegQueryStringValue(HKEY_CURRENT_USER, EnvKey, 'Path', CurrentPath) then
     CurrentPath := '';
 
-  Remaining := CurrentPath;
-  Updated := '';
-  while Remaining <> '' do
-  begin
-    SepPos := Pos(';', Remaining);
-    if SepPos > 0 then
-    begin
-      Segment := Copy(Remaining, 1, SepPos - 1);
-      Delete(Remaining, 1, SepPos);
-    end
-    else
-    begin
-      Segment := Remaining;
-      Remaining := '';
-    end;
+  if PathContainsDir(CurrentPath, NormalizedDir) then
+    Exit;
 
-    Segment := Trim(Segment);
-    if Segment <> '' then
-    begin
-      if CompareText(NormalizePathSegment(Segment), NormalizedDir) = 0 then
-        Exit;
-      if Updated <> '' then
-        Updated := Updated + ';';
-      Updated := Updated + Segment;
-    end;
-  end;
+  if CurrentPath = '' then
+    Updated := NormalizedDir
+  else if CurrentPath[Length(CurrentPath)] = ';' then
+    Updated := CurrentPath + NormalizedDir + ';'
+  else
+    Updated := CurrentPath + ';' + NormalizedDir;
 
-  if Updated <> '' then
-    Updated := Updated + ';';
-  Updated := Updated + NormalizedDir;
   RegWriteExpandStringValue(HKEY_CURRENT_USER, EnvKey, 'Path', Updated);
 end;
 
@@ -150,7 +162,7 @@ procedure RemoveDirFromUserPath(const Dir: string);
 var
   CurrentPath, NormalizedDir, Remaining, Segment, Updated: string;
   SepPos: Integer;
-  Changed: Boolean;
+  HasTrailingSep, FirstKept, Changed: Boolean;
 begin
   NormalizedDir := NormalizePathSegment(Dir);
   if NormalizedDir = '' then
@@ -159,41 +171,50 @@ begin
   if not RegQueryStringValue(HKEY_CURRENT_USER, EnvKey, 'Path', CurrentPath) then
     Exit;
 
-  Remaining := CurrentPath;
-  Updated := '';
-  Changed := False;
-  while Remaining <> '' do
-  begin
-    SepPos := Pos(';', Remaining);
-    if SepPos > 0 then
-    begin
-      Segment := Copy(Remaining, 1, SepPos - 1);
-      Delete(Remaining, 1, SepPos);
-    end
-    else
-    begin
-      Segment := Remaining;
-      Remaining := '';
-    end;
+  HasTrailingSep := (CurrentPath <> '') and (CurrentPath[Length(CurrentPath)] = ';');
+  if HasTrailingSep then
+    Remaining := Copy(CurrentPath, 1, Length(CurrentPath) - 1)
+  else
+    Remaining := CurrentPath;
 
-    Segment := Trim(Segment);
-    if Segment <> '' then
-    begin
+  Updated := '';
+  FirstKept := True;
+  Changed := False;
+  if Remaining <> '' then
+  begin
+    repeat
+      SepPos := Pos(';', Remaining);
+      if SepPos > 0 then
+      begin
+        Segment := Copy(Remaining, 1, SepPos - 1);
+        Delete(Remaining, 1, SepPos);
+      end
+      else
+      begin
+        Segment := Remaining;
+        Remaining := '';
+      end;
+
       if CompareText(NormalizePathSegment(Segment), NormalizedDir) = 0 then
       begin
         Changed := True;
       end
       else
       begin
-        if Updated <> '' then
+        if not FirstKept then
           Updated := Updated + ';';
         Updated := Updated + Segment;
+        FirstKept := False;
       end;
-    end;
+    until SepPos = 0;
   end;
 
   if Changed then
+  begin
+    if HasTrailingSep and (Updated <> '') then
+      Updated := Updated + ';';
     RegWriteExpandStringValue(HKEY_CURRENT_USER, EnvKey, 'Path', Updated);
+  end;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);

@@ -8,6 +8,10 @@ fi
 
 RAW_VERSION="$1"
 VERSION="${RAW_VERSION#v}"
+if [[ ! "${VERSION}" =~ ^[0-9][0-9A-Za-z.+~-]*$ ]]; then
+  echo "Invalid package version: ${RAW_VERSION}" >&2
+  exit 1
+fi
 RELEASE_DIR="$(cd "$2" && pwd)"
 OUT_DIR="$3"
 mkdir -p "${OUT_DIR}"
@@ -63,7 +67,11 @@ Description: Security-first archive manager written in Rust
  TAR.GZ, TAR.XZ, and read-only RAR archives.
 EOF
 
-dpkg-deb --root-owner-group --build "${DEB_ROOT}" "${OUT_DIR}/anvilzip_${VERSION}_amd64.deb"
+chmod 0644 "${DEB_ROOT}/DEBIAN/control"
+
+DEB_OUT="${OUT_DIR}/anvilzip_${VERSION}_amd64.deb"
+rm -f "${DEB_OUT}"
+dpkg-deb --root-owner-group --build "${DEB_ROOT}" "${DEB_OUT}"
 
 # 2. AppImage (when appimagetool is available)
 if command -v appimagetool >/dev/null 2>&1; then
@@ -91,8 +99,11 @@ exec "${HERE}/usr/bin/anvilzip" "$@"
 EOF
   chmod 0755 "${APPDIR}/AppRun"
 
+  APPIMAGE_OUT="${OUT_DIR}/AnvilZip-${VERSION}-x86_64.AppImage"
+  rm -f "${APPIMAGE_OUT}"
   ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 appimagetool \
-    "${APPDIR}" "${OUT_DIR}/AnvilZip-${VERSION}-x86_64.AppImage"
+    "${APPDIR}" "${APPIMAGE_OUT}"
+  chmod 0755 "${APPIMAGE_OUT}"
 fi
 
 # 3. Portable tarball (.tar.zst)
@@ -106,4 +117,6 @@ install -m 0644 "${ICON_FILE}" "${TAR_STAGE}/anvilzip.svg"
 install -m 0644 "${LICENSE_MIT}" "${TAR_STAGE}/LICENSE-MIT"
 install -m 0644 "${LICENSE_APACHE}" "${TAR_STAGE}/LICENSE-APACHE"
 
-tar -C "${WORK_DIR}" -cf - "${TAR_NAME}" | zstd -T0 -19 -o "${OUT_DIR}/${TAR_NAME}.tar.zst"
+TAR_OUT="${OUT_DIR}/${TAR_NAME}.tar.zst"
+rm -f "${TAR_OUT}"
+tar -C "${WORK_DIR}" --owner=0 --group=0 --numeric-owner -cf - "${TAR_NAME}" | zstd -T0 -19 -f -o "${TAR_OUT}"
