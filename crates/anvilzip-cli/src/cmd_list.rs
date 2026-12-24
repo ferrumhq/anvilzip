@@ -2,6 +2,7 @@ use std::io;
 
 use anvilzip_sandbox::{Broker, CancelHandle, SandboxConfig};
 use anvilzip_types::{AnvilZipError, CompressionMethod, EntryKind, EntryMetadata, Result};
+use zeroize::Zeroizing;
 
 use crate::cli::{ListArgs, detect_format, mib_to_bytes};
 use crate::progress::{format_bytes, install_broker_cancel};
@@ -26,8 +27,12 @@ pub fn run(args: &ListArgs) -> Result<()> {
     let cancel = CancelHandle::new();
     install_broker_cancel(&cancel);
     let broker = Broker::new(config);
-    let entries =
-        broker.list_with_cancel(&args.archive, format, args.password.clone(), Some(&cancel))?;
+    let entries = broker.list_with_cancel(
+        &args.archive,
+        format,
+        args.password.clone().map(Zeroizing::new),
+        Some(&cancel),
+    )?;
 
     if args.json {
         let json = serde_json::to_string_pretty(&entries).map_err(|err| {
