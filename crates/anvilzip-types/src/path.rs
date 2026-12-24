@@ -154,6 +154,14 @@ impl fmt::Display for SafeRelativePath {
     }
 }
 
+impl std::str::FromStr for SafeRelativePath {
+    type Err = PathValidationError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse(value)
+    }
+}
+
 impl TryFrom<&str> for SafeRelativePath {
     type Error = PathValidationError;
 
