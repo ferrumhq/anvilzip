@@ -1,4 +1,3 @@
-use std::io::{self, Seek, SeekFrom, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -61,75 +60,6 @@ pub fn make_extract_spinner(quiet: bool) -> Option<ProgressBar> {
     }
     pb.enable_steady_tick(Duration::from_millis(100));
     Some(pb)
-}
-
-pub struct ProgressCancelWriter<W> {
-    inner: W,
-    cancel: Arc<AtomicBool>,
-    bar: Option<ProgressBar>,
-    max_len: u64,
-    written: u64,
-}
-
-impl<W> ProgressCancelWriter<W> {
-    pub const fn new(
-        inner: W,
-        cancel: Arc<AtomicBool>,
-        bar: Option<ProgressBar>,
-        max_len: u64,
-    ) -> Self {
-        Self {
-            inner,
-            cancel,
-            bar,
-            max_len,
-            written: 0,
-        }
-    }
-
-    pub fn finish_progress(&self) {
-        if let Some(bar) = &self.bar {
-            bar.finish_and_clear();
-        }
-    }
-}
-
-impl<W: Write> Write for ProgressCancelWriter<W> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.cancel.load(Ordering::Relaxed) {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "operation cancelled",
-            ));
-        }
-        let n = self.inner.write(buf)?;
-        self.written = self.written.saturating_add(n as u64);
-        if let Some(bar) = &self.bar {
-            let pos = if self.max_len > 0 {
-                self.written.min(self.max_len)
-            } else {
-                self.written
-            };
-            bar.set_position(pos);
-        }
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        if self.cancel.load(Ordering::Relaxed) {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "operation cancelled",
-            ));
-        }
-        self.inner.flush()
-    }
-}
-
-impl<W: Seek> Seek for ProgressCancelWriter<W> {
-    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        self.inner.seek(pos)
-    }
 }
 
 pub fn format_bytes(bytes: u64) -> String {

@@ -9,7 +9,7 @@ repository.workspace = true
 authors.workspace = true
 
 [[bin]]
-name = "anvilzip"
+name = "anvilzip-cli"
 path = "src/main.rs"
 
 [features]

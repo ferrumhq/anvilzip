@@ -11,7 +11,7 @@ use zip::write::SimpleFileOptions;
 use zip::{AesMode, CompressionMethod as ZipMethod, ZipWriter};
 
 fn anvilzip(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_anvilzip"))
+    Command::new(env!("CARGO_BIN_EXE_anvilzip-cli"))
         .args(args)
         .output()
         .unwrap()
