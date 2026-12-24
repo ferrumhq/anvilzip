@@ -20,15 +20,15 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CREATE_SUSPENDED, CreateProcessW, DeleteProcThreadAttributeList,
-    EXTENDED_STARTUPINFO_PRESENT, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-    PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess,
-    UpdateProcThreadAttribute,
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, CreateProcessAsUserW, CreateProcessW,
+    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, InitializeProcThreadAttributeList,
+    LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, ResumeThread,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
 };
 
 use super::acl::{TempAclGrant, ensure_executable_ace};
-use super::appcontainer::AppContainerProfile;
+use super::appcontainer::AppContainerIdentity;
 use super::job::create_sandbox_job;
 use super::{OwnedHandle, WindowsWorkerHandle, to_wide_null};
 use crate::ipc::{SandboxPolicy, SandboxStatus};
@@ -106,14 +106,14 @@ pub fn spawn_sandboxed_worker(
     args: &[String],
     policy: &SandboxPolicy,
 ) -> Result<SpawnedWorker> {
-    let profile = Rc::new(AppContainerProfile::create_ephemeral()?);
+    let identity = Rc::new(AppContainerIdentity::create_for_worker()?);
     ensure_executable_ace(executable)?;
 
     let mut acl_grants = Vec::with_capacity(policy.write_paths.len());
     for write_dir in &policy.write_paths {
         acl_grants.push(TempAclGrant::grant_directory(
             write_dir,
-            Rc::clone(&profile),
+            Rc::clone(&identity),
         )?);
     }
 
@@ -139,7 +139,7 @@ pub fn spawn_sandboxed_worker(
     let proc_info = launch_suspended_appcontainer(
         executable,
         args,
-        &profile,
+        &identity,
         stdin_read.raw(),
         stdout_write.raw(),
         &handle_list,
@@ -192,7 +192,7 @@ pub fn spawn_sandboxed_worker(
             _job: job,
             process,
             _acl_grants: acl_grants,
-            _profile: profile,
+            _identity: identity,
         },
     })
 }
@@ -200,24 +200,27 @@ pub fn spawn_sandboxed_worker(
 fn launch_suspended_appcontainer(
     executable: &Path,
     args: &[String],
-    ac_profile: &AppContainerProfile,
+    identity: &AppContainerIdentity,
     stdin_read: HANDLE,
     stdout_write: HANDLE,
     handle_list: &[HANDLE],
 ) -> Result<PROCESS_INFORMATION> {
     let mut sec_caps = SECURITY_CAPABILITIES {
-        AppContainerSid: ac_profile.as_psid(),
+        AppContainerSid: identity.as_psid(),
         Capabilities: null_mut(),
         CapabilityCount: 0,
         Reserved: 0,
     };
 
-    let mut attr_list = ProcThreadAttrList::new(2)?;
-    attr_list.update(
-        PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
-        (&raw mut sec_caps).cast(),
-        size_of::<SECURITY_CAPABILITIES>(),
-    )?;
+    let ac_token = identity.token();
+    let mut attr_list = ProcThreadAttrList::new(if ac_token.is_some() { 1 } else { 2 })?;
+    if ac_token.is_none() {
+        attr_list.update(
+            PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
+            (&raw mut sec_caps).cast(),
+            size_of::<SECURITY_CAPABILITIES>(),
+        )?;
+    }
     attr_list.update(
         PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
         handle_list.as_ptr().cast(),
@@ -236,25 +239,45 @@ fn launch_suspended_appcontainer(
     startup.StartupInfo.hStdError = null_mut();
     startup.lpAttributeList = attr_list.as_ptr();
 
-    // SAFETY: `PROCESS_INFORMATION` is initialized by `CreateProcessW`.
+    // SAFETY: `PROCESS_INFORMATION` is initialized by `CreateProcess*W`.
     let mut proc_info: PROCESS_INFORMATION = unsafe { zeroed() };
     let creation_flags = CREATE_SUSPENDED | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT;
 
-    // SAFETY: `app_wide`, `cmd_wide`, `startup`, `attr_list`, `sec_caps`, `ac_sid`, and
-    // `handle_list` all remain live for the duration of `CreateProcessW`.
-    let created = unsafe {
-        CreateProcessW(
-            app_wide.as_ptr(),
-            cmd_wide.as_mut_ptr(),
-            null(),
-            null(),
-            1,
-            creation_flags,
-            null(),
-            null(),
-            &raw const startup.StartupInfo,
-            &raw mut proc_info,
-        )
+    let created = if let Some(token) = ac_token {
+        // SAFETY: `token` is a valid primary AppContainer token; `app_wide`, `cmd_wide`,
+        // `startup`, `attr_list`, and `handle_list` all remain live during the call.
+        unsafe {
+            CreateProcessAsUserW(
+                token,
+                app_wide.as_ptr(),
+                cmd_wide.as_mut_ptr(),
+                null(),
+                null(),
+                1,
+                creation_flags,
+                null(),
+                null(),
+                &raw const startup.StartupInfo,
+                &raw mut proc_info,
+            )
+        }
+    } else {
+        // SAFETY: `app_wide`, `cmd_wide`, `startup`, `attr_list`, `sec_caps`, `identity`, and
+        // `handle_list` all remain live for the duration of `CreateProcessW`.
+        unsafe {
+            CreateProcessW(
+                app_wide.as_ptr(),
+                cmd_wide.as_mut_ptr(),
+                null(),
+                null(),
+                1,
+                creation_flags,
+                null(),
+                null(),
+                &raw const startup.StartupInfo,
+                &raw mut proc_info,
+            )
+        }
     };
     if created == 0 {
         return Err(AnvilZipError::Io(io::Error::last_os_error()));

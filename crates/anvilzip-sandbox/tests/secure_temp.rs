@@ -275,3 +275,83 @@ fn secure_temp_dir_survives_drop_until_all_files_shredded() {
         }
     }
 }
+
+#[test]
+fn track_existing_file_wraps_extracted_file_and_shreds_on_drop() {
+    use std::io::ErrorKind;
+
+    use anvilzip_types::AnvilZipError;
+
+    let sec_dir = SecureTempDir::new().unwrap();
+    let dir_path = sec_dir.path().to_path_buf();
+    let rel = SafeRelativePath::parse("nested/extracted.txt").unwrap();
+    let expected_path = rel.join_onto(&dir_path);
+
+    let missing = sec_dir.track_existing_file(&rel).unwrap_err();
+    assert!(
+        matches!(&missing, AnvilZipError::Io(err) if err.kind() == ErrorKind::NotFound),
+        "expected NotFound for missing file, got {missing:?}"
+    );
+
+    fs::create_dir_all(expected_path.parent().unwrap()).unwrap();
+    let dir_err = sec_dir
+        .track_existing_file(&SafeRelativePath::parse("nested").unwrap())
+        .unwrap_err();
+    assert!(
+        matches!(&dir_err, AnvilZipError::Io(err) if err.kind() == ErrorKind::InvalidInput),
+        "expected InvalidInput for directory target, got {dir_err:?}"
+    );
+
+    let secret = b"worker-extracted-sensitive-viewer-payload";
+    fs::write(&expected_path, secret).unwrap();
+
+    let tracked = sec_dir.track_existing_file(&rel).unwrap();
+    assert_eq!(tracked.path(), expected_path.as_path());
+
+    drop(sec_dir);
+    assert!(dir_path.exists());
+    assert_eq!(fs::read(tracked.path()).unwrap(), secret);
+
+    drop(tracked);
+    assert!(!expected_path.exists());
+    assert!(!dir_path.exists());
+}
+
+#[test]
+fn disarm_for_handoff_and_adopt_existing_transfer_cleanup_ownership() {
+    use anvilzip_sandbox::SecureTempFile;
+    use anvilzip_types::AnvilZipError;
+
+    let sec_dir = SecureTempDir::new().unwrap();
+    let secret = b"handed-off-viewer-secret-payload-0123456789";
+    let name = SafeRelativePath::parse("nested/handoff.txt").unwrap();
+    let file = sec_dir.write_file(&name, secret).unwrap();
+
+    let (handed_file, handed_dir) = file.disarm_for_handoff();
+    let dir_path = handed_dir.clone().expect("expected owning temp dir");
+    drop(sec_dir);
+
+    assert!(handed_file.exists());
+    assert!(dir_path.exists());
+    assert_eq!(fs::read(&handed_file).unwrap(), secret);
+
+    let outside_dir = tempfile::TempDir::new().unwrap();
+    let outside_file = outside_dir.path().join("escape.txt");
+    fs::write(&outside_file, b"outside").unwrap();
+    let escape_err =
+        SecureTempFile::adopt_existing(outside_file, Some(dir_path.clone())).unwrap_err();
+    assert!(
+        matches!(escape_err, AnvilZipError::RootEscape { .. }),
+        "expected RootEscape for file outside dir_path, got {escape_err:?}"
+    );
+    assert!(handed_file.exists());
+    assert!(dir_path.exists());
+
+    let adopted = SecureTempFile::adopt_existing(handed_file.clone(), handed_dir).unwrap();
+    assert_eq!(adopted.path(), handed_file.as_path());
+    assert_eq!(adopted.dir_path(), Some(dir_path.as_path()));
+    adopted.shred_and_remove().unwrap();
+
+    assert!(!handed_file.exists());
+    assert!(!dir_path.exists());
+}
