@@ -9,7 +9,7 @@ use egui::{
 use tracing::warn;
 
 use crate::dialogs::InfoTarget;
-use crate::fs_model::{BrowserRow, RowKind};
+use crate::fs_model::RowKind;
 use crate::viewer::ViewSource;
 
 #[cfg(target_os = "linux")]
@@ -37,21 +37,33 @@ pub enum IconKey {
 
 impl IconKey {
     #[must_use]
-    pub fn for_browser_row(row: &BrowserRow) -> Self {
-        match row.kind {
+    pub fn for_row_parts(
+        kind: RowKind,
+        name: &str,
+        local_path: Option<&Path>,
+        has_custom_icon: bool,
+    ) -> Self {
+        match kind {
             RowKind::Folder => {
-                if row.has_custom_icon
-                    && let Some(path) = &row.local_path
-                {
-                    Self::LocalPath(path.clone())
+                if has_custom_icon && let Some(path) = local_path {
+                    Self::LocalPath(path.to_path_buf())
                 } else {
                     Self::Folder
                 }
             }
-            RowKind::Archive(_) | RowKind::File | RowKind::Link => {
-                Self::for_file(&row.name, row.local_path.as_deref())
-            }
+            RowKind::Archive(_) | RowKind::File | RowKind::Link => Self::for_file(name, local_path),
         }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn for_browser_row(row: &crate::fs_model::BrowserRow) -> Self {
+        Self::for_row_parts(
+            row.kind,
+            &row.name,
+            row.local_path.as_deref(),
+            row.has_custom_icon,
+        )
     }
 
     #[must_use]
@@ -117,18 +129,22 @@ impl IconKey {
 
 #[must_use]
 pub fn normalized_extension(name: &str) -> Option<String> {
-    let lower = name.to_ascii_lowercase();
-    for compound in COMPOUND_EXTENSIONS {
-        let suffix = format!(".{compound}");
-        if lower.ends_with(&suffix) && lower.len() > suffix.len() {
-            return Some((*compound).to_owned());
+    for &compound in COMPOUND_EXTENSIONS {
+        let suffix_len = compound.len() + 1;
+        if let Some(prefix_len) = name.len().checked_sub(suffix_len)
+            && prefix_len > 0
+            && name.is_char_boundary(prefix_len)
+            && name.as_bytes()[prefix_len] == b'.'
+            && name[prefix_len + 1..].eq_ignore_ascii_case(compound)
+        {
+            return Some(compound.to_owned());
         }
     }
-    let (stem, ext) = lower.rsplit_once('.')?;
+    let (stem, ext) = name.rsplit_once('.')?;
     if stem.is_empty() || ext.is_empty() {
         return None;
     }
-    Some(ext.to_owned())
+    Some(ext.to_ascii_lowercase())
 }
 
 #[must_use]
@@ -328,9 +344,11 @@ impl SystemIconCache {
     }
 
     fn touch_if_local(&mut self, key: &IconKey) {
-        if key.is_local_path() && self.local_path_lru.contains_key(key) {
+        if key.is_local_path()
+            && let Some(tick) = self.local_path_lru.get_mut(key)
+        {
             self.access_tick = self.access_tick.wrapping_add(1);
-            self.local_path_lru.insert(key.clone(), self.access_tick);
+            *tick = self.access_tick;
         }
     }
 

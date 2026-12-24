@@ -296,12 +296,15 @@ impl AnvilZipApp {
             .filter(|j| j.backgrounded)
             .map(crate::jobs::ActiveJob::status_summary);
         let bg_job_cancelling = self.active_job.as_ref().is_some_and(|j| j.cancelling);
-        let selected_bytes: u64 = self
-            .visible_rows
-            .iter()
-            .filter(|r| self.selected.contains(&r.key) && r.size_known)
-            .map(|r| r.size)
-            .sum();
+        let selected_bytes: u64 = if self.selected.is_empty() {
+            0
+        } else {
+            self.visible_rows
+                .iter()
+                .filter(|r| self.selected.contains(&r.key) && r.size_known)
+                .map(|r| r.size)
+                .sum()
+        };
         let status_view = StatusView {
             total_items: self.visible_rows.len(),
             selected_count: self.selected.len(),
@@ -344,17 +347,12 @@ impl AnvilZipApp {
                 if modal_open {
                     self.table_marquee.reset();
                 }
-                let live_folder_sizes: std::collections::HashMap<String, u64> = self
-                    .folder_size_jobs
-                    .iter()
-                    .map(|(p, job)| (p.to_string_lossy().into_owned(), job.snapshot().bytes))
-                    .collect();
                 let scroll_multiplier =
                     1.0 + f32::from(self.settings.scroll_speed.saturating_sub(1)) * 0.7;
                 let table_view = TableView {
                     rows: &self.visible_rows,
                     selected: &self.selected,
-                    live_folder_sizes: &live_folder_sizes,
+                    folder_size_jobs: &self.folder_size_jobs,
                     sort: self.sort,
                     flags: TableFlags {
                         in_archive: self.location.is_in_archive(),

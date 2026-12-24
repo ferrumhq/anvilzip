@@ -24,7 +24,7 @@ anvilzip-sandbox.workspace = true
 anvilzip-types.workspace = true
 clipboard-rs = { version = "0.3.6", default-features = false }
 dirs = "7.0.0"
-eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "system_fonts", "wayland", "x11"] }
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "wayland", "x11"] }
 egui = "0.38.1"
 egui_extras = { version = "0.38.1", features = ["svg"] }
 image = { version = "0.25.10", default-features = false, features = ["png"] }

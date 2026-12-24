@@ -1,5 +1,4 @@
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
 
 use egui::{Color32, Context, CornerRadius, FontId, Stroke, Style, TextStyle, Visuals};
 use mundy::{ColorScheme, Interest, Preferences, Srgba, Subscription};
@@ -121,11 +120,7 @@ impl SystemThemeObserver {
     #[must_use]
     pub fn new(ctx: Context) -> Self {
         let interests = Interest::ColorScheme | Interest::AccentColor;
-        // Read initial OS theme/accent synchronously so frame 0 renders with the right palette.
-        let initial = Preferences::once_blocking(interests, Duration::from_millis(150))
-            .map(SystemAppearance::from_preferences)
-            .unwrap_or_default();
-        let state = Arc::new(Mutex::new(initial));
+        let state = Arc::new(Mutex::new(SystemAppearance::default()));
         let shared = Arc::clone(&state);
         let subscription = Preferences::subscribe(interests, move |prefs| {
             let updated = SystemAppearance::from_preferences(prefs);

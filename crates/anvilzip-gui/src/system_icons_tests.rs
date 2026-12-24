@@ -4,7 +4,7 @@ use anvilzip_types::ArchiveFormat;
 use egui::Context;
 
 use super::*;
-use crate::fs_model::{BrowserRow, RowKind};
+use crate::fs_model::{BrowserRow, RowFields, RowKind};
 
 fn sample_row(
     name: &str,
@@ -12,7 +12,7 @@ fn sample_row(
     local_path: Option<&str>,
     custom_icon: bool,
 ) -> BrowserRow {
-    BrowserRow {
+    BrowserRow::with_display_fields(RowFields {
         key: name.to_owned(),
         name: name.to_owned(),
         location_hint: None,
@@ -26,7 +26,7 @@ fn sample_row(
         has_custom_icon: custom_icon,
         local_path: local_path.map(PathBuf::from),
         archive_entry_path: None,
-    }
+    })
 }
 
 #[test]
@@ -73,13 +73,13 @@ fn regular_files_and_archives_normalize_extension_case() {
 #[test]
 fn browser_row_keys_distinguish_folders_custom_folders_and_archives() {
     let plain_dir = sample_row("src", RowKind::Folder, Some("/tmp/src"), false);
+    assert_eq!(plain_dir.icon_key, IconKey::Folder);
     assert_eq!(IconKey::for_browser_row(&plain_dir), IconKey::Folder);
 
     let custom_dir = sample_row("Downloads", RowKind::Folder, Some("/tmp/Downloads"), true);
-    assert_eq!(
-        IconKey::for_browser_row(&custom_dir),
-        IconKey::LocalPath(PathBuf::from("/tmp/Downloads"))
-    );
+    let expected_custom = IconKey::LocalPath(PathBuf::from("/tmp/Downloads"));
+    assert_eq!(custom_dir.icon_key, expected_custom);
+    assert_eq!(IconKey::for_browser_row(&custom_dir), expected_custom);
 
     let archive_row = sample_row(
         "bundle.7z",
@@ -87,10 +87,9 @@ fn browser_row_keys_distinguish_folders_custom_folders_and_archives() {
         Some("/tmp/bundle.7z"),
         false,
     );
-    assert_eq!(
-        IconKey::for_browser_row(&archive_row),
-        IconKey::Extension("7z".to_owned())
-    );
+    let expected_archive = IconKey::Extension("7z".to_owned());
+    assert_eq!(archive_row.icon_key, expected_archive);
+    assert_eq!(IconKey::for_browser_row(&archive_row), expected_archive);
 }
 
 #[test]
