@@ -261,7 +261,6 @@ impl AnvilZipApp {
         self.search_query.clear();
         self.banner_error = None;
         self.cancel_folder_size_jobs();
-        self.folder_size_cache.clear();
         self.table_marquee.reset();
         self.rebuild_visible_rows();
         self.clear_selection();

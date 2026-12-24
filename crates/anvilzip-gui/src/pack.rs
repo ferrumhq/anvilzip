@@ -38,7 +38,7 @@ pub struct PackOutcome {
 
 #[must_use]
 pub fn default_pack_threads() -> usize {
-    std::thread::available_parallelism().map_or(1, |n| n.get().clamp(1, 4))
+    std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
 }
 
 #[must_use]

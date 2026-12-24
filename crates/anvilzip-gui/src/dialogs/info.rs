@@ -5,7 +5,7 @@ use egui::{Context, CornerRadius, Frame, Id, Margin, Modal, RichText, ScrollArea
 
 use super::info_props::render_properties_section;
 use super::misc::{modal_footer_right, modal_frame};
-use crate::folder_size::{FolderSizePoll, FolderSizeStats, PendingFolderSize};
+use crate::folder_size::{FolderSizeEngine, FolderSizeHandle, FolderSizePoll, FolderSizeStats};
 use crate::fs_model::{ArchiveStats, RowKind};
 use crate::icons::Icon;
 use crate::security::MotwSummary;
@@ -49,7 +49,7 @@ pub enum InfoTarget {
 
 pub enum LocalFolderSizeState {
     NotApplicable,
-    Calculating(PendingFolderSize),
+    Calculating(FolderSizeHandle),
     Done(FolderSizeStats),
 }
 
@@ -63,7 +63,7 @@ impl InfoDialogState {
     pub fn new(
         target: InfoTarget,
         cached_folder_stats: Option<FolderSizeStats>,
-        ctx: &Context,
+        engine: &mut FolderSizeEngine,
     ) -> Self {
         let folder_size = match &target {
             InfoTarget::LocalItem {
@@ -74,7 +74,7 @@ impl InfoDialogState {
                 if let Some(stats) = cached_folder_stats {
                     LocalFolderSizeState::Done(stats)
                 } else {
-                    LocalFolderSizeState::Calculating(PendingFolderSize::spawn(path.clone(), ctx))
+                    LocalFolderSizeState::Calculating(engine.enqueue_priority(path.clone()))
                 }
             }
             _ => LocalFolderSizeState::NotApplicable,
@@ -104,6 +104,14 @@ impl InfoDialogState {
                     None
                 }
             }
+        }
+    }
+}
+
+impl Drop for InfoDialogState {
+    fn drop(&mut self) {
+        if let LocalFolderSizeState::Calculating(handle) = &self.folder_size {
+            handle.cancel();
         }
     }
 }

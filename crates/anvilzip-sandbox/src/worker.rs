@@ -32,6 +32,9 @@ const LIST_BUF_CAPACITY: usize = 64 * 1024;
 /// Returns an error if IPC framing fails. Operational archive/security errors are encoded
 /// into [`WorkerResponse::Error`] and returned cleanly to the broker.
 pub fn run_worker_stdio() -> Result<()> {
+    // Lower scheduling priority before seccomp-bpf/AppContainer restrictions lock down syscalls.
+    crate::qos::enter_worker_qos();
+
     let stdin = io::stdin();
     let mut reader = stdin.lock();
     let envelope: WorkerEnvelope = read_frame(&mut reader)?;

@@ -60,6 +60,8 @@ impl AnvilZipApp {
             Ok(target) => {
                 self.archive_list_cache.invalidate_path(source);
                 self.archive_list_cache.invalidate_path(&target);
+                self.folder_size_cache.invalidate_path(source);
+                self.folder_size_cache.invalidate_path(&target);
                 let target_name = target.file_name().map(|n| n.to_string_lossy().into_owned());
                 if let Location::LocalDir(dir) = &self.location {
                     let dir = dir.clone();
@@ -92,6 +94,7 @@ impl AnvilZipApp {
         ctx: &Context,
     ) -> Result<(), String> {
         let created = file_ops::create_local_folder(parent, name)?;
+        self.folder_size_cache.invalidate_path(&created);
         let created_name = created
             .file_name()
             .map(|n| n.to_string_lossy().into_owned());
@@ -140,6 +143,7 @@ impl AnvilZipApp {
             Ok(count) => {
                 for path in paths {
                     self.archive_list_cache.invalidate_path(path);
+                    self.folder_size_cache.invalidate_path(path);
                 }
                 if let Location::LocalDir(dir) = &self.location {
                     let dir = dir.clone();
@@ -168,6 +172,7 @@ impl AnvilZipApp {
         match self.location.clone() {
             Location::LocalDir(dir) => {
                 self.archive_list_cache.invalidate_dir(&dir);
+                self.folder_size_cache.invalidate_dir(&dir);
                 self.load_local_dir(&dir, None, ctx);
             }
             Location::Archive {
@@ -303,6 +308,9 @@ impl AnvilZipApp {
         };
         match file_ops::paste_local_items(&sources, &dest_dir) {
             Ok(created) => {
+                for item in &created {
+                    self.folder_size_cache.invalidate_path(item);
+                }
                 let first_name = created
                     .first()
                     .and_then(|p| p.file_name())

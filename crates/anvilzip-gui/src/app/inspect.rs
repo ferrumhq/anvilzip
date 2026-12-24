@@ -102,7 +102,7 @@ impl AnvilZipApp {
         self.start_job(JobSpec::View(Box::new(spec)), ctx);
     }
 
-    pub(super) fn open_info_dialog(&mut self, ctx: &Context) {
+    pub(super) fn open_info_dialog(&mut self, _ctx: &Context) {
         let target = match self.selected.len() {
             0 => self.info_target_for_location(),
             1 => {
@@ -136,11 +136,16 @@ impl AnvilZipApp {
             InfoTarget::LocalItem {
                 path,
                 kind: RowKind::Folder,
+                modified_unix_secs,
                 ..
-            } => self.folder_size_cache.get(path).copied(),
+            } => self.folder_size_cache.get_fresh(path, *modified_unix_secs),
             _ => None,
         };
-        self.info_dialog = Some(InfoDialogState::new(target, cached, ctx));
+        self.info_dialog = Some(InfoDialogState::new(
+            target,
+            cached,
+            &mut self.folder_size_engine,
+        ));
     }
 
     fn info_target_for_row(&self, row: &BrowserRow) -> InfoTarget {
