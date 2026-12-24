@@ -7,12 +7,21 @@ use anvilzip_types::{AnvilZipError, ArchiveFormat, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 const MIB: u64 = 1024 * 1024;
+const AFTER_HELP: &str = "\
+GUI & shell actions (unified `anvilzip` binary):
+  anvilzip                           Launch the desktop archive manager
+  anvilzip [PATH]                    Open a folder or archive in the GUI
+  anvilzip --open <PATH>             Open a folder or archive in the GUI
+  anvilzip --extract-here <ARCHIVE>  Extract an archive next to itself in the GUI
+  anvilzip --extract-to <ARCHIVE>    Open the Extract dialog for an archive
+  anvilzip --add <PATH>...           Open the Create Archive dialog for paths";
 
 #[derive(Debug, Parser)]
 #[command(
     name = "anvilzip",
     version,
-    about = "Fast, sandboxed archive manager (.zip, .7z, .tar.zst, .tar.gz, .tar.xz, .rar)"
+    about = "Fast, sandboxed archive manager (.zip, .7z, .tar.zst, .tar.gz, .tar.xz, .rar)",
+    after_help = AFTER_HELP
 )]
 pub struct Cli {
     #[command(subcommand)]
