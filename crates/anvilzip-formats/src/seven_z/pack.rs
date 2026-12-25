@@ -1,15 +1,16 @@
 use std::fs::{self, File};
 use std::io::{self, Seek, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use anvilzip_entropy::{ClassifierConfig, DEFAULT_SAMPLE_SIZE, EntropyClassifier};
+use anvilzip_entropy::{ClassifierConfig, EntropyClassifier};
 use anvilzip_types::{AnvilZipError, Result};
 use sevenz_rust2::encoder_options::{AesEncoderOptions, Lzma2Options};
 use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderConfiguration, EncoderMethod, Password};
 use sevenz_rust2::{NtTime, SourceReader};
 
 use crate::common::{
-    ARCHIVE_WRITE_BUF_CAPACITY, InputEntry, PackReport, collect_directory, read_modified_time,
+    ARCHIVE_WRITE_BUF_CAPACITY, CachedInputMeta, InputEntry, PackReport, collect_directory,
     read_prefix,
 };
 use crate::seven_z::{LazyFileReader, default_threads, map_7z_error};
@@ -19,6 +20,7 @@ use tracing::warn;
 pub const DEFAULT_SOLID_BLOCK_SIZE: u64 = 16 * 1024 * 1024;
 const MAX_SOLID_BLOCK_SIZE: u64 = 512 * 1024 * 1024;
 const MIN_LZMA2_MT_CHUNK_SIZE: u64 = 4 * 1024 * 1024;
+const PARALLEL_CLASSIFY_MIN_FILES: usize = 32;
 
 #[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::struct_excessive_bools)]
@@ -102,21 +104,41 @@ pub fn pack_entries_to_writer<W: Write + Seek>(
     let mut empty_entries = Vec::new();
     let mut store_files = Vec::new();
     let mut compress_files = Vec::new();
+    let mut entropy_candidates = Vec::new();
 
     for entry in entries {
         if entry.is_dir {
             empty_entries.push(build_archive_entry(entry, true)?);
             continue;
         }
-        classify_file_entry(
+        let cached = resolve_cached_meta(entry)?;
+        let archive_entry = build_archive_entry_from_meta(entry, false, cached);
+        if cached.size == 0 {
+            empty_entries.push(archive_entry);
+            continue;
+        }
+        let planned = PlannedFile {
             entry,
-            options,
-            &classifier,
-            &mut empty_entries,
-            &mut store_files,
-            &mut compress_files,
-        )?;
+            size: cached.size,
+            ext_key: extension_group_key(entry.archive_path.as_str()),
+            archive_entry,
+        };
+        if options.store_only {
+            store_files.push(planned);
+        } else if !options.adaptive_entropy {
+            compress_files.push(planned);
+        } else {
+            entropy_candidates.push(planned);
+        }
     }
+
+    classify_entropy_candidates(
+        entropy_candidates,
+        options,
+        &classifier,
+        &mut store_files,
+        &mut compress_files,
+    )?;
 
     // Group compressible files by extension first so LZMA2 shares dictionary context
     // across similar file types inside each solid chunk.
@@ -174,54 +196,108 @@ pub fn pack_directory(
     Ok(report)
 }
 
-fn classify_file_entry<'a>(
-    entry: &'a InputEntry,
+type IndexedFlagResult = (usize, Result<bool>);
+
+fn classify_entropy_candidates<'a>(
+    candidates: Vec<PlannedFile<'a>>,
     options: &SevenZPackOptions,
     classifier: &EntropyClassifier,
-    empty_entries: &mut Vec<ArchiveEntry>,
     store_files: &mut Vec<PlannedFile<'a>>,
     compress_files: &mut Vec<PlannedFile<'a>>,
 ) -> Result<()> {
-    let mut file = File::open(&entry.source_path)?;
-    let size = file.metadata()?.len();
-    let archive_entry = build_archive_entry(entry, false)?;
-
-    if size == 0 {
-        empty_entries.push(archive_entry);
+    if candidates.is_empty() {
         return Ok(());
     }
 
-    let should_store = if options.store_only {
-        true
-    } else if options.adaptive_entropy {
-        let mut stack_buf = [0u8; DEFAULT_SAMPLE_SIZE];
-        let mut heap_buf;
-        let prefix: &[u8] = if options.entropy.sample_size <= DEFAULT_SAMPLE_SIZE {
-            let n = read_prefix(&mut file, &mut stack_buf[..options.entropy.sample_size])?;
-            &stack_buf[..n]
+    let sample_size = options.entropy.sample_size.max(1);
+    let threads = usize::try_from(options.threads).unwrap_or(1).max(1);
+    if threads <= 1 || candidates.len() < PARALLEL_CLASSIFY_MIN_FILES {
+        let mut buf = vec![0u8; sample_size];
+        for planned in candidates {
+            if classify_file_prefix(&planned.entry.source_path, classifier, &mut buf)? {
+                store_files.push(planned);
+            } else {
+                compress_files.push(planned);
+            }
+        }
+        return Ok(());
+    }
+
+    let worker_count = threads.min(candidates.len());
+    let next_idx = AtomicUsize::new(0);
+    let abort_on_err = AtomicBool::new(false);
+
+    let worker_outputs: Vec<Result<Vec<IndexedFlagResult>>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..worker_count)
+            .map(|_| {
+                let items = &candidates;
+                let next_ref = &next_idx;
+                let abort_ref = &abort_on_err;
+                scope.spawn(move || {
+                    let mut local = Vec::new();
+                    let mut buf = vec![0u8; sample_size];
+                    loop {
+                        if abort_ref.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= items.len() {
+                            break;
+                        }
+                        let res = classify_file_prefix(
+                            &items[idx].entry.source_path,
+                            classifier,
+                            &mut buf,
+                        );
+                        let failed = res.is_err();
+                        local.push((idx, res));
+                        if failed {
+                            abort_ref.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                    local
+                })
+            })
+            .collect();
+
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join().map_err(|_| {
+                    AnvilZipError::Io(io::Error::other(
+                        "7z entropy classification worker thread panicked",
+                    ))
+                })
+            })
+            .collect()
+    });
+
+    let mut flags = vec![false; candidates.len()];
+    for worker_res in worker_outputs {
+        for (idx, flag_res) in worker_res? {
+            flags[idx] = flag_res?;
+        }
+    }
+
+    for (planned, should_store) in candidates.into_iter().zip(flags) {
+        if should_store {
+            store_files.push(planned);
         } else {
-            heap_buf = vec![0u8; options.entropy.sample_size];
-            let n = read_prefix(&mut file, &mut heap_buf)?;
-            &heap_buf[..n]
-        };
-        classifier.classify_bytes(prefix).should_store()
-    } else {
-        false
-    };
-
-    let planned = PlannedFile {
-        entry,
-        size,
-        ext_key: extension_group_key(entry.archive_path.as_str()),
-        archive_entry,
-    };
-
-    if should_store {
-        store_files.push(planned);
-    } else {
-        compress_files.push(planned);
+            compress_files.push(planned);
+        }
     }
     Ok(())
+}
+
+fn classify_file_prefix(
+    path: &Path,
+    classifier: &EntropyClassifier,
+    buf: &mut [u8],
+) -> Result<bool> {
+    let mut file = File::open(path)?;
+    let n = read_prefix(&mut file, buf)?;
+    Ok(n == 0 || classifier.classify_bytes(&buf[..n]).should_store())
 }
 
 fn write_store_files<W: Write + Seek>(
@@ -340,15 +416,32 @@ fn build_lzma2_methods(
     methods
 }
 
+fn resolve_cached_meta(input: &InputEntry) -> Result<CachedInputMeta> {
+    if let Some(meta) = input.cached_meta {
+        Ok(meta)
+    } else {
+        let meta = fs::symlink_metadata(&input.source_path)?;
+        Ok(CachedInputMeta::from_metadata(&meta, &input.source_path))
+    }
+}
+
 fn build_archive_entry(input: &InputEntry, is_dir: bool) -> Result<ArchiveEntry> {
+    let cached = resolve_cached_meta(input)?;
+    Ok(build_archive_entry_from_meta(input, is_dir, cached))
+}
+
+fn build_archive_entry_from_meta(
+    input: &InputEntry,
+    is_dir: bool,
+    cached: CachedInputMeta,
+) -> ArchiveEntry {
     let mut entry = if is_dir {
         ArchiveEntry::new_directory(input.archive_path.as_str())
     } else {
         ArchiveEntry::new_file(input.archive_path.as_str())
     };
 
-    let meta = fs::symlink_metadata(&input.source_path)?;
-    if let Some(modified) = read_modified_time(&meta, &input.source_path) {
+    if let Some(modified) = cached.modified {
         match NtTime::try_from(modified) {
             Ok(nt) if u64::from(nt) > 0 => {
                 entry.last_modified_date = nt;
@@ -367,15 +460,16 @@ fn build_archive_entry(input: &InputEntry, is_dir: bool) -> Result<ArchiveEntry>
 
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = meta.permissions().mode() & 0o777;
+        let mode = cached
+            .unix_mode
+            .unwrap_or(if is_dir { 0o755 } else { 0o644 });
         let file_type = if is_dir { 0o040_000 } else { 0o100_000 };
         let win_dir_flag = if is_dir { 0x10 } else { 0x20 };
         entry.windows_attributes = ((file_type | mode) << 16) | 0x8000 | win_dir_flag;
         entry.has_windows_attributes = true;
     }
 
-    Ok(entry)
+    entry
 }
 
 fn extension_group_key(archive_path: &str) -> String {

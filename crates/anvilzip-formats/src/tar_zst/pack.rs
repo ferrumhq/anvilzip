@@ -8,8 +8,8 @@ use anvilzip_entropy::{ClassifierConfig, EntropyClassifier};
 use anvilzip_types::{AnvilZipError, Result};
 
 use crate::common::{
-    ARCHIVE_WRITE_BUF_CAPACITY, InputEntry, PackReport, collect_directory, default_worker_threads,
-    read_modified_unix_secs, read_prefix,
+    ARCHIVE_WRITE_BUF_CAPACITY, CachedInputMeta, InputEntry, PackReport, collect_directory,
+    default_worker_threads, read_prefix,
 };
 use crate::tar_zst::frame_writer::{FramedZstdWriter, PayloadTag, TaggingReader};
 use crate::tar_zst::toc::{
@@ -70,6 +70,7 @@ pub fn pack_entries_to_writer<W: Write>(
     let mut builder = tar::Builder::new(zstd_writer);
     let mut toc_entries = Vec::with_capacity(entries.len());
     let mut report = PackReport::default();
+    let mut sample_buf = Vec::new();
 
     for entry in entries {
         if entry.is_dir {
@@ -82,6 +83,7 @@ pub fn pack_entries_to_writer<W: Write>(
             options,
             &classifier,
             &payload_tag,
+            &mut sample_buf,
             &mut toc_entries,
             &mut report,
         )?;
@@ -125,9 +127,14 @@ fn append_dir_entry<W: Write>(
     toc_entries: &mut Vec<TocEntry>,
     report: &mut PackReport,
 ) -> Result<()> {
-    let meta = fs::symlink_metadata(&entry.source_path)?;
-    let modified_unix_secs = read_modified_unix_secs(&meta, &entry.source_path);
-    let unix_mode = read_unix_mode(&meta);
+    let cached = if let Some(meta) = entry.cached_meta {
+        meta
+    } else {
+        let meta = fs::symlink_metadata(&entry.source_path)?;
+        CachedInputMeta::from_metadata(&meta, &entry.source_path)
+    };
+    let modified_unix_secs = cached.modified_unix_secs;
+    let unix_mode = cached.unix_mode;
 
     let mut header = tar::Header::new_gnu();
     header.set_entry_type(tar::EntryType::Directory);
@@ -151,34 +158,30 @@ fn append_dir_entry<W: Write>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn append_file_entry<W: Write>(
     builder: &mut tar::Builder<FramedZstdWriter<W>>,
     entry: &InputEntry,
     options: &TarZstPackOptions,
     classifier: &EntropyClassifier,
     payload_tag: &Rc<Cell<PayloadTag>>,
+    sample_buf: &mut Vec<u8>,
     toc_entries: &mut Vec<TocEntry>,
     report: &mut PackReport,
 ) -> Result<()> {
-    let mut file = File::open(&entry.source_path)?;
-    let meta = file.metadata()?;
-    let file_size = meta.len();
-    let modified_unix_secs = read_modified_unix_secs(&meta, &entry.source_path);
-    let unix_mode = read_unix_mode(&meta);
-
-    let sample_cap = options.entropy.sample_size;
-    let mut sample = Vec::new();
-    let incompressible = if options.adaptive_entropy && file_size > 0 {
-        let cap = usize::try_from(file_size)
-            .unwrap_or(usize::MAX)
-            .min(sample_cap);
-        sample.resize(cap, 0);
-        let read = read_prefix(&mut file, &mut sample)?;
-        sample.truncate(read);
-        classifier.classify_bytes(&sample).should_store()
+    let (cached, mut opened_file) = if let Some(meta) = entry.cached_meta {
+        (meta, None)
     } else {
-        false
+        let file = File::open(&entry.source_path)?;
+        let meta = file.metadata()?;
+        (
+            CachedInputMeta::from_metadata(&meta, &entry.source_path),
+            Some(file),
+        )
     };
+    let file_size = cached.size;
+    let modified_unix_secs = cached.modified_unix_secs;
+    let unix_mode = cached.unix_mode;
 
     let mut header = tar::Header::new_gnu();
     header.set_entry_type(tar::EntryType::Regular);
@@ -189,13 +192,48 @@ fn append_file_entry<W: Write>(
     }
     header.set_cksum();
 
-    let chained = Cursor::new(sample).chain(file).take(file_size);
-    let reader = TaggingReader {
-        inner: chained,
-        tag: Rc::clone(payload_tag),
-        incompressible,
+    let incompressible = if file_size == 0 {
+        let reader = TaggingReader {
+            inner: io::empty(),
+            tag: Rc::clone(payload_tag),
+            incompressible: false,
+        };
+        builder.append_data(&mut header, entry.archive_path.as_str(), reader)?;
+        false
+    } else {
+        let mut file = match opened_file.take() {
+            Some(f) => f,
+            None => File::open(&entry.source_path)?,
+        };
+        if options.adaptive_entropy {
+            let cap = usize::try_from(file_size)
+                .unwrap_or(usize::MAX)
+                .min(options.entropy.sample_size.max(1));
+            if sample_buf.len() < cap {
+                sample_buf.resize(cap, 0);
+            }
+            let read = read_prefix(&mut file, &mut sample_buf[..cap])?;
+            let incompressible = classifier
+                .classify_bytes(&sample_buf[..read])
+                .should_store();
+            let chained = Cursor::new(&sample_buf[..read]).chain(file).take(file_size);
+            let reader = TaggingReader {
+                inner: chained,
+                tag: Rc::clone(payload_tag),
+                incompressible,
+            };
+            builder.append_data(&mut header, entry.archive_path.as_str(), reader)?;
+            incompressible
+        } else {
+            let reader = TaggingReader {
+                inner: file.take(file_size),
+                tag: Rc::clone(payload_tag),
+                incompressible: false,
+            };
+            builder.append_data(&mut header, entry.archive_path.as_str(), reader)?;
+            false
+        }
     };
-    builder.append_data(&mut header, entry.archive_path.as_str(), reader)?;
 
     let pos_after = builder.get_ref().total_uncompressed_bytes();
     let padded_size = file_size.next_multiple_of(512);
@@ -220,18 +258,4 @@ fn append_file_entry<W: Write>(
         report.files_compressed += 1;
     }
     Ok(())
-}
-
-#[cfg_attr(unix, allow(clippy::unnecessary_wraps))]
-#[cfg_attr(not(unix), allow(unused_variables))]
-fn read_unix_mode(meta: &fs::Metadata) -> Option<u32> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        Some(meta.permissions().mode() & 0o777)
-    }
-    #[cfg(not(unix))]
-    {
-        None
-    }
 }
