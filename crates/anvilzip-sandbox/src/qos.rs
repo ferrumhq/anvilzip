@@ -1,6 +1,23 @@
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DirEntryKind {
+    File,
+    Dir,
+    ReparseOrSymlink,
+    #[cfg_attr(windows, allow(dead_code))]
+    Other,
+}
+
+pub(crate) struct RawDirEntry<'a> {
+    pub name: &'a OsStr,
+    pub kind: DirEntryKind,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub size: u64,
+}
 
 /// Lowers the current thread to OS efficiency-class background scheduling for long-running
 /// metadata scans without restricting working-set memory.
@@ -39,6 +56,29 @@ pub fn is_unfollowed_dir_entry(path: &Path) -> io::Result<bool> {
     Ok(meta.file_type().is_symlink() || !meta.is_dir() || is_reparse)
 }
 
+/// Visits immediate entries of `dir` using a single OS batch enumeration pass
+/// (`FindFirstFileExW(FindExInfoBasic | FIND_FIRST_EX_LARGE_FETCH)` on Windows,
+/// `d_type`-first `read_dir` on Unix). Returning `Ok(false)` from `visitor` stops
+/// enumeration early.
+///
+/// # Errors
+///
+/// Returns an I/O error if opening or enumerating `dir` fails, or propagates any
+/// I/O error returned by `visitor`.
+pub(crate) fn visit_dir_entries<F>(dir: &Path, visitor: F) -> io::Result<()>
+where
+    F: FnMut(RawDirEntry<'_>) -> io::Result<bool>,
+{
+    #[cfg(windows)]
+    {
+        windows_impl::visit_dir_entries(dir, visitor)
+    }
+    #[cfg(not(windows))]
+    {
+        unix_impl::visit_dir_entries(dir, visitor)
+    }
+}
+
 /// Scans the immediate children of `dir` in a single OS batch pass, appending traversable
 /// non-reparse subdirectories to `subdirs_out` and returning `(regular_file_bytes,
 /// regular_file_count, subdir_count)`.
@@ -51,14 +91,46 @@ pub fn scan_dir_immediate(
     dir: &Path,
     subdirs_out: &mut Vec<PathBuf>,
 ) -> io::Result<(u64, u64, u64)> {
-    #[cfg(windows)]
-    {
-        windows_impl::scan_dir_immediate(dir, subdirs_out)
-    }
-    #[cfg(not(windows))]
-    {
-        unix_impl::scan_dir_immediate(dir, subdirs_out)
-    }
+    let mut bytes = 0u64;
+    let mut files = 0u64;
+    let mut dirs = 0u64;
+
+    visit_dir_entries(dir, |entry| {
+        match entry.kind {
+            DirEntryKind::Dir => {
+                subdirs_out.push(dir.join(entry.name));
+                dirs = dirs.saturating_add(1);
+            }
+            DirEntryKind::File => {
+                #[cfg(windows)]
+                {
+                    bytes = bytes.saturating_add(entry.size);
+                    files = files.saturating_add(1);
+                }
+                #[cfg(not(windows))]
+                {
+                    let path = dir.join(entry.name);
+                    match fs::symlink_metadata(&path) {
+                        Ok(meta) => {
+                            bytes = bytes.saturating_add(meta.len());
+                            files = files.saturating_add(1);
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                path = %path.display(),
+                                error = %err,
+                                "failed to read file metadata"
+                            );
+                        }
+                    }
+                }
+            }
+            DirEntryKind::ReparseOrSymlink | DirEntryKind::Other => {}
+        }
+        Ok(true)
+    })?;
+
+    Ok((bytes, files, dirs))
 }
 
 #[cfg(windows)]
@@ -67,8 +139,10 @@ mod windows_impl {
     use std::io;
     use std::mem::{size_of, zeroed};
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::ptr::null;
+
+    use super::{DirEntryKind, RawDirEntry};
 
     use tracing::{debug, warn};
     use windows_sys::Win32::Foundation::{
@@ -202,10 +276,10 @@ mod windows_impl {
         pattern
     }
 
-    pub(super) fn scan_dir_immediate(
-        dir: &Path,
-        subdirs_out: &mut Vec<PathBuf>,
-    ) -> io::Result<(u64, u64, u64)> {
+    pub(super) fn visit_dir_entries<F>(dir: &Path, mut visitor: F) -> io::Result<()>
+    where
+        F: FnMut(RawDirEntry<'_>) -> io::Result<bool>,
+    {
         let pattern = build_find_pattern_wide(dir);
         // SAFETY: `WIN32_FIND_DATAW` is a plain C POD struct initialized by `FindFirstFileExW`.
         let mut find_data: WIN32_FIND_DATAW = unsafe { zeroed() };
@@ -223,15 +297,11 @@ mod windows_impl {
         if handle == INVALID_HANDLE_VALUE {
             let err = io::Error::last_os_error();
             if err.raw_os_error() == Some(i32::try_from(ERROR_FILE_NOT_FOUND).unwrap_or(2)) {
-                return Ok((0, 0, 0));
+                return Ok(());
             }
             return Err(err);
         }
         let _guard = FindHandleGuard(handle);
-
-        let mut bytes = 0u64;
-        let mut files = 0u64;
-        let mut dirs = 0u64;
 
         loop {
             let name = &find_data.cFileName;
@@ -240,18 +310,24 @@ mod windows_impl {
                 name[0] == u16::from(b'.') && name[1] == u16::from(b'.') && name[2] == 0;
             if name[0] != 0 && !is_dot && !is_dotdot {
                 let attrs = find_data.dwFileAttributes;
-                if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
-                    if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-                        let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
-                        let entry_name = OsString::from_wide(&name[..len]);
-                        subdirs_out.push(dir.join(entry_name));
-                        dirs = dirs.saturating_add(1);
-                    } else {
-                        let size = (u64::from(find_data.nFileSizeHigh) << 32)
-                            | u64::from(find_data.nFileSizeLow);
-                        bytes = bytes.saturating_add(size);
-                        files = files.saturating_add(1);
-                    }
+                let kind = if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                    DirEntryKind::ReparseOrSymlink
+                } else if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                    DirEntryKind::Dir
+                } else {
+                    DirEntryKind::File
+                };
+                let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+                let entry_name = OsString::from_wide(&name[..len]);
+                let size =
+                    (u64::from(find_data.nFileSizeHigh) << 32) | u64::from(find_data.nFileSizeLow);
+                let keep_going = visitor(RawDirEntry {
+                    name: entry_name.as_os_str(),
+                    kind,
+                    size,
+                })?;
+                if !keep_going {
+                    return Ok(());
                 }
             }
 
@@ -265,7 +341,7 @@ mod windows_impl {
             }
         }
 
-        Ok((bytes, files, dirs))
+        Ok(())
     }
 }
 
@@ -291,53 +367,38 @@ mod linux_impl {
 mod unix_impl {
     use std::fs;
     use std::io;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
-    use tracing::warn;
+    use super::{DirEntryKind, RawDirEntry};
 
-    pub(super) fn scan_dir_immediate(
-        dir: &Path,
-        subdirs_out: &mut Vec<PathBuf>,
-    ) -> io::Result<(u64, u64, u64)> {
-        let mut bytes = 0u64;
-        let mut files = 0u64;
-        let mut dirs = 0u64;
-
+    pub(super) fn visit_dir_entries<F>(dir: &Path, mut visitor: F) -> io::Result<()>
+    where
+        F: FnMut(RawDirEntry<'_>) -> io::Result<bool>,
+    {
         for entry_res in fs::read_dir(dir)? {
-            let entry = match entry_res {
-                Ok(entry) => entry,
-                Err(err) => {
-                    warn!(path = %dir.display(), error = %err, "skipped unreadable directory entry");
-                    continue;
-                }
-            };
-            let ft = match entry.file_type() {
-                Ok(ft) => ft,
-                Err(err) => {
-                    warn!(path = %entry.path().display(), error = %err, "failed to inspect entry file type");
-                    continue;
-                }
-            };
-            if ft.is_symlink() {
-                continue;
-            }
-            if ft.is_dir() {
-                subdirs_out.push(entry.path());
-                dirs = dirs.saturating_add(1);
+            let entry = entry_res?;
+            let ft = entry.file_type()?;
+            let kind = if ft.is_symlink() {
+                DirEntryKind::ReparseOrSymlink
+            } else if ft.is_dir() {
+                DirEntryKind::Dir
             } else if ft.is_file() {
-                match entry.metadata() {
-                    Ok(meta) => {
-                        bytes = bytes.saturating_add(meta.len());
-                        files = files.saturating_add(1);
-                    }
-                    Err(err) => {
-                        warn!(path = %entry.path().display(), error = %err, "failed to read file metadata");
-                    }
-                }
+                DirEntryKind::File
+            } else {
+                DirEntryKind::Other
+            };
+            let name = entry.file_name();
+            let keep_going = visitor(RawDirEntry {
+                name: name.as_os_str(),
+                kind,
+                size: 0,
+            })?;
+            if !keep_going {
+                return Ok(());
             }
         }
 
-        Ok((bytes, files, dirs))
+        Ok(())
     }
 }
 
@@ -385,6 +446,50 @@ mod tests {
             scan_dir_immediate(&subdirs[0], &mut nested).expect("scan sub");
         assert_eq!((nested_bytes, nested_files, nested_dir_count), (512, 1, 0));
         assert_eq!(nested, Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn visit_dir_entries_classifies_kinds_and_supports_early_stop() {
+        let tmp = TempDir::new().expect("temp dir");
+        let outside = TempDir::new().expect("outside dir");
+        fs::write(tmp.path().join("alpha.txt"), b"hello").expect("write alpha");
+        fs::write(tmp.path().join("beta.txt"), b"world!").expect("write beta");
+        fs::create_dir(tmp.path().join("child_dir")).expect("mkdir child_dir");
+
+        let link = tmp.path().join("link_out");
+        #[cfg(unix)]
+        let link_created = std::os::unix::fs::symlink(outside.path(), &link).is_ok();
+        #[cfg(windows)]
+        let link_created = std::process::Command::new("cmd.exe")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(outside.path())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+
+        let mut seen = Vec::new();
+        visit_dir_entries(tmp.path(), |entry| {
+            seen.push((entry.name.to_string_lossy().into_owned(), entry.kind));
+            Ok(true)
+        })
+        .expect("visit all");
+
+        assert!(seen.contains(&("alpha.txt".to_owned(), DirEntryKind::File)));
+        assert!(seen.contains(&("beta.txt".to_owned(), DirEntryKind::File)));
+        assert!(seen.contains(&("child_dir".to_owned(), DirEntryKind::Dir)));
+        if link_created {
+            assert!(seen.contains(&("link_out".to_owned(), DirEntryKind::ReparseOrSymlink)));
+        }
+
+        let mut count = 0usize;
+        visit_dir_entries(tmp.path(), |_| {
+            count += 1;
+            Ok(false)
+        })
+        .expect("early stop");
+        assert_eq!(count, 1, "returning Ok(false) must stop enumeration early");
     }
 
     #[test]
