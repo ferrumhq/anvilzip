@@ -16,14 +16,12 @@ pub const ARCHIVE_WRITE_BUF_CAPACITY: usize = 4 * 1024 * 1024;
 /// Reuses slab allocations across worker threads and the sequential writer to avoid
 /// repeated OS virtual memory allocations in the hot compression loop, releasing
 /// all memory when the pool is dropped.
-#[allow(dead_code)]
 pub(crate) struct SlabPool {
     buffers: Mutex<Vec<Vec<u8>>>,
     max_cached: usize,
     max_buf_cap: usize,
 }
 
-#[allow(dead_code)]
 impl SlabPool {
     #[must_use]
     pub(crate) fn new(max_cached: usize, max_buf_cap: usize) -> Self {

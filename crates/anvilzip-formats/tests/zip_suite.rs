@@ -824,3 +824,153 @@ fn pack_writes_extended_timestamp_extra_field_and_exact_utc_roundtrip() {
     let parsed = list_reader(Cursor::new(buf.get_ref())).unwrap();
     assert_eq!(parsed[0].modified_unix_secs, Some(1_709_210_097));
 }
+
+#[test]
+fn raw_zip_writer_omits_data_descriptor_sets_utf8_flag_and_validates_levels() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(src.join("каталог")).unwrap();
+
+    let ascii_text = "ascii compressible line\n".repeat(512);
+    let utf8_text = "utf8 compressible payload — проверка\n".repeat(512);
+    let large_5m = "pigz-single-file-block-boundary-pattern-0123456789\n".repeat(105_000);
+    let random_bin = pseudo_random(32 * 1024);
+
+    fs::write(src.join("plain.txt"), &ascii_text).unwrap();
+    fs::write(src.join("каталог/отчёт.txt"), &utf8_text).unwrap();
+    fs::write(src.join("large_5m.log"), &large_5m).unwrap();
+    fs::write(src.join("raw.bin"), &random_bin).unwrap();
+    fs::write(src.join("empty.dat"), b"").unwrap();
+
+    let archive = dir.path().join("raw_check.zip");
+    let opts = ZipPackOptions {
+        threads: 4,
+        ..ZipPackOptions::compatible()
+    };
+    pack_directory(&src, &archive, &opts).unwrap();
+
+    let bytes = fs::read(&archive).unwrap();
+    let mut raw = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
+    assert_eq!(raw.len(), 6);
+    for idx in 0..raw.len() {
+        let entry = raw.by_index_raw(idx).unwrap();
+        let name = entry.name().unwrap().into_owned();
+        let lfh_off = usize::try_from(entry.header_start()).unwrap();
+        assert_eq!(&bytes[lfh_off..lfh_off + 4], &[0x50, 0x4b, 0x03, 0x04]);
+        let flags = u16::from_le_bytes([bytes[lfh_off + 6], bytes[lfh_off + 7]]);
+        assert_eq!(
+            flags & 0x0008,
+            0,
+            "data descriptor bit 3 must be 0 for zipfldr.dll compatibility on {name}"
+        );
+        let expected_utf8 = if name.is_ascii() { 0 } else { 0x0800 };
+        assert_eq!(
+            flags & 0x0800,
+            expected_utf8,
+            "UTF-8 flag mismatch on {name}"
+        );
+    }
+
+    let dest = dir.path().join("out");
+    extract_file(&archive, &dest, ExtractionPolicy::default()).unwrap();
+    assert_eq!(
+        fs::read_to_string(dest.join("plain.txt")).unwrap(),
+        ascii_text
+    );
+    assert_eq!(
+        fs::read_to_string(dest.join("каталог/отчёт.txt")).unwrap(),
+        utf8_text
+    );
+    assert_eq!(
+        fs::read_to_string(dest.join("large_5m.log")).unwrap(),
+        large_5m
+    );
+    assert_eq!(fs::read(dest.join("raw.bin")).unwrap(), random_bin);
+    assert_eq!(fs::read(dest.join("empty.dat")).unwrap(), b"");
+
+    // Verify out-of-range compression levels return InvalidInput.
+    let bad_deflate = ZipPackOptions {
+        compression_level: Some(10),
+        ..ZipPackOptions::compatible()
+    };
+    let err_deflate = pack_directory(&src, &dir.path().join("bad1.zip"), &bad_deflate).unwrap_err();
+    assert!(matches!(
+        err_deflate,
+        AnvilZipError::Io(ref e) if e.kind() == io::ErrorKind::InvalidInput
+    ));
+
+    let bad_zstd = ZipPackOptions {
+        compression_level: Some(999),
+        ..ZipPackOptions::with_zstd()
+    };
+    let err_zstd = pack_directory(&src, &dir.path().join("bad2.zip"), &bad_zstd).unwrap_err();
+    assert!(matches!(
+        err_zstd,
+        AnvilZipError::Io(ref e) if e.kind() == io::ErrorKind::InvalidInput
+    ));
+}
+
+#[test]
+fn pigz_single_large_file_matches_single_threaded_crc_and_ratio() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+
+    let mut payload = Vec::with_capacity(6 * 1024 * 1024);
+    for i in 0..80_000usize {
+        let line = format!(
+            "[2026-12-25] worker={} block={:04} status=ok payload=anvilzip_pigz_window\n",
+            i % 8,
+            i % 256
+        );
+        payload.extend_from_slice(line.as_bytes());
+    }
+    fs::write(src.join("single_6m.log"), &payload).unwrap();
+
+    let single_zip = dir.path().join("single.zip");
+    let pigz_zip = dir.path().join("pigz.zip");
+
+    let r1 = pack_directory(
+        &src,
+        &single_zip,
+        &ZipPackOptions {
+            threads: 1,
+            ..ZipPackOptions::compatible()
+        },
+    )
+    .unwrap();
+    let r4 = pack_directory(
+        &src,
+        &pigz_zip,
+        &ZipPackOptions {
+            threads: 4,
+            ..ZipPackOptions::compatible()
+        },
+    )
+    .unwrap();
+    assert_eq!(r4, r1);
+
+    let mut z1 = zip::ZipArchive::new(fs::File::open(&single_zip).unwrap()).unwrap();
+    let mut z4 = zip::ZipArchive::new(fs::File::open(&pigz_zip).unwrap()).unwrap();
+    let (crc1, size1) = {
+        let e = z1.by_index(0).unwrap();
+        (e.crc32(), e.compressed_size())
+    };
+    let (crc4, size4) = {
+        let mut e = z4.by_index(0).unwrap();
+        let mut decoded = Vec::new();
+        e.read_to_end(&mut decoded).unwrap();
+        assert_eq!(decoded, payload);
+        (e.crc32(), e.compressed_size())
+    };
+    assert_eq!(crc4, crc1);
+    // Sliding 32 KiB dictionary keeps Pigz ratio close to single-threaded Deflate.
+    assert!(
+        size4 <= size1 + (size1 / 20) + 4096,
+        "pigz compressed size {size4} diverged too far from single-threaded {size1}"
+    );
+
+    let dest = dir.path().join("out");
+    extract_file(&pigz_zip, &dest, ExtractionPolicy::default()).unwrap();
+    assert_eq!(fs::read(dest.join("single_6m.log")).unwrap(), payload);
+}
