@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::io::{self, Read};
 use std::rc::Rc;
 
@@ -8,7 +8,10 @@ use anvilzip_types::{
     AnvilZipError, CompressionMethod, EntryKind, EntryMetadata, QuotaKind, Result, SafeRelativePath,
 };
 
-use crate::common::{ExtractReport, copy_to_guarded, skip_reader_with_quota};
+use crate::common::{
+    ExtractReport, SlabPool, copy_to_guarded, default_worker_threads, skip_reader_with_quota,
+};
+use crate::extract_pipeline::{DiskWriterPool, SMALL_FILE_THRESHOLD, STREAM_SCRATCH_LEN};
 
 pub(crate) struct SharedCountReader<R> {
     inner: R,
@@ -54,17 +57,71 @@ pub(crate) fn extract_tar_stream<R: Read>(
     method: CompressionMethod,
     guard: &mut GuardContext,
 ) -> Result<ExtractReport> {
-    let mut archive = tar::Archive::new(stream);
-    let mut report = ExtractReport::default();
+    let threads = default_worker_threads();
+    if threads <= 1 {
+        let mut archive = tar::Archive::new(stream);
+        let mut report = ExtractReport::default();
 
-    for entry_res in archive.entries()? {
-        let mut entry = entry_res?;
-        let compressed_hint = compressed_read.get().max(1);
-        let meta = tar_entry_metadata(&entry, compressed_hint, method)?;
-        extract_tar_entry_with_meta(&mut entry, &meta, guard, &mut report)?;
+        for entry_res in archive.entries()? {
+            let mut entry = entry_res?;
+            let compressed_hint = compressed_read.get().max(1);
+            let meta = tar_entry_metadata(&entry, compressed_hint, method)?;
+            extract_tar_entry_with_meta(&mut entry, &meta, guard, &mut report)?;
+        }
+
+        return Ok(report);
     }
 
-    Ok(report)
+    let mut archive = tar::Archive::new(stream);
+    let mut dirs_created = 0u64;
+    let slab_pool = SlabPool::new((threads * 6).clamp(16, 96), SMALL_FILE_THRESHOLD);
+    let mut stream_scratch = vec![0u8; STREAM_SCRATCH_LEN];
+    let mut seen_paths: HashSet<SafeRelativePath> = HashSet::new();
+
+    let (files_extracted, bytes_written) = guard.with_parallel_session(|session| {
+        DiskWriterPool::run(session, &slab_pool, threads, |writer_handle| {
+            for entry_res in archive.entries()? {
+                let mut entry = entry_res?;
+                let compressed_hint = compressed_read.get().max(1);
+                let meta = tar_entry_metadata(&entry, compressed_hint, method)?;
+
+                if !seen_paths.insert(meta.path.clone()) {
+                    writer_handle.flush_barrier()?;
+                }
+
+                match &meta.kind {
+                    EntryKind::Directory => {
+                        session.create_directory(&meta)?;
+                        dirs_created = dirs_created.saturating_add(1);
+                    }
+                    EntryKind::File => {
+                        writer_handle.submit_reader_entry(meta, &mut entry, &mut stream_scratch)?;
+                    }
+                    EntryKind::Symlink { target } => {
+                        session.validate_entry(&meta)?;
+                        return Err(AnvilZipError::SymlinkBlocked {
+                            path: meta.path.as_str().to_owned(),
+                            target: target.clone(),
+                        });
+                    }
+                    EntryKind::Hardlink { target } => {
+                        session.validate_entry(&meta)?;
+                        return Err(AnvilZipError::HardlinkBlocked {
+                            path: meta.path.as_str().to_owned(),
+                            target: target.clone(),
+                        });
+                    }
+                }
+            }
+            Ok(())
+        })
+    })?;
+
+    Ok(ExtractReport {
+        files_extracted,
+        dirs_created,
+        bytes_written,
+    })
 }
 
 pub(crate) fn extract_many_from_tar_stream<R: Read>(
