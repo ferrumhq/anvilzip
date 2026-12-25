@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use anvilzip_types::{Result, SafeRelativePath};
@@ -10,10 +10,21 @@ use crate::motw::propagate_motw;
 use crate::quota::{QuotaWriter, extract_anvilzip_error};
 
 const PROGRESS_WRITE_STRIDE_BYTES: u64 = 256 * 1024;
+const MIN_WRITE_BUF_BYTES: usize = 4 * 1024;
+const MAX_WRITE_BUF_BYTES: usize = 256 * 1024;
 
 pub(super) enum GuardedWriter {
-    File(File),
+    File(BufWriter<File>),
     Sink(io::Sink),
+}
+
+impl GuardedWriter {
+    pub(super) fn buffered_file(file: File, expected_size: u64) -> Self {
+        let capacity = usize::try_from(expected_size)
+            .unwrap_or(MAX_WRITE_BUF_BYTES)
+            .clamp(MIN_WRITE_BUF_BYTES, MAX_WRITE_BUF_BYTES);
+        Self::File(BufWriter::with_capacity(capacity, file))
+    }
 }
 
 impl Write for GuardedWriter {

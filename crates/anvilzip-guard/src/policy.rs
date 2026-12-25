@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io;
@@ -6,7 +7,11 @@ use std::path::{Path, PathBuf};
 use anvilzip_types::{AnvilZipError, EntryKind, EntryMetadata, QuotaKind, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::fs_guard::{ensure_parent_dirs, resolve_within_root};
+#[cfg(windows)]
+use crate::fs_guard::is_windows_reparse_point;
+use crate::fs_guard::{
+    ensure_contained_and_no_link, ensure_parent_dirs_cached, resolve_within_root_with_hint,
+};
 use crate::motw::{MotwTag, read_motw};
 use crate::quota::{QuotaConfig, QuotaWriter};
 
@@ -138,6 +143,8 @@ impl ExtractionPolicy {
 /// and Mark-of-the-Web propagation across a single extraction session.
 pub struct GuardContext {
     canonical_root: PathBuf,
+    verified_dirs: HashSet<PathBuf>,
+    canonicalize_restricted: bool,
     pub(super) policy: ExtractionPolicy,
     entries_seen: u64,
     pub(super) files_extracted: u64,
@@ -154,6 +161,8 @@ impl fmt::Debug for GuardContext {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GuardContext")
             .field("canonical_root", &self.canonical_root)
+            .field("verified_dirs_count", &self.verified_dirs.len())
+            .field("canonicalize_restricted", &self.canonicalize_restricted)
             .field("policy", &self.policy)
             .field("entries_seen", &self.entries_seen)
             .field("files_extracted", &self.files_extracted)
@@ -181,8 +190,8 @@ impl GuardContext {
         if !dest_root.is_dir() {
             fs::create_dir_all(dest_root)?;
         }
-        let canonical_root = match fs::canonicalize(dest_root) {
-            Ok(p) => p,
+        let (canonical_root, canonicalize_restricted) = match fs::canonicalize(dest_root) {
+            Ok(p) => (p, false),
             // Inside Windows AppContainer, `GetFinalPathNameByHandleW` fails with
             // `PermissionDenied` when parent directories above `dest_root` are unreadable;
             // accept an already-absolute, non-reparse-point directory provided by the broker.
@@ -190,21 +199,21 @@ impl GuardContext {
             Err(err)
                 if err.kind() == io::ErrorKind::PermissionDenied && dest_root.is_absolute() =>
             {
-                use std::os::windows::fs::MetadataExt;
-                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
                 let meta = fs::symlink_metadata(dest_root)?;
                 if !meta.is_dir()
                     || meta.file_type().is_symlink()
-                    || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                    || is_windows_reparse_point(&meta)
                 {
                     return Err(AnvilZipError::Io(err));
                 }
-                dest_root.to_path_buf()
+                (dest_root.to_path_buf(), true)
             }
             Err(err) => return Err(AnvilZipError::Io(err)),
         };
         Ok(Self {
             canonical_root,
+            verified_dirs: HashSet::new(),
+            canonicalize_restricted,
             policy,
             entries_seen: 0,
             files_extracted: 0,
@@ -339,13 +348,7 @@ impl GuardContext {
         Ok(())
     }
 
-    /// Validates an entry's kind, link policy, declared size quotas, and destination path.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AnvilZipError::SymlinkBlocked`], [`AnvilZipError::HardlinkBlocked`],
-    /// [`AnvilZipError::QuotaExceeded`], [`AnvilZipError::RootEscape`], or [`AnvilZipError::Io`].
-    pub fn validate_entry(&mut self, entry: &EntryMetadata) -> Result<PathBuf> {
+    fn validate_entry_policy(&mut self, entry: &EntryMetadata) -> Result<()> {
         self.entries_seen = self.entries_seen.saturating_add(1);
         if let Some(max_entries) = self.policy.max_entries
             && self.entries_seen > max_entries
@@ -396,7 +399,22 @@ impl GuardContext {
             }
         }
 
-        resolve_within_root(&self.canonical_root, &entry.path)
+        Ok(())
+    }
+
+    /// Validates an entry's kind, link policy, declared size quotas, and destination path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AnvilZipError::SymlinkBlocked`], [`AnvilZipError::HardlinkBlocked`],
+    /// [`AnvilZipError::QuotaExceeded`], [`AnvilZipError::RootEscape`], or [`AnvilZipError::Io`].
+    pub fn validate_entry(&mut self, entry: &EntryMetadata) -> Result<PathBuf> {
+        self.validate_entry_policy(entry)?;
+        resolve_within_root_with_hint(
+            &self.canonical_root,
+            &entry.path,
+            &mut self.canonicalize_restricted,
+        )
     }
 }
 
@@ -407,16 +425,86 @@ impl GuardContext {
     ///
     /// Returns policy, root-escape, or filesystem I/O errors.
     pub fn create_directory(&mut self, entry: &EntryMetadata) -> Result<PathBuf> {
-        self.validate_entry(entry)?;
-        let target = ensure_parent_dirs(&self.canonical_root, &entry.path)?;
-        match fs::create_dir(&target) {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(err) => return Err(AnvilZipError::Io(err)),
+        self.validate_entry_policy(entry)?;
+        let target = ensure_parent_dirs_cached(
+            &self.canonical_root,
+            &entry.path,
+            &mut self.verified_dirs,
+            &mut self.canonicalize_restricted,
+        )?;
+        if !self.verified_dirs.contains(&target) {
+            match fs::create_dir(&target) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(AnvilZipError::Io(err)),
+            }
+            let is_dir = ensure_contained_and_no_link(
+                &target,
+                &self.canonical_root,
+                &mut self.canonicalize_restricted,
+            )?;
+            if is_dir {
+                self.verified_dirs.insert(target.clone());
+            }
         }
         self.dirs_created = self.dirs_created.saturating_add(1);
         self.notify_progress(0);
-        resolve_within_root(&self.canonical_root, &entry.path)
+        Ok(target)
+    }
+
+    fn open_guarded_writer(
+        &mut self,
+        dest_path: &Path,
+        expected_size: u64,
+    ) -> Result<(GuardedWriter, bool)> {
+        match self.policy.conflict_policy {
+            ConflictPolicy::Fail | ConflictPolicy::Skip => {
+                match OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(dest_path)
+                {
+                    Ok(file) => Ok((GuardedWriter::buffered_file(file, expected_size), false)),
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                        ensure_contained_and_no_link(
+                            dest_path,
+                            &self.canonical_root,
+                            &mut self.canonicalize_restricted,
+                        )?;
+                        if self.policy.conflict_policy == ConflictPolicy::Fail {
+                            Err(AnvilZipError::FileAlreadyExists {
+                                path: dest_path.to_path_buf(),
+                            })
+                        } else {
+                            Ok((GuardedWriter::Sink(io::sink()), true))
+                        }
+                    }
+                    Err(err) => {
+                        if err.kind() == io::ErrorKind::PermissionDenied {
+                            ensure_contained_and_no_link(
+                                dest_path,
+                                &self.canonical_root,
+                                &mut self.canonicalize_restricted,
+                            )?;
+                        }
+                        Err(AnvilZipError::Io(err))
+                    }
+                }
+            }
+            ConflictPolicy::Overwrite => {
+                ensure_contained_and_no_link(
+                    dest_path,
+                    &self.canonical_root,
+                    &mut self.canonicalize_restricted,
+                )?;
+                let file = OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(dest_path)?;
+                Ok((GuardedWriter::buffered_file(file, expected_size), false))
+            }
+        }
     }
 
     /// Validates `entry`, prepares parent directories without following symlinks, and
@@ -427,42 +515,16 @@ impl GuardContext {
     /// Returns [`AnvilZipError::FileAlreadyExists`] under [`ConflictPolicy::Fail`], or
     /// policy, quota, root-escape, or filesystem I/O errors.
     pub fn create_file(&mut self, entry: &EntryMetadata) -> Result<GuardedFile<'_>> {
-        self.validate_entry(entry)?;
+        self.validate_entry_policy(entry)?;
         self.check_free_space(0, true)?;
-        let dest_path = ensure_parent_dirs(&self.canonical_root, &entry.path)?;
-
-        let (target_writer, skipped) = match self.policy.conflict_policy {
-            ConflictPolicy::Fail => match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&dest_path)
-            {
-                Ok(file) => (GuardedWriter::File(file), false),
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                    return Err(AnvilZipError::FileAlreadyExists { path: dest_path });
-                }
-                Err(err) => return Err(AnvilZipError::Io(err)),
-            },
-            ConflictPolicy::Skip => match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&dest_path)
-            {
-                Ok(file) => (GuardedWriter::File(file), false),
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                    (GuardedWriter::Sink(io::sink()), true)
-                }
-                Err(err) => return Err(AnvilZipError::Io(err)),
-            },
-            ConflictPolicy::Overwrite => {
-                let file = OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .open(&dest_path)?;
-                (GuardedWriter::File(file), false)
-            }
-        };
+        let dest_path = ensure_parent_dirs_cached(
+            &self.canonical_root,
+            &entry.path,
+            &mut self.verified_dirs,
+            &mut self.canonicalize_restricted,
+        )?;
+        let (target_writer, skipped) =
+            self.open_guarded_writer(&dest_path, entry.uncompressed_size)?;
 
         let quota = QuotaConfig {
             max_entry_bytes: self.policy.max_entry_bytes,
