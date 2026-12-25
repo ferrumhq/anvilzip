@@ -18,6 +18,7 @@ use crate::platform::{apply_worker_sandbox, query_volume_space};
 
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(50);
 const LIST_BUF_CAPACITY: usize = 64 * 1024;
+const EXTRACT_BUF_CAPACITY: usize = 256 * 1024;
 
 /// Entry point executed inside the isolated worker process.
 ///
@@ -195,6 +196,7 @@ fn handle_extract(
     let detected = resolve_container(&mut file, format)?;
     let stream = OffsetReader::new(file, detected.offset)?;
     let archive_bytes = stream.logical_len();
+    let stream = io::BufReader::with_capacity(EXTRACT_BUF_CAPACITY, stream);
     let mut guard = GuardContext::new(dest_root, policy)?
         .with_motw(motw)
         .with_archive_size(Some(archive_bytes));
