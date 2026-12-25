@@ -21,7 +21,7 @@ use crate::quota::{QuotaConfig, QuotaWriter};
 mod guarded_file;
 
 pub use guarded_file::GuardedFile;
-pub(crate) use guarded_file::{GuardedWriter, PROGRESS_WRITE_STRIDE_BYTES};
+pub(crate) use guarded_file::{GuardedWriter, PROGRESS_WRITE_STRIDE_BYTES, apply_modified_time};
 
 const GIB: u64 = 1024 * 1024 * 1024;
 const MIB: u64 = 1024 * 1024;
@@ -598,6 +598,7 @@ impl GuardContext {
             ctx: self,
             entry_path: entry.path.clone(),
             dest_path,
+            modified_unix_secs: entry.modified_unix_secs,
             writer: Some(QuotaWriter::new(target_writer, quota)),
             last_reported_bytes: 0,
             skipped,

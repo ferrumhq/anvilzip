@@ -15,6 +15,7 @@ use crate::motw::{MotwTag, apply_motw_before_close};
 use crate::policy::{
     ConflictPolicy, DISK_SPACE_CHECK_STRIDE_BYTES, ExtractionPolicy, FreeSpaceGuard, GuardContext,
     GuardedWriter, PROGRESS_WRITE_STRIDE_BYTES, ProgressCallback, ProgressSnapshot,
+    apply_modified_time,
 };
 use crate::quota::{QuotaConfig, QuotaWriter, extract_anvilzip_error};
 
@@ -128,9 +129,70 @@ impl ParallelGuard<'_> {
         self.total_bytes_processed.load(Ordering::Acquire)
     }
 
+    /// Validates entry policy, link restrictions, and declared entry-size quotas.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AnvilZipError::SymlinkBlocked`], [`AnvilZipError::HardlinkBlocked`],
+    /// or [`AnvilZipError::QuotaExceeded`].
+    pub fn validate_entry(&self, entry: &EntryMetadata) -> Result<()> {
+        self.validate_entry_common(entry, None)
+    }
+
+    /// Validates and creates a directory entry within the extraction root without
+    /// following symlinks or reparse points, caching newly verified segments.
+    ///
+    /// # Errors
+    ///
+    /// Returns policy, root-escape, or filesystem I/O errors.
+    pub fn create_directory(&self, entry: &EntryMetadata) -> Result<()> {
+        self.validate_entry_common(entry, None)?;
+        if !matches!(entry.kind, EntryKind::Directory) {
+            return Err(AnvilZipError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("expected directory entry for `{}`", entry.path),
+            )));
+        }
+
+        let target = entry.path.join_onto(self.canonical_root);
+        if !self.preverified_dirs.contains(&target) {
+            let mut extra = lock_or_recover(&self.extra_verified, "extra_verified");
+            if !extra.contains(&target) {
+                let mut restricted = self.canonicalize_restricted.load(Ordering::Relaxed);
+                let mut current = self.canonical_root.to_path_buf();
+                for component in entry.path.components() {
+                    current.push(component);
+                    if self.preverified_dirs.contains(&current) || extra.contains(&current) {
+                        continue;
+                    }
+                    match fs::create_dir(&current) {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                        Err(err) => return Err(AnvilZipError::Io(err)),
+                    }
+                    let is_dir = ensure_contained_and_no_link(
+                        &current,
+                        self.canonical_root,
+                        &mut restricted,
+                    )?;
+                    if is_dir {
+                        extra.insert(current.clone());
+                    }
+                }
+                if restricted {
+                    self.canonicalize_restricted.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+
+        self.dirs_created.fetch_add(1, Ordering::Relaxed);
+        self.notify_progress(0);
+        Ok(())
+    }
+
     /// Validates quotas, checks parent safety, writes `data` directly to disk without
-    /// an intermediate `BufWriter`, and applies single-pass Mark-of-the-Web before
-    /// closing the file handle.
+    /// an intermediate `BufWriter`, restores modification time on the open handle, and
+    /// applies single-pass Mark-of-the-Web before closing the file handle.
     ///
     /// # Errors
     ///
@@ -153,6 +215,8 @@ impl ParallelGuard<'_> {
             remove_uncommitted(&dest_path);
             return Err(AnvilZipError::Io(err));
         }
+
+        apply_modified_time(&file, entry.modified_unix_secs);
 
         if self.policy.propagate_motw
             && let Some(motw) = self.source_motw
@@ -212,6 +276,7 @@ impl ParallelGuard<'_> {
             guard: self,
             entry_path: entry.path.clone(),
             dest_path,
+            modified_unix_secs: entry.modified_unix_secs,
             writer: Some(QuotaWriter::new(target_writer, quota)),
             last_reported_bytes: 0,
             skipped,
@@ -489,6 +554,7 @@ pub struct ParallelGuardedFile<'a> {
     guard: &'a ParallelGuard<'a>,
     entry_path: SafeRelativePath,
     dest_path: PathBuf,
+    modified_unix_secs: Option<i64>,
     writer: Option<QuotaWriter<GuardedWriter>>,
     last_reported_bytes: u64,
     skipped: bool,
@@ -501,33 +567,41 @@ impl ParallelGuardedFile<'_> {
         &self.dest_path
     }
 
-    /// Flushes the file, applies single-pass MoTW before closing the handle, and
-    /// commits extracted byte and file counters to the owning [`ParallelGuard`].
+    /// Flushes the file, restores its modification timestamp on the open handle,
+    /// applies single-pass MoTW before closing the handle, and commits extracted
+    /// byte and file counters to the owning [`ParallelGuard`].
     ///
     /// # Errors
     ///
     /// Returns quota, MoTW, or filesystem I/O errors.
     pub fn finish(mut self) -> Result<u64> {
-        let mut writer = self.writer.take();
-        let written = if let Some(w) = writer.as_mut() {
-            w.flush().map_err(extract_anvilzip_error)?;
-            w.bytes_written()
-        } else {
-            0
+        let (written, raw_writer) = match self.writer.take() {
+            Some(mut w) => {
+                w.flush().map_err(extract_anvilzip_error)?;
+                let written = w.bytes_written();
+                (written, Some(w.into_inner()))
+            }
+            None => (0, None),
         };
 
         if self.skipped {
-            drop(writer);
+            drop(raw_writer);
             self.committed = true;
             return Ok(0);
+        }
+
+        if let Some(ref rw) = raw_writer {
+            rw.apply_mtime(self.modified_unix_secs);
         }
 
         if self.guard.policy.propagate_motw
             && let Some(motw) = self.guard.source_motw
         {
-            apply_motw_before_close(&self.dest_path, motw, &self.entry_path, || drop(writer))?;
+            apply_motw_before_close(&self.dest_path, motw, &self.entry_path, || {
+                drop(raw_writer);
+            })?;
         } else {
-            drop(writer);
+            drop(raw_writer);
         }
 
         self.guard
