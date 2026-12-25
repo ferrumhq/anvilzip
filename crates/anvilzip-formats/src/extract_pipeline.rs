@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::Instant;
 
+#[cfg(feature = "rar")]
+use anvilzip_guard::ParallelGuardedFile;
 use anvilzip_guard::{ParallelGuard, extract_anvilzip_error};
 use anvilzip_types::{AnvilZipError, EntryMetadata, Result, SafeRelativePath};
 use tracing::warn;
@@ -260,6 +262,12 @@ impl<'a> DiskWriterHandle<'a> {
         self.guard
     }
 
+    #[cfg(feature = "rar")]
+    #[must_use]
+    pub(crate) const fn pool(&self) -> &'a SlabPool {
+        self.pool
+    }
+
     #[must_use]
     pub(crate) fn is_aborted(&self) -> bool {
         self.shared.aborted.load(Ordering::Acquire)
@@ -452,6 +460,116 @@ impl<'a> DiskWriterHandle<'a> {
             io::ErrorKind::BrokenPipe,
             "disk writer pool aborted due to an earlier error",
         ))
+    }
+}
+
+#[cfg(feature = "rar")]
+enum SpillState<'a> {
+    Buffered(Vec<u8>),
+    Streaming(Box<ParallelGuardedFile<'a>>),
+    Done,
+}
+
+/// `Write` adapter for push-based decoders (`unrar-rs::copy_to`) that buffers up to
+/// `SMALL_FILE_THRESHOLD` bytes in a [`SlabPool`] buffer and seamlessly spills to a
+/// streaming [`ParallelGuardedFile`] if the stream exceeds the threshold.
+#[cfg(feature = "rar")]
+pub(crate) struct SlabSpillWriter<'a> {
+    handle: &'a DiskWriterHandle<'a>,
+    meta: Option<EntryMetadata>,
+    state: SpillState<'a>,
+}
+
+#[cfg(feature = "rar")]
+impl<'a> SlabSpillWriter<'a> {
+    pub(crate) fn new(handle: &'a DiskWriterHandle<'a>, meta: EntryMetadata) -> Self {
+        let cap = usize::try_from(meta.uncompressed_size)
+            .unwrap_or(SMALL_FILE_THRESHOLD)
+            .min(SMALL_FILE_THRESHOLD);
+        let buf = handle.pool().acquire(cap);
+        Self {
+            handle,
+            meta: Some(meta),
+            state: SpillState::Buffered(buf),
+        }
+    }
+
+    pub(crate) fn finish(mut self) -> Result<()> {
+        match std::mem::replace(&mut self.state, SpillState::Done) {
+            SpillState::Buffered(buf) => {
+                if let Some(meta) = self.meta.take() {
+                    self.handle.submit(meta, buf)?;
+                } else {
+                    self.handle.pool().release(buf);
+                }
+                Ok(())
+            }
+            SpillState::Streaming(guarded) => {
+                let written = guarded.finish()?;
+                self.handle.record_direct_file(written);
+                Ok(())
+            }
+            SpillState::Done => Ok(()),
+        }
+    }
+}
+
+#[cfg(feature = "rar")]
+impl Write for SlabSpillWriter<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if self.handle.is_aborted() {
+            return Err(io::Error::other(DiskWriterHandle::aborted_error()));
+        }
+        match &mut self.state {
+            SpillState::Buffered(buf) => {
+                if buf.len().saturating_add(data.len()) <= SMALL_FILE_THRESHOLD {
+                    buf.extend_from_slice(data);
+                    return Ok(data.len());
+                }
+                let Some(meta) = self.meta.take() else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "slab spill writer missing metadata",
+                    ));
+                };
+                let mut guarded = self
+                    .handle
+                    .guard()
+                    .create_file(&meta)
+                    .map_err(io::Error::other)?;
+                let prev = match std::mem::replace(&mut self.state, SpillState::Done) {
+                    SpillState::Buffered(b) => b,
+                    _ => Vec::new(),
+                };
+                let write_prev = guarded.write_all(&prev);
+                self.handle.pool().release(prev);
+                write_prev?;
+                guarded.write_all(data)?;
+                self.state = SpillState::Streaming(Box::new(guarded));
+                Ok(data.len())
+            }
+            SpillState::Streaming(guarded) => guarded.write(data),
+            SpillState::Done => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "slab spill writer already finalized",
+            )),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match &mut self.state {
+            SpillState::Streaming(guarded) => guarded.flush(),
+            SpillState::Buffered(_) | SpillState::Done => Ok(()),
+        }
+    }
+}
+
+#[cfg(feature = "rar")]
+impl Drop for SlabSpillWriter<'_> {
+    fn drop(&mut self) {
+        if let SpillState::Buffered(buf) = std::mem::replace(&mut self.state, SpillState::Done) {
+            self.handle.pool().release(buf);
+        }
     }
 }
 
