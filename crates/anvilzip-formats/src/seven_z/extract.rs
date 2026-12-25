@@ -1,15 +1,18 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek};
 use std::path::Path;
 
-use anvilzip_guard::{ExtractionPolicy, GuardContext};
+use anvilzip_guard::{ExtractionPolicy, GuardContext, ParallelGuard};
 use anvilzip_types::{
     AnvilZipError, EntryKind, EntryMetadata, QuotaKind, Result, SafeRelativePath,
 };
 use sevenz_rust2::{Archive, BlockDecoder, Password};
 
-use crate::common::{ExtractReport, copy_to_guarded, skip_reader_with_quota};
+use crate::common::{ExtractReport, SlabPool, copy_to_guarded, skip_reader_with_quota};
+use crate::extract_pipeline::{
+    DiskWriterHandle, DiskWriterPool, SMALL_FILE_THRESHOLD, STREAM_SCRATCH_LEN,
+};
 use crate::seven_z::{
     block_packed_size, collect_metadata, default_threads, entry_metadata, map_7z_block_error,
     map_7z_open_error, map_block_method, map_encrypted_decode_error,
@@ -94,10 +97,33 @@ pub fn extract_reader_with_password<R: Read + Seek>(
     let threads = default_threads();
     let mut report = ExtractReport::default();
 
+    guard.precreate_parent_dirs(
+        metadata
+            .iter()
+            .filter(|m| matches!(m.kind, EntryKind::File))
+            .map(|m| &m.path),
+    )?;
+
     for (idx, file) in archive.files.iter().enumerate() {
         if !file.has_stream {
             extract_streamless_entry(&metadata[idx], guard, &mut report)?;
         }
+    }
+
+    let worker_threads = usize::try_from(threads).unwrap_or(1);
+    if worker_threads > 1 && archive.files.len() >= 2 && !archive.blocks.is_empty() {
+        extract_blocks_pipelined(
+            &archive,
+            &metadata,
+            &pw,
+            has_password,
+            threads,
+            worker_threads,
+            &mut reader,
+            guard,
+            &mut report,
+        )?;
+        return Ok(report);
     }
 
     for block_index in 0..archive.blocks.len() {
@@ -509,6 +535,124 @@ fn extract_streamed_entry(
         }
         EntryKind::Hardlink { target } => {
             guard.validate_entry(meta)?;
+            return Err(AnvilZipError::HardlinkBlocked {
+                path: meta.path.as_str().to_owned(),
+                target: target.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_blocks_pipelined<R: Read + Seek>(
+    archive: &Archive,
+    metadata: &[EntryMetadata],
+    pw: &Password,
+    has_password: bool,
+    threads: u32,
+    worker_threads: usize,
+    reader: &mut R,
+    guard: &mut GuardContext,
+    report: &mut ExtractReport,
+) -> Result<()> {
+    let slab_pool = SlabPool::new((worker_threads * 6).clamp(16, 96), SMALL_FILE_THRESHOLD);
+    let mut stream_scratch = vec![0u8; STREAM_SCRATCH_LEN];
+    let mut seen_paths: HashSet<SafeRelativePath> = HashSet::new();
+    let mut pipelined_dirs = 0u64;
+
+    let (pipelined_files, pipelined_bytes) = guard.with_parallel_session(|session| {
+        DiskWriterPool::run(session, &slab_pool, worker_threads, |writer_handle| {
+            for block_index in 0..archive.blocks.len() {
+                let (_, block_encrypted) = map_block_method(&archive.blocks[block_index]);
+                let start = archive.stream_map.block_first_file_index[block_index];
+                let mut file_idx = start;
+                let mut callback_err: Option<AnvilZipError> = None;
+
+                let decoder = BlockDecoder::new(threads, block_index, archive, pw, reader);
+                let decode_res = decoder.for_each_entries(&mut |entry, entry_reader| {
+                    let current = file_idx;
+                    file_idx += 1;
+                    if !entry.has_stream {
+                        return Ok(true);
+                    }
+
+                    let meta = &metadata[current];
+                    if !seen_paths.insert(meta.path.clone())
+                        && let Err(err) = writer_handle.flush_barrier()
+                    {
+                        callback_err = Some(err);
+                        return Ok(false);
+                    }
+
+                    let step_res = extract_streamed_entry_pipelined(
+                        meta,
+                        entry_reader,
+                        session,
+                        writer_handle,
+                        &mut stream_scratch,
+                        &mut pipelined_dirs,
+                    );
+                    if let Err(err) = step_res {
+                        callback_err = Some(map_encrypted_decode_error(
+                            err,
+                            meta.encrypted || block_encrypted,
+                            has_password,
+                        ));
+                        return Ok(false);
+                    }
+                    Ok(true)
+                });
+
+                if let Some(err) = callback_err {
+                    return Err(err);
+                }
+                decode_res.map_err(|err| map_7z_block_error(err, block_encrypted, has_password))?;
+            }
+            Ok(())
+        })
+    })?;
+
+    report.files_extracted = report.files_extracted.saturating_add(pipelined_files);
+    report.dirs_created = report.dirs_created.saturating_add(pipelined_dirs);
+    report.bytes_written = report.bytes_written.saturating_add(pipelined_bytes);
+    Ok(())
+}
+
+fn extract_streamed_entry_pipelined(
+    meta: &EntryMetadata,
+    reader: &mut dyn Read,
+    session: &ParallelGuard<'_>,
+    writer_handle: &DiskWriterHandle<'_>,
+    scratch: &mut [u8],
+    dirs_created: &mut u64,
+) -> Result<()> {
+    match &meta.kind {
+        EntryKind::Directory => {
+            session.create_directory(meta)?;
+            *dirs_created = dirs_created.saturating_add(1);
+        }
+        EntryKind::File => {
+            writer_handle.submit_reader_entry(meta.clone(), reader, scratch)?;
+        }
+        EntryKind::Symlink { .. } => {
+            let mut target_buf = Vec::new();
+            reader
+                .take(MAX_SYMLINK_TARGET_BYTES)
+                .read_to_end(&mut target_buf)?;
+            let target = String::from_utf8_lossy(&target_buf).into_owned();
+            let mut with_target = meta.clone();
+            with_target.kind = EntryKind::Symlink {
+                target: target.clone(),
+            };
+            session.validate_entry(&with_target)?;
+            return Err(AnvilZipError::SymlinkBlocked {
+                path: meta.path.as_str().to_owned(),
+                target,
+            });
+        }
+        EntryKind::Hardlink { target } => {
+            session.validate_entry(meta)?;
             return Err(AnvilZipError::HardlinkBlocked {
                 path: meta.path.as_str().to_owned(),
                 target: target.clone(),

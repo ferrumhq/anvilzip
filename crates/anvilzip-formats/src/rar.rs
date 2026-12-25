@@ -10,7 +10,7 @@
 // words, is included in license, or in documentation if license
 // is not available, and in source code comments of resulting package.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs::File;
 use std::io::{self, Read, Seek};
 use std::path::Path;
@@ -22,7 +22,8 @@ use anvilzip_types::{
 };
 use unrar_rs::{HostOs, LimitKind, MemberInfo, RarArchive, RarError};
 
-use crate::common::ExtractReport;
+use crate::common::{ExtractReport, SlabPool, default_worker_threads};
+use crate::extract_pipeline::{DiskWriterPool, SMALL_FILE_THRESHOLD, SlabSpillWriter};
 
 /// Lists all entries in a `.rar` archive from header metadata without decompressing payloads.
 ///
@@ -101,11 +102,83 @@ pub fn extract_reader_with_password<R: Read + Seek + Send + 'static>(
         .map(|member| member_to_metadata(&member))
         .collect::<Result<_>>()?;
 
-    let mut report = ExtractReport::default();
-    for (idx, meta) in entries.iter().enumerate() {
-        extract_member(&mut archive, idx, meta, has_password, guard, &mut report)?;
+    guard.precreate_parent_dirs(
+        entries
+            .iter()
+            .filter(|m| matches!(m.kind, EntryKind::File))
+            .map(|m| &m.path),
+    )?;
+
+    let threads = default_worker_threads();
+    if threads <= 1 || entries.len() < 2 {
+        let mut report = ExtractReport::default();
+        for (idx, meta) in entries.iter().enumerate() {
+            extract_member(&mut archive, idx, meta, has_password, guard, &mut report)?;
+        }
+        return Ok(report);
     }
-    Ok(report)
+
+    let slab_pool = SlabPool::new((threads * 6).clamp(16, 96), SMALL_FILE_THRESHOLD);
+    let mut seen_paths: HashSet<SafeRelativePath> = HashSet::with_capacity(entries.len());
+    let mut dirs_created = 0u64;
+
+    let (files_extracted, bytes_written) = guard.with_parallel_session(|session| {
+        DiskWriterPool::run(session, &slab_pool, threads, |writer_handle| {
+            for (idx, meta) in entries.iter().enumerate() {
+                if !seen_paths.insert(meta.path.clone()) {
+                    writer_handle.flush_barrier()?;
+                }
+
+                match &meta.kind {
+                    EntryKind::Directory => {
+                        session.create_directory(meta)?;
+                        dirs_created = dirs_created.saturating_add(1);
+                    }
+                    EntryKind::File => {
+                        if meta.uncompressed_size <= SMALL_FILE_THRESHOLD as u64 {
+                            let mut sink = SlabSpillWriter::new(writer_handle, meta.clone());
+                            archive
+                                .by_index(idx)
+                                .map_err(|err| map_rar_error(err, has_password))?
+                                .copy_to(&mut sink)
+                                .map_err(|err| map_rar_error(err, has_password))?;
+                            sink.finish()?;
+                        } else {
+                            let mut guarded = session.create_file(meta)?;
+                            archive
+                                .by_index(idx)
+                                .map_err(|err| map_rar_error(err, has_password))?
+                                .copy_to(&mut guarded)
+                                .map_err(|err| map_rar_error(err, has_password))?;
+                            let written = guarded.finish()?;
+                            writer_handle.record_direct_file(written);
+                        }
+                    }
+                    EntryKind::Symlink { target } => {
+                        session.validate_entry(meta)?;
+                        return Err(AnvilZipError::SymlinkBlocked {
+                            path: meta.path.as_str().to_owned(),
+                            target: target.clone(),
+                        });
+                    }
+                    EntryKind::Hardlink { target } => {
+                        session.validate_entry(meta)?;
+                        return Err(AnvilZipError::HardlinkBlocked {
+                            path: meta.path.as_str().to_owned(),
+                            target: target.clone(),
+                        });
+                    }
+                }
+            }
+            Ok(())
+        })
+    })?;
+
+    Ok(ExtractReport {
+        files_extracted,
+        dirs_created,
+        bytes_written,
+    })
 }
 
 /// Extracts a `.rar` file from disk into `dest_root`, inheriting any Windows
