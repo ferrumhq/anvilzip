@@ -2,6 +2,7 @@
 
 pub mod common;
 pub mod detect;
+pub(crate) mod extract_pipeline;
 pub mod offset_reader;
 pub mod pack;
 pub mod pe;
@@ -17,4 +18,6 @@ pub mod zip;
 
 pub use common::{ExtractReport, InputEntry, PackReport, collect_directory};
 pub use detect::{DetectedContainer, open_detected, probe_reader};
-pub use offset_reader::OffsetReader;
+pub use offset_reader::{
+    OffsetReader, PositionedFileCursor, PositionedFileSlice, SharedOffsetFile,
+};

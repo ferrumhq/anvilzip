@@ -11,12 +11,15 @@ use anvilzip_types::{
 };
 
 use crate::common::{ExtractReport, copy_to_guarded};
+use crate::offset_reader::SharedOffsetFile;
 use crate::zip::datetime::zip_datetime_to_unix_secs;
+use crate::zip::extract_parallel::{
+    extract_many_from_shared_file_with_password, extract_shared_file_with_password,
+};
 use crate::zip::{map_compression_method, map_zip_error};
 
 const MAX_SYMLINK_TARGET_BYTES: u64 = 4096;
 const LIST_BUF_CAPACITY: usize = 64 * 1024;
-const EXTRACT_BUF_CAPACITY: usize = 128 * 1024;
 const CENTRAL_DIR_HEADER_LEN: usize = 46;
 const CENTRAL_DIR_SIGNATURE: &[u8; 4] = b"PK\x01\x02";
 const EXTRA_FIELD_EXTENDED_TIMESTAMP: u16 = 0x5455;
@@ -154,8 +157,8 @@ pub fn extract_file_with_password(
     policy: ExtractionPolicy,
 ) -> Result<ExtractReport> {
     let mut guard = GuardContext::for_archive(dest_root, archive_path, policy)?;
-    let file = BufReader::with_capacity(EXTRACT_BUF_CAPACITY, File::open(archive_path)?);
-    extract_reader_with_password(file, password, &mut guard)
+    let shared = SharedOffsetFile::new(File::open(archive_path)?, 0)?;
+    extract_shared_file_with_password(shared, password, &mut guard)
 }
 
 /// Extracts the selected `targets` from a `.zip` reader through a single `guard`.
@@ -256,11 +259,17 @@ pub fn extract_one_from_file_with_password(
     policy: ExtractionPolicy,
 ) -> Result<u64> {
     let mut guard = GuardContext::for_archive(dest_root, archive_path, policy)?;
-    let file = BufReader::with_capacity(EXTRACT_BUF_CAPACITY, File::open(archive_path)?);
-    extract_one_from_reader_with_password(file, password, target, &mut guard)
+    let shared = SharedOffsetFile::new(File::open(archive_path)?, 0)?;
+    extract_many_from_shared_file_with_password(
+        shared,
+        password,
+        std::slice::from_ref(target),
+        &mut guard,
+    )
+    .map(|report| report.bytes_written)
 }
 
-fn resolve_target_indices<R: Read + Seek>(
+pub(super) fn resolve_target_indices<R: Read + Seek>(
     archive: &ZipArchive<R>,
     targets: &[SafeRelativePath],
     guard: &GuardContext,
@@ -320,7 +329,7 @@ fn resolve_target_indices<R: Read + Seek>(
     Ok(indices)
 }
 
-fn extract_entry_at<R: Read + Seek>(
+pub(super) fn extract_entry_at<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     idx: usize,
     password: Option<&str>,
@@ -457,7 +466,7 @@ fn parse_extended_timestamp_mtime(mut extra: &[u8]) -> Option<i64> {
     None
 }
 
-fn is_symlink_entry(entry: &ZipFileEntry<'_>) -> bool {
+pub(super) fn is_symlink_entry(entry: &ZipFileEntry<'_>) -> bool {
     entry.is_symlink()
         || entry
             .unix_mode()

@@ -974,3 +974,154 @@ fn pigz_single_large_file_matches_single_threaded_crc_and_ratio() {
     extract_file(&pigz_zip, &dest, ExtractionPolicy::default()).unwrap();
     assert_eq!(fs::read(dest.join("single_6m.log")).unwrap(), payload);
 }
+
+#[test]
+fn parallel_zip_extracts_mixed_small_large_zstd_and_sfx_offset_intact() {
+    use anvilzip_formats::SharedOffsetFile;
+    use anvilzip_formats::zip::{extract_many_from_shared_file, extract_shared_file};
+
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(src.join("deep/sub")).unwrap();
+
+    let small_text = "small-deflate-payload\n".repeat(512).into_bytes();
+    let small_rand = pseudo_random(48 * 1024);
+    let large_3m = {
+        let mut v = Vec::with_capacity(3 * 1024 * 1024);
+        for i in 0..48usize {
+            v.extend_from_slice(&pseudo_random(16 * 1024));
+            v.extend_from_slice(&format!("block-{i:02}-line\n").repeat(3000).into_bytes());
+        }
+        v.truncate(3 * 1024 * 1024);
+        v
+    };
+    let large_store = pseudo_random(3 * 1024 * 1024);
+
+    fs::write(src.join("deep/sub/text.txt"), &small_text).unwrap();
+    fs::write(src.join("deep/rand.bin"), &small_rand).unwrap();
+    fs::write(src.join("empty.dat"), b"").unwrap();
+    fs::write(src.join("large_deflate.log"), &large_3m).unwrap();
+    fs::write(src.join("large_store.bin"), &large_store).unwrap();
+
+    let archive = dir.path().join("mixed.zip");
+    pack_directory(&src, &archive, &ZipPackOptions::compatible()).unwrap();
+
+    // Prepend a synthetic 4 KiB SFX stub to exercise SharedOffsetFile non-zero base_offset.
+    let sfx_archive = dir.path().join("mixed_sfx.exe");
+    let mut sfx_bytes = vec![0x90u8; 4096];
+    sfx_bytes[0] = b'M';
+    sfx_bytes[1] = b'Z';
+    sfx_bytes.extend_from_slice(&fs::read(&archive).unwrap());
+    fs::write(&sfx_archive, &sfx_bytes).unwrap();
+
+    let dest_all = dir.path().join("out_sfx");
+    let mut guard = GuardContext::new(&dest_all, ExtractionPolicy::default()).unwrap();
+    let shared = SharedOffsetFile::new(fs::File::open(&sfx_archive).unwrap(), 4096).unwrap();
+    let report = extract_shared_file(shared, &mut guard).unwrap();
+    assert_eq!(report.files_extracted, 5);
+    assert_eq!(
+        fs::read(dest_all.join("deep/sub/text.txt")).unwrap(),
+        small_text
+    );
+    assert_eq!(
+        fs::read(dest_all.join("deep/rand.bin")).unwrap(),
+        small_rand
+    );
+    assert_eq!(fs::read(dest_all.join("empty.dat")).unwrap(), b"");
+    assert_eq!(
+        fs::read(dest_all.join("large_deflate.log")).unwrap(),
+        large_3m
+    );
+    assert_eq!(
+        fs::read(dest_all.join("large_store.bin")).unwrap(),
+        large_store
+    );
+
+    // Partial parallel extraction via extract_many_from_shared_file.
+    let dest_many = dir.path().join("out_many");
+    let mut guard_many = GuardContext::new(&dest_many, ExtractionPolicy::default()).unwrap();
+    let shared2 = SharedOffsetFile::new(fs::File::open(&sfx_archive).unwrap(), 4096).unwrap();
+    let targets = vec![
+        SafeRelativePath::parse("deep/sub/text.txt").unwrap(),
+        SafeRelativePath::parse("large_deflate.log").unwrap(),
+    ];
+    let rep_many = extract_many_from_shared_file(shared2, &targets, &mut guard_many).unwrap();
+    assert_eq!(rep_many.files_extracted, 2);
+    assert_eq!(
+        fs::read(dest_many.join("deep/sub/text.txt")).unwrap(),
+        small_text
+    );
+    assert_eq!(
+        fs::read(dest_many.join("large_deflate.log")).unwrap(),
+        large_3m
+    );
+    assert!(!dest_many.join("large_store.bin").exists());
+}
+
+#[test]
+fn parallel_zip_rejects_corrupt_crc_and_lying_uncompressed_size_without_oom() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+
+    // 1. Corrupt CRC32 in Central Directory on both a small and large entry.
+    fs::write(src.join("a_small.txt"), "hello world ".repeat(100)).unwrap();
+    fs::write(src.join("b_large.bin"), pseudo_random(3 * 1024 * 1024)).unwrap();
+
+    let archive = dir.path().join("corrupt.zip");
+    pack_directory(&src, &archive, &ZipPackOptions::compatible()).unwrap();
+    let mut bytes = fs::read(&archive).unwrap();
+
+    // Locate first Central Directory header ("PK\x01\x02") and flip a bit in its CRC32 (offset +16).
+    let cd_pos = bytes
+        .windows(4)
+        .position(|w| w == b"PK\x01\x02")
+        .expect("central directory signature");
+    bytes[cd_pos + 16] ^= 0xFF;
+    let bad_crc_zip = dir.path().join("bad_crc.zip");
+    fs::write(&bad_crc_zip, &bytes).unwrap();
+
+    let dest_crc = dir.path().join("out_bad_crc");
+    let err = extract_file(&bad_crc_zip, &dest_crc, ExtractionPolicy::default()).unwrap_err();
+    assert!(
+        matches!(err, AnvilZipError::CorruptArchive { .. }),
+        "expected CorruptArchive on CRC mismatch, got {err:?}"
+    );
+
+    // 2. Lying header claiming uncompressed_size = 100 while Deflate stream emits 4 MiB of zeros.
+    let bomb_zip = dir.path().join("lying_size.zip");
+    {
+        let mut zw = zip::ZipWriter::new(fs::File::create(&bomb_zip).unwrap());
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        zw.start_file("ok.txt", opts).unwrap();
+        zw.write_all(b"harmless").unwrap();
+        zw.start_file("liar.bin", opts).unwrap();
+        let zeros = vec![0u8; 64 * 1024];
+        for _ in 0..64 {
+            zw.write_all(&zeros).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+    let mut lying = fs::read(&bomb_zip).unwrap();
+    // Patch uncompressed_size (offset +24 in CD header) of the second CD entry ("liar.bin") to 100.
+    let first_cd = lying
+        .windows(4)
+        .position(|w| w == b"PK\x01\x02")
+        .expect("first CD");
+    let second_cd = lying[first_cd + 4..]
+        .windows(4)
+        .position(|w| w == b"PK\x01\x02")
+        .map(|rel| first_cd + 4 + rel)
+        .expect("second CD");
+    lying[second_cd + 24..second_cd + 28].copy_from_slice(&100u32.to_le_bytes());
+    fs::write(&bomb_zip, &lying).unwrap();
+
+    let dest_liar = dir.path().join("out_liar");
+    let err = extract_file(&bomb_zip, &dest_liar, ExtractionPolicy::default()).unwrap_err();
+    assert!(
+        matches!(err, AnvilZipError::CorruptArchive { .. }),
+        "expected CorruptArchive for lying uncompressed_size, got {err:?}"
+    );
+    assert!(!dest_liar.join("liar.bin").exists());
+}
