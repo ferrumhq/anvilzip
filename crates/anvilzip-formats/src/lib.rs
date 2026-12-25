@@ -1,7 +1,11 @@
 #![forbid(unsafe_code)]
 
 pub mod common;
+pub mod detect;
+pub mod offset_reader;
 pub mod pack;
+pub mod pe;
+mod pe_rsrc;
 #[cfg(feature = "rar")]
 pub mod rar;
 pub mod seven_z;
@@ -12,3 +16,5 @@ pub mod tar_zst;
 pub mod zip;
 
 pub use common::{ExtractReport, InputEntry, PackReport, collect_directory};
+pub use detect::{DetectedContainer, open_detected, probe_reader};
+pub use offset_reader::OffsetReader;

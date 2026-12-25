@@ -192,13 +192,15 @@ pub struct WorkerEnvelope {
 pub enum WorkerRequest {
     List {
         archive_path: PathBuf,
-        format: ArchiveFormat,
+        #[serde(default)]
+        format: Option<ArchiveFormat>,
         #[serde(with = "serde_zeroizing")]
         password: Option<Zeroizing<String>>,
     },
     Extract {
         archive_path: PathBuf,
-        format: ArchiveFormat,
+        #[serde(default)]
+        format: Option<ArchiveFormat>,
         dest_root: PathBuf,
         policy: ExtractionPolicyDto,
         #[serde(with = "serde_zeroizing")]
@@ -268,6 +270,8 @@ impl fmt::Debug for WorkerRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum WorkerResponse {
     EntriesChunk {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        format: Option<ArchiveFormat>,
         entries: Vec<EntryMetadata>,
         done: bool,
     },
@@ -298,6 +302,8 @@ impl WorkerResponse {
 #[derive(Serialize)]
 enum EntriesChunkRef<'a> {
     EntriesChunk {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        format: Option<ArchiveFormat>,
         entries: &'a [EntryMetadata],
         done: bool,
     },
@@ -352,8 +358,24 @@ pub fn write_frame<W: Write, T: Serialize>(writer: &mut W, value: &T) -> Result<
 /// Returns an error if serialization fails, a single entry exceeds [`MAX_IPC_FRAME_BYTES`],
 /// or writing to `writer` fails.
 pub fn write_entries_chunks<W: Write>(writer: &mut W, entries: &[EntryMetadata]) -> Result<()> {
+    write_entries_chunks_with_format(writer, None, entries)
+}
+
+/// Streams `entries` as one or more [`WorkerResponse::EntriesChunk`] frames annotated with
+/// the worker-resolved [`ArchiveFormat`].
+///
+/// # Errors
+///
+/// Returns an error if serialization fails, a single entry exceeds [`MAX_IPC_FRAME_BYTES`],
+/// or writing to `writer` fails.
+pub fn write_entries_chunks_with_format<W: Write>(
+    writer: &mut W,
+    format: Option<ArchiveFormat>,
+    entries: &[EntryMetadata],
+) -> Result<()> {
     write_entries_chunks_with_limits(
         writer,
+        format,
         entries,
         MAX_LIST_CHUNK_ENTRIES,
         MAX_LIST_CHUNK_FRAME_BYTES,
@@ -362,6 +384,7 @@ pub fn write_entries_chunks<W: Write>(writer: &mut W, entries: &[EntryMetadata])
 
 pub(crate) fn write_entries_chunks_with_limits<W: Write>(
     writer: &mut W,
+    format: Option<ArchiveFormat>,
     entries: &[EntryMetadata],
     max_chunk_entries: usize,
     target_frame_bytes: usize,
@@ -371,6 +394,7 @@ pub(crate) fn write_entries_chunks_with_limits<W: Write>(
         return write_frame(
             writer,
             &EntriesChunkRef::EntriesChunk {
+                format,
                 entries: &[],
                 done: true,
             },
@@ -383,6 +407,7 @@ pub(crate) fn write_entries_chunks_with_limits<W: Write>(
         loop {
             let done = offset + count == entries.len();
             let payload = serialize_frame(&EntriesChunkRef::EntriesChunk {
+                format,
                 entries: &entries[offset..offset + count],
                 done,
             })?;
@@ -640,7 +665,7 @@ mod tests {
         let secret = "super-secret-passphrase-99";
         let list_req = WorkerRequest::List {
             archive_path: PathBuf::from("secret.7z"),
-            format: ArchiveFormat::SevenZ,
+            format: Some(ArchiveFormat::SevenZ),
             password: Some(Zeroizing::new(secret.to_owned())),
         };
         let list_debug = format!("{list_req:?}");
@@ -652,7 +677,10 @@ mod tests {
         let mut cursor = Cursor::new(buf);
         let decoded_list: WorkerRequest = read_frame(&mut cursor).expect("deserialize list");
         match decoded_list {
-            WorkerRequest::List { password, .. } => {
+            WorkerRequest::List {
+                format, password, ..
+            } => {
+                assert_eq!(format, Some(ArchiveFormat::SevenZ));
                 assert_eq!(password.as_deref().map(String::as_str), Some(secret));
             }
             other => panic!("expected List, got {other:?}"),
@@ -664,7 +692,7 @@ mod tests {
         ];
         let extract_req = WorkerRequest::Extract {
             archive_path: PathBuf::from("secret.zip"),
-            format: ArchiveFormat::Zip,
+            format: Some(ArchiveFormat::Zip),
             dest_root: PathBuf::from("out"),
             policy: ExtractionPolicyDto::from(&ExtractionPolicy::default()),
             password: Some(Zeroizing::new(secret.to_owned())),
@@ -684,19 +712,31 @@ mod tests {
         let decoded_extract: WorkerRequest = read_frame(&mut cursor).expect("deserialize extract");
         match decoded_extract {
             WorkerRequest::Extract {
-                password, targets, ..
+                format,
+                password,
+                targets,
+                ..
             } => {
+                assert_eq!(format, Some(ArchiveFormat::Zip));
                 assert_eq!(password.as_deref().map(String::as_str), Some(secret));
                 assert_eq!(targets, expected_targets);
             }
             other => panic!("expected Extract, got {other:?}"),
         }
 
-        let no_pwd = WorkerRequest::List {
-            archive_path: PathBuf::from("plain.zip"),
-            format: ArchiveFormat::Zip,
+        let auto_list = WorkerRequest::List {
+            archive_path: PathBuf::from("unknown.bin"),
+            format: None,
             password: None,
         };
-        assert!(format!("{no_pwd:?}").contains("password: None"));
+        assert!(format!("{auto_list:?}").contains("password: None"));
+        let mut auto_buf = Vec::new();
+        write_frame(&mut auto_buf, &auto_list).expect("serialize auto list");
+        let decoded_auto: WorkerRequest =
+            read_frame(&mut Cursor::new(auto_buf)).expect("deserialize auto list");
+        assert!(matches!(
+            decoded_auto,
+            WorkerRequest::List { format: None, .. }
+        ));
     }
 }

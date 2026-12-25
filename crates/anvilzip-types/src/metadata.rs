@@ -13,7 +13,15 @@ pub enum ArchiveFormat {
     TarGz,
     TarXz,
     Rar,
+    Pe,
 }
+
+const ZIP_CONTAINER_EXTENSIONS: &[&str] = &[
+    "zip", "jar", "war", "ear", "apk", "aab", "ipa", "whl", "nupkg", "vsix", "xpi", "crx", "epub",
+    "docx", "xlsx", "pptx", "odt", "ods", "odp", "cbz",
+];
+
+const RAR_CONTAINER_EXTENSIONS: &[&str] = &["rar", "cbr"];
 
 impl ArchiveFormat {
     #[must_use]
@@ -29,13 +37,19 @@ impl ArchiveFormat {
         if ext.eq_ignore_ascii_case("txz") {
             return Some(Self::TarXz);
         }
-        if ext.eq_ignore_ascii_case("zip") {
-            return Some(Self::Zip);
-        }
         if ext.eq_ignore_ascii_case("7z") {
             return Some(Self::SevenZ);
         }
-        if ext.eq_ignore_ascii_case("rar") {
+        if ZIP_CONTAINER_EXTENSIONS
+            .iter()
+            .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+        {
+            return Some(Self::Zip);
+        }
+        if RAR_CONTAINER_EXTENSIONS
+            .iter()
+            .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+        {
             return Some(Self::Rar);
         }
 
@@ -69,6 +83,7 @@ impl ArchiveFormat {
             Self::TarGz => "tar.gz",
             Self::TarXz => "tar.xz",
             Self::Rar => "rar",
+            Self::Pe => "exe",
         }
     }
 
@@ -111,4 +126,82 @@ pub struct EntryMetadata {
     pub modified_unix_secs: Option<i64>,
     pub unix_mode: Option<u32>,
     pub encrypted: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::ArchiveFormat;
+
+    #[test]
+    fn from_path_recognizes_zip_and_rar_container_aliases() {
+        for ext in [
+            "zip", "ZIP", "jar", "war", "ear", "apk", "APK", "aab", "ipa", "whl", "nupkg", "vsix",
+            "xpi", "crx", "epub", "docx", "Docx", "xlsx", "pptx", "odt", "ods", "odp", "cbz",
+        ] {
+            let name = format!("package.{ext}");
+            assert_eq!(
+                ArchiveFormat::from_path(Path::new(&name)),
+                Some(ArchiveFormat::Zip),
+                "expected Zip for {name}"
+            );
+        }
+
+        for ext in ["rar", "RAR", "cbr", "CBR"] {
+            let name = format!("comic.{ext}");
+            assert_eq!(
+                ArchiveFormat::from_path(Path::new(&name)),
+                Some(ArchiveFormat::Rar),
+                "expected Rar for {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn from_path_preserves_existing_formats_and_excludes_pe_binaries() {
+        assert_eq!(
+            ArchiveFormat::from_path(Path::new("a.7z")),
+            Some(ArchiveFormat::SevenZ)
+        );
+        assert_eq!(
+            ArchiveFormat::from_path(Path::new("a.tar.zst")),
+            Some(ArchiveFormat::TarZst)
+        );
+        assert_eq!(
+            ArchiveFormat::from_path(Path::new("a.tzst")),
+            Some(ArchiveFormat::TarZst)
+        );
+        assert_eq!(
+            ArchiveFormat::from_path(Path::new("a.tar.gz")),
+            Some(ArchiveFormat::TarGz)
+        );
+        assert_eq!(
+            ArchiveFormat::from_path(Path::new("a.tgz")),
+            Some(ArchiveFormat::TarGz)
+        );
+        assert_eq!(
+            ArchiveFormat::from_path(Path::new("a.tar.xz")),
+            Some(ArchiveFormat::TarXz)
+        );
+        assert_eq!(
+            ArchiveFormat::from_path(Path::new("a.txz")),
+            Some(ArchiveFormat::TarXz)
+        );
+
+        for binary in ["app.exe", "APP.EXE", "lib.dll", "driver.sys", "plugin.ocx"] {
+            assert_eq!(
+                ArchiveFormat::from_path(Path::new(binary)),
+                None,
+                "expected None for {binary}"
+            );
+        }
+    }
+
+    #[test]
+    fn pe_format_metadata_is_read_only() {
+        assert_eq!(ArchiveFormat::Pe.extension(), "exe");
+        assert!(!ArchiveFormat::Pe.supports_creation());
+        assert_eq!(ArchiveFormat::Pe.to_string(), "exe");
+    }
 }

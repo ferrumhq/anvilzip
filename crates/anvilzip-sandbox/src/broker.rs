@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use anvilzip_formats::ExtractReport;
 use anvilzip_guard::{DiskReservePolicy, ExtractionPolicy, compute_adaptive_reserve, read_motw};
-use anvilzip_types::{ArchiveFormat, EntryMetadata, Result, SafeRelativePath};
+use anvilzip_types::{AnvilZipError, ArchiveFormat, EntryMetadata, Result, SafeRelativePath};
 use tracing::warn;
 use zeroize::Zeroizing;
 
@@ -98,6 +98,38 @@ impl Broker {
         password: Option<Zeroizing<String>>,
         cancel: Option<&CancelHandle>,
     ) -> Result<Vec<EntryMetadata>> {
+        self.list_auto_with_cancel(archive_path, Some(format), password, cancel)
+            .map(|(_, entries)| entries)
+    }
+
+    /// Detects the container format inside an isolated read-only worker process and lists
+    /// its entries, returning both the resolved [`ArchiveFormat`] and metadata list.
+    ///
+    /// # Errors
+    ///
+    /// Returns validation, format, sandbox, IPC, or I/O errors.
+    pub fn list_auto(
+        &self,
+        archive_path: &Path,
+        format_hint: Option<ArchiveFormat>,
+        password: Option<Zeroizing<String>>,
+    ) -> Result<(ArchiveFormat, Vec<EntryMetadata>)> {
+        self.list_auto_with_cancel(archive_path, format_hint, password, None)
+    }
+
+    /// Detects the container format inside an isolated read-only worker process and lists
+    /// its entries, supporting immediate termination via `cancel`.
+    ///
+    /// # Errors
+    ///
+    /// Returns validation, format, sandbox, cancellation (`Interrupted`), IPC, or I/O errors.
+    pub fn list_auto_with_cancel(
+        &self,
+        archive_path: &Path,
+        format_hint: Option<ArchiveFormat>,
+        password: Option<Zeroizing<String>>,
+        cancel: Option<&CancelHandle>,
+    ) -> Result<(ArchiveFormat, Vec<EntryMetadata>)> {
         let canonical_archive = fs::canonicalize(archive_path)?;
         let mut envelope = WorkerEnvelope {
             sandbox: SandboxPolicy {
@@ -110,15 +142,22 @@ impl Broker {
             inherited_handles: Vec::new(),
             request: WorkerRequest::List {
                 archive_path: canonical_archive,
-                format,
+                format: format_hint,
                 password,
             },
         };
 
         let max_entries = self.config.max_list_entries;
-        self.execute_with(&mut envelope, cancel, |stdout| {
+        let (detected_format, entries) = self.execute_with(&mut envelope, cancel, |stdout| {
             read_list_stream(stdout, max_entries)
-        })
+        })?;
+        let resolved_format =
+            detected_format
+                .or(format_hint)
+                .ok_or_else(|| AnvilZipError::CorruptArchive {
+                    context: "sandbox worker did not report resolved archive format".to_owned(),
+                })?;
+        Ok((resolved_format, entries))
     }
 
     /// Extracts all entries from `archive_path` into `dest_root` inside an isolated worker,
@@ -137,7 +176,7 @@ impl Broker {
     ) -> Result<ExtractReport> {
         self.extract_staged(
             archive_path,
-            format,
+            Some(format),
             dest_root,
             policy,
             password,
@@ -170,7 +209,7 @@ impl Broker {
     {
         self.extract_staged(
             archive_path,
-            format,
+            Some(format),
             dest_root,
             policy,
             password,
@@ -200,7 +239,7 @@ impl Broker {
         }
         self.extract_staged(
             archive_path,
-            format,
+            Some(format),
             dest_root,
             policy,
             password,
@@ -237,11 +276,46 @@ impl Broker {
         }
         self.extract_staged(
             archive_path,
-            format,
+            Some(format),
             dest_root,
             policy,
             password,
             targets.to_vec(),
+            cancel,
+            Some(&mut on_progress),
+        )
+    }
+
+    /// Detects the container format inside an isolated worker and extracts all entries
+    /// (when `targets` is empty) or the selected `targets` into `dest_root`, streaming
+    /// throttled progress updates to `on_progress`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `NotFound`, security policy, quota, MoTW, format, cancellation (`Interrupted`),
+    /// sandbox, IPC, or I/O errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn extract_auto_with_progress<F>(
+        &self,
+        archive_path: &Path,
+        format_hint: Option<ArchiveFormat>,
+        dest_root: &Path,
+        policy: &ExtractionPolicy,
+        password: Option<Zeroizing<String>>,
+        targets: Vec<SafeRelativePath>,
+        cancel: Option<&CancelHandle>,
+        mut on_progress: F,
+    ) -> Result<ExtractReport>
+    where
+        F: FnMut(ExtractSummary),
+    {
+        self.extract_staged(
+            archive_path,
+            format_hint,
+            dest_root,
+            policy,
+            password,
+            targets,
             cancel,
             Some(&mut on_progress),
         )
@@ -264,7 +338,7 @@ impl Broker {
     ) -> Result<u64> {
         self.extract_staged(
             archive_path,
-            format,
+            Some(format),
             dest_root,
             policy,
             password,
@@ -299,7 +373,7 @@ impl Broker {
     {
         self.extract_staged(
             archive_path,
-            format,
+            Some(format),
             dest_root,
             policy,
             password,
@@ -314,7 +388,7 @@ impl Broker {
     fn extract_staged(
         &self,
         archive_path: &Path,
-        format: ArchiveFormat,
+        format: Option<ArchiveFormat>,
         dest_root: &Path,
         policy: &ExtractionPolicy,
         password: Option<Zeroizing<String>>,
