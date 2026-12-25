@@ -709,3 +709,142 @@ fn unpack_strict_and_zero_disable_quota_flags() {
     );
     assert!(!reserve_out.join("data.bin").exists());
 }
+
+fn build_synthetic_pe32_plus(text_payload: &[u8]) -> Vec<u8> {
+    let mut img = vec![0u8; 0x400];
+    img[0..2].copy_from_slice(b"MZ");
+    img[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+
+    img[0x80..0x84].copy_from_slice(b"PE\0\0");
+    // COFF header: AMD64, 1 section, 240-byte optional header, EXECUTABLE_IMAGE.
+    img[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+    img[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+    img[0x94..0x96].copy_from_slice(&240u16.to_le_bytes());
+    img[0x96..0x98].copy_from_slice(&0x0022u16.to_le_bytes());
+
+    // PE32+ optional header.
+    img[0x98..0x9A].copy_from_slice(&0x020Bu16.to_le_bytes());
+    img[0xD4..0xD8].copy_from_slice(&0x200u32.to_le_bytes()); // SizeOfHeaders
+    img[0x104..0x108].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
+
+    // Section 1: .text at file offset 0x200, size 0x200.
+    img[0x188..0x18D].copy_from_slice(b".text");
+    let copy_len = text_payload.len().min(0x200);
+    let virtual_size = u32::try_from(copy_len).unwrap();
+    img[0x190..0x194].copy_from_slice(&virtual_size.to_le_bytes());
+    img[0x194..0x198].copy_from_slice(&0x1000u32.to_le_bytes());
+    img[0x198..0x19C].copy_from_slice(&0x200u32.to_le_bytes());
+    img[0x19C..0x1A0].copy_from_slice(&0x200u32.to_le_bytes());
+    img[0x1AC..0x1B0].copy_from_slice(&0x6000_0020u32.to_le_bytes());
+
+    img[0x200..0x200 + copy_len].copy_from_slice(&text_payload[..copy_len]);
+    img
+}
+
+#[test]
+fn auto_detect_handles_extensionless_archive_sfx_exe_and_pe_binary() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    seed_sample_dir(&src);
+    let expected_doc = fs::read(src.join("docs/readme.txt")).unwrap();
+
+    // 1. Extensionless archive (ZIP bytes without any file extension).
+    let zip_path = dir.path().join("seed.zip");
+    assert_ok(
+        &anvilzip(&[
+            "pack",
+            zip_path.to_str().unwrap(),
+            src.to_str().unwrap(),
+            "--quiet",
+        ]),
+        "pack seed.zip",
+    );
+    let zip_bytes = fs::read(&zip_path).unwrap();
+    let no_ext = dir.path().join("archive_without_ext");
+    fs::write(&no_ext, &zip_bytes).unwrap();
+    let no_ext_s = no_ext.to_str().unwrap();
+
+    let no_ext_list = anvilzip(&["list", no_ext_s, "--json"]);
+    assert_ok(&no_ext_list, "list extensionless archive");
+    let entries: Vec<EntryMetadata> = serde_json::from_slice(&no_ext_list.stdout).unwrap();
+    assert!(entries.iter().any(|e| e.path.as_str() == "docs/readme.txt"));
+
+    let no_ext_one = dir.path().join("no_ext_one");
+    assert_ok(
+        &anvilzip(&[
+            "extract-one",
+            no_ext_s,
+            "docs/readme.txt",
+            "-o",
+            no_ext_one.to_str().unwrap(),
+            "--quiet",
+        ]),
+        "extract-one extensionless archive",
+    );
+    assert_eq!(
+        fs::read(no_ext_one.join("docs/readme.txt")).unwrap(),
+        expected_doc
+    );
+
+    let no_ext_all = dir.path().join("no_ext_all");
+    assert_ok(
+        &anvilzip(&[
+            "unpack",
+            no_ext_s,
+            "-o",
+            no_ext_all.to_str().unwrap(),
+            "--quiet",
+        ]),
+        "unpack extensionless archive",
+    );
+    assert!(no_ext_all.join("bin/random.bin").is_file());
+
+    // 2. SFX .exe (PE32+ stub followed by a ZIP archive).
+    let pe_stub = build_synthetic_pe32_plus(b"synthetic-pe-code-section");
+    let sfx_exe = dir.path().join("installer.exe");
+    let mut sfx_bytes = pe_stub.clone();
+    sfx_bytes.extend_from_slice(&zip_bytes);
+    fs::write(&sfx_exe, &sfx_bytes).unwrap();
+    let sfx_s = sfx_exe.to_str().unwrap();
+
+    let sfx_list = anvilzip(&["list", sfx_s, "--json"]);
+    assert_ok(&sfx_list, "list SFX exe");
+    let sfx_entries: Vec<EntryMetadata> = serde_json::from_slice(&sfx_list.stdout).unwrap();
+    assert!(
+        sfx_entries
+            .iter()
+            .any(|e| e.path.as_str() == "docs/readme.txt"),
+        "expected ZIP entry inside SFX, got: {sfx_entries:?}"
+    );
+
+    let sfx_out = dir.path().join("sfx_out");
+    assert_ok(
+        &anvilzip(&["unpack", sfx_s, "-o", sfx_out.to_str().unwrap(), "--quiet"]),
+        "unpack SFX exe",
+    );
+    assert_eq!(
+        fs::read(sfx_out.join("docs/readme.txt")).unwrap(),
+        expected_doc
+    );
+
+    // 3. Raw PE32+ executable without embedded archive.
+    let pe_exe = dir.path().join("plain_tool.exe");
+    fs::write(&pe_exe, &pe_stub).unwrap();
+    let pe_s = pe_exe.to_str().unwrap();
+
+    let pe_list = anvilzip(&["list", pe_s, "--json"]);
+    assert_ok(&pe_list, "list PE binary");
+    let pe_entries: Vec<EntryMetadata> = serde_json::from_slice(&pe_list.stdout).unwrap();
+    assert!(
+        pe_entries.iter().any(|e| e.path.as_str() == ".text"),
+        "expected .text PE section, got: {pe_entries:?}"
+    );
+
+    let pe_out = dir.path().join("pe_out");
+    assert_ok(
+        &anvilzip(&["unpack", pe_s, "-o", pe_out.to_str().unwrap(), "--quiet"]),
+        "unpack PE binary",
+    );
+    let extracted_text = fs::read(pe_out.join(".text")).unwrap();
+    assert!(extracted_text.starts_with(b"synthetic-pe-code-section"));
+}

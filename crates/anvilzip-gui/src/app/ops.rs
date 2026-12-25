@@ -19,7 +19,7 @@ use crate::viewer::ViewOutcome;
 
 pub(super) struct ExtractTarget {
     pub archive_path: PathBuf,
-    pub format: ArchiveFormat,
+    pub format: Option<ArchiveFormat>,
     pub entries: Vec<SafeRelativePath>,
     pub expected_bytes: Option<u64>,
     pub password: Option<Zeroizing<String>>,
@@ -27,7 +27,7 @@ pub(super) struct ExtractTarget {
 
 pub(super) struct TestTarget {
     pub archive_path: PathBuf,
-    pub format: ArchiveFormat,
+    pub format: Option<ArchiveFormat>,
     pub expected_bytes: Option<u64>,
     pub password: Option<Zeroizing<String>>,
 }
@@ -82,7 +82,7 @@ impl AnvilZipApp {
             if self.selected.is_empty() {
                 return Some(ExtractTarget {
                     archive_path: oa.archive_path.clone(),
-                    format: oa.format,
+                    format: Some(oa.format),
                     entries: Vec::new(),
                     expected_bytes: Some(oa.tree.total_uncompressed_bytes()),
                     password: oa.password.clone(),
@@ -99,7 +99,7 @@ impl AnvilZipApp {
             }
             return Some(ExtractTarget {
                 archive_path: oa.archive_path.clone(),
-                format: oa.format,
+                format: Some(oa.format),
                 entries,
                 expected_bytes: Some(bytes),
                 password: oa.password.clone(),
@@ -109,7 +109,7 @@ impl AnvilZipApp {
         let (archive_path, format) = self.selected_single_archive()?;
         Some(ExtractTarget {
             archive_path,
-            format,
+            format: Some(format),
             entries: Vec::new(),
             expected_bytes: None,
             password: None,
@@ -120,7 +120,7 @@ impl AnvilZipApp {
         if let Some(oa) = &self.open_archive {
             return Some(TestTarget {
                 archive_path: oa.archive_path.clone(),
-                format: oa.format,
+                format: Some(oa.format),
                 expected_bytes: Some(oa.tree.total_uncompressed_bytes()),
                 password: oa.password.clone(),
             });
@@ -128,7 +128,7 @@ impl AnvilZipApp {
         let (archive_path, format) = self.selected_single_archive()?;
         Some(TestTarget {
             archive_path,
-            format,
+            format: Some(format),
             expected_bytes: None,
             password: None,
         })
@@ -445,7 +445,7 @@ impl AnvilZipApp {
             if first.is_file()
                 && let Some(format) = detect_openable_archive(first)
             {
-                self.start_archive_list(first.clone(), format, Vec::new(), None, true, ctx);
+                self.start_archive_list(first.clone(), Some(format), Vec::new(), None, true, ctx);
                 return;
             }
         }

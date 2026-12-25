@@ -1,6 +1,7 @@
 use std::cmp::Ordering;
 use std::sync::OnceLock;
 
+use anvilzip_types::ArchiveFormat;
 use time::{OffsetDateTime, UtcOffset};
 
 use super::{BrowserRow, RowKind};
@@ -130,6 +131,7 @@ pub fn type_label_for(kind: RowKind, name: &str) -> String {
     match kind {
         RowKind::Folder => "Folder".to_owned(),
         RowKind::Link => "Link".to_owned(),
+        RowKind::Archive(ArchiveFormat::Pe) => "PE executable".to_owned(),
         RowKind::Archive(fmt) => format!("{} archive", fmt.extension().to_ascii_uppercase()),
         RowKind::File => match name.rsplit_once('.') {
             Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => {

@@ -4,11 +4,10 @@ use anvilzip_sandbox::{Broker, CancelHandle, SandboxConfig};
 use anvilzip_types::{AnvilZipError, CompressionMethod, EntryKind, EntryMetadata, Result};
 use zeroize::Zeroizing;
 
-use crate::cli::{ListArgs, detect_format, mib_to_bytes};
+use crate::cli::{ListArgs, mib_to_bytes};
 use crate::progress::{format_bytes, install_broker_cancel};
 
 pub fn run(args: &ListArgs) -> Result<()> {
-    let format = detect_format(&args.archive)?;
     let mut config = SandboxConfig::default();
     if let Some(max_entries) = args.max_entries {
         if max_entries == 0 {
@@ -27,9 +26,9 @@ pub fn run(args: &ListArgs) -> Result<()> {
     let cancel = CancelHandle::new();
     install_broker_cancel(&cancel);
     let broker = Broker::new(config);
-    let entries = broker.list_with_cancel(
+    let (_resolved_format, entries) = broker.list_auto_with_cancel(
         &args.archive,
-        format,
+        None,
         args.password.clone().map(Zeroizing::new),
         Some(&cancel),
     )?;

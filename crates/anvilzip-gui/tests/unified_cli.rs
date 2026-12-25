@@ -118,3 +118,83 @@ fn verify_security_passes_for_unified_binary() {
     let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(parsed["passed"], serde_json::Value::Bool(true));
 }
+
+fn synthetic_pe32_plus() -> Vec<u8> {
+    let mut img = vec![0u8; 0x400];
+    img[0..2].copy_from_slice(b"MZ");
+    img[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+    img[0x80..0x84].copy_from_slice(b"PE\0\0");
+    img[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+    img[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+    img[0x94..0x96].copy_from_slice(&240u16.to_le_bytes());
+    img[0x96..0x98].copy_from_slice(&0x0022u16.to_le_bytes());
+    img[0x98..0x9A].copy_from_slice(&0x020Bu16.to_le_bytes());
+    img[0xD4..0xD8].copy_from_slice(&0x200u32.to_le_bytes());
+    img[0x104..0x108].copy_from_slice(&16u32.to_le_bytes());
+    img[0x188..0x18D].copy_from_slice(b".text");
+    img[0x190..0x194].copy_from_slice(&16u32.to_le_bytes());
+    img[0x194..0x198].copy_from_slice(&0x1000u32.to_le_bytes());
+    img[0x198..0x19C].copy_from_slice(&0x200u32.to_le_bytes());
+    img[0x19C..0x1A0].copy_from_slice(&0x200u32.to_le_bytes());
+    img[0x1AC..0x1B0].copy_from_slice(&0x6000_0020u32.to_le_bytes());
+    img[0x200..0x210].copy_from_slice(b"unified-pe-bytes");
+    img
+}
+
+#[test]
+fn unified_binary_auto_detects_extensionless_sfx_and_pe() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("hello.txt"), b"auto-detect-unified").unwrap();
+
+    let zip_path = dir.path().join("seed.zip");
+    assert_ok(
+        &anvilzip(&[
+            "pack",
+            zip_path.to_str().unwrap(),
+            src.to_str().unwrap(),
+            "--quiet",
+        ]),
+        "unified pack seed.zip",
+    );
+    let zip_bytes = fs::read(&zip_path).unwrap();
+
+    // Extensionless archive
+    let no_ext = dir.path().join("no_ext_bundle");
+    fs::write(&no_ext, &zip_bytes).unwrap();
+    let list_no_ext = anvilzip(&["list", no_ext.to_str().unwrap(), "--json"]);
+    assert_ok(&list_no_ext, "unified list extensionless");
+    let entries: Vec<EntryMetadata> = serde_json::from_slice(&list_no_ext.stdout).unwrap();
+    assert!(entries.iter().any(|e| e.path.as_str() == "hello.txt"));
+
+    // SFX .exe
+    let pe_stub = synthetic_pe32_plus();
+    let sfx = dir.path().join("setup.exe");
+    let mut sfx_bytes = pe_stub.clone();
+    sfx_bytes.extend_from_slice(&zip_bytes);
+    fs::write(&sfx, &sfx_bytes).unwrap();
+    let sfx_out = dir.path().join("sfx_extracted");
+    assert_ok(
+        &anvilzip(&[
+            "unpack",
+            sfx.to_str().unwrap(),
+            "-o",
+            sfx_out.to_str().unwrap(),
+            "--quiet",
+        ]),
+        "unified unpack SFX exe",
+    );
+    assert_eq!(
+        fs::read(sfx_out.join("hello.txt")).unwrap(),
+        b"auto-detect-unified"
+    );
+
+    // Raw PE binary
+    let pe = dir.path().join("app.exe");
+    fs::write(&pe, &pe_stub).unwrap();
+    let pe_list = anvilzip(&["list", pe.to_str().unwrap(), "--json"]);
+    assert_ok(&pe_list, "unified list PE exe");
+    let pe_entries: Vec<EntryMetadata> = serde_json::from_slice(&pe_list.stdout).unwrap();
+    assert!(pe_entries.iter().any(|e| e.path.as_str() == ".text"));
+}

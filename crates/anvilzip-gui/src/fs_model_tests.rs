@@ -328,3 +328,58 @@ fn read_local_dir_with_hidden_filters_dotfiles_and_sorts_by_type() {
     let types: Vec<&str> = all_rows.iter().map(|r| r.type_text.as_str()).collect();
     assert_eq!(types, vec!["Folder", "File", "Rust source", "Text file"]);
 }
+
+#[test]
+fn resolve_address_input_accepts_any_file_and_virtual_inner_paths() {
+    let tmp = TempDir::new().expect("temp dir");
+    let sub = tmp.path().join("folder");
+    fs::create_dir(&sub).expect("mkdir");
+    let exe = tmp.path().join("setup.exe");
+    fs::write(&exe, b"MZ").expect("write exe");
+    let no_ext = tmp.path().join("payload");
+    fs::write(&no_ext, b"PK").expect("write extensionless");
+
+    assert_eq!(
+        resolve_address_input(&sub.display().to_string()),
+        Some(ResolvedAddress::LocalDir(sub))
+    );
+    assert_eq!(
+        resolve_address_input(&exe.display().to_string()),
+        Some(ResolvedAddress::Container {
+            archive_path: exe.clone(),
+            inner_dir: Vec::new(),
+        })
+    );
+    assert_eq!(
+        resolve_address_input(&no_ext.display().to_string()),
+        Some(ResolvedAddress::Container {
+            archive_path: no_ext,
+            inner_dir: Vec::new(),
+        })
+    );
+
+    let nested = exe.join(".rsrc").join("ICON");
+    assert_eq!(
+        resolve_address_input(&nested.display().to_string()),
+        Some(ResolvedAddress::Container {
+            archive_path: exe,
+            inner_dir: vec![".rsrc".to_owned(), "ICON".to_owned()],
+        })
+    );
+    assert_eq!(
+        resolve_address_input(&tmp.path().join("missing.bin").display().to_string()),
+        None
+    );
+}
+
+#[test]
+fn type_label_formats_pe_executable_distinctly() {
+    assert_eq!(
+        type_label_for(RowKind::Archive(ArchiveFormat::Pe), "app.exe"),
+        "PE executable"
+    );
+    assert_eq!(
+        type_label_for(RowKind::Archive(ArchiveFormat::Zip), "bundle.apk"),
+        "ZIP archive"
+    );
+}

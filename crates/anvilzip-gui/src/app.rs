@@ -18,7 +18,7 @@ use crate::folder_size::{
     FolderSizeCache, FolderSizeEngine, FolderSizeHandle, FolderSizePoll, FolderSizeStats,
 };
 use crate::fs_model::{
-    ArchiveTree, BrowserRow, Location, RowKind, SortKey, SortSpec, detect_openable_archive,
+    ArchiveTree, BrowserRow, Location, ResolvedAddress, RowKind, SortKey, SortSpec,
     filter_local_rows, read_local_dir_with_hidden, resolve_address_input, sort_rows,
 };
 use crate::jobs::{ActiveJob, Toast};
@@ -169,22 +169,18 @@ impl AnvilZipApp {
         fallback_dir: &Path,
         ctx: &Context,
     ) {
-        let Some(format) = archive
-            .is_file()
-            .then(|| detect_openable_archive(archive))
-            .flatten()
-        else {
+        if !archive.is_file() {
             let dir = archive
                 .parent()
                 .filter(|p| p.is_dir())
                 .map_or_else(|| fallback_dir.to_path_buf(), Path::to_path_buf);
             self.set_initial_local_dir(&dir, ctx);
             self.banner_error = Some(format!(
-                "Could not extract `{}`: file does not exist or format is unsupported.",
+                "Could not extract `{}`: file does not exist.",
                 archive.display()
             ));
             return;
-        };
+        }
 
         let archive_path = std::fs::canonicalize(archive).unwrap_or_else(|_| archive.to_path_buf());
         let parent_dir = archive_path
@@ -195,7 +191,7 @@ impl AnvilZipApp {
 
         let target = ExtractTarget {
             archive_path,
-            format,
+            format: None,
             entries: Vec::new(),
             expected_bytes: None,
             password: None,
@@ -235,14 +231,12 @@ impl AnvilZipApp {
             self.set_initial_local_dir(&dir, ctx);
             return;
         }
-        if target.is_file()
-            && let Some(format) = detect_openable_archive(target)
-        {
+        if target.is_file() {
             let archive = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
             if let Some(parent) = archive.parent() {
                 self.set_initial_local_dir(parent, ctx);
             }
-            self.start_archive_list(archive, format, Vec::new(), None, true, ctx);
+            self.start_archive_list(archive, None::<ArchiveFormat>, Vec::new(), None, true, ctx);
             return;
         }
         let fallback = match &self.location {
@@ -253,7 +247,7 @@ impl AnvilZipApp {
         };
         self.load_local_dir(&fallback, None, ctx);
         self.banner_error = Some(format!(
-            "Could not open `{}`: path is neither a directory nor a supported archive.",
+            "Could not open `{}`: path does not exist.",
             target.display()
         ));
     }
@@ -366,7 +360,7 @@ impl AnvilZipApp {
                 } else {
                     self.start_archive_list(
                         archive_path,
-                        format,
+                        Some(format),
                         inner_dir,
                         None,
                         record_history,

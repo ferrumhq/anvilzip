@@ -17,6 +17,7 @@ fn configure_menu_ui(ui: &mut Ui) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowContextCommand {
     Open,
+    OpenAsArchive,
     View,
     CopyFiles,
     CopyPaths,
@@ -54,6 +55,13 @@ pub(super) fn render_row_context_menu(
 
     if can_open && menu_row(ui, theme, "Open", "Enter", true) {
         chosen = Some(RowContextCommand::Open);
+    }
+    if !in_archive
+        && !multi
+        && matches!(item.kind, RowKind::File)
+        && menu_row(ui, theme, "Open as archive", "Ctrl+PgDn", !view.busy)
+    {
+        chosen = Some(RowContextCommand::OpenAsArchive);
     }
     if can_view && menu_row(ui, theme, "View", "Alt+V", !view.busy) {
         chosen = Some(RowContextCommand::View);

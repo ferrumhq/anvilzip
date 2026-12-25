@@ -22,7 +22,7 @@ pub const TOAST_DURATION: Duration = Duration::from_secs(5);
 #[derive(Clone)]
 pub struct ExtractJobSpec {
     pub archive_path: PathBuf,
-    pub format: ArchiveFormat,
+    pub format: Option<ArchiveFormat>,
     pub destination: PathBuf,
     pub entries: Vec<SafeRelativePath>,
     pub expected_bytes: Option<u64>,
@@ -35,7 +35,7 @@ pub struct ExtractJobSpec {
 #[derive(Clone)]
 pub struct TestJobSpec {
     pub archive_path: PathBuf,
-    pub format: ArchiveFormat,
+    pub format: Option<ArchiveFormat>,
     pub expected_bytes: Option<u64>,
     pub password: Option<Zeroizing<String>>,
     pub allow_degraded_sandbox: bool,
@@ -356,28 +356,16 @@ fn run_extract_job(
         );
     };
 
-    let report = if spec.entries.is_empty() {
-        broker.extract_with_progress(
-            &spec.archive_path,
-            spec.format,
-            &spec.destination,
-            &spec.policy,
-            spec.password,
-            Some(cancel),
-            on_progress,
-        )?
-    } else {
-        broker.extract_many_with_progress(
-            &spec.archive_path,
-            spec.format,
-            &spec.entries,
-            &spec.destination,
-            &spec.policy,
-            spec.password,
-            Some(cancel),
-            on_progress,
-        )?
-    };
+    let report = broker.extract_auto_with_progress(
+        &spec.archive_path,
+        spec.format,
+        &spec.destination,
+        &spec.policy,
+        spec.password,
+        spec.entries,
+        Some(cancel),
+        on_progress,
+    )?;
 
     Ok(JobSuccess::Extracted {
         destination: spec.destination,
@@ -466,12 +454,13 @@ fn run_test_job(
     let policy = ExtractionPolicy::default();
     let bytes_total = spec.expected_bytes;
 
-    let report = broker.extract_with_progress(
+    let report = broker.extract_auto_with_progress(
         &spec.archive_path,
         spec.format,
         temp_dir.path(),
         &policy,
         spec.password.clone(),
+        Vec::new(),
         Some(cancel),
         |summary| {
             send_progress(

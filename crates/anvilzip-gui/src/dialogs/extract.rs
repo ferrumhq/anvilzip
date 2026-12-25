@@ -33,7 +33,7 @@ impl Default for ExtractSecurityOptions {
 
 pub struct ExtractDialogState {
     pub archive_path: PathBuf,
-    pub format: ArchiveFormat,
+    pub format: Option<ArchiveFormat>,
     pub entries: Vec<SafeRelativePath>,
     pub expected_bytes: Option<u64>,
     pub password: Option<Zeroizing<String>>,
@@ -48,7 +48,7 @@ impl ExtractDialogState {
     #[must_use]
     pub fn new(
         archive_path: PathBuf,
-        format: ArchiveFormat,
+        format: Option<ArchiveFormat>,
         entries: Vec<SafeRelativePath>,
         expected_bytes: Option<u64>,
         password: Option<Zeroizing<String>>,

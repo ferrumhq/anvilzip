@@ -42,7 +42,7 @@ impl ArchiveCacheKey {
 
 pub(super) struct ArchiveListCache {
     capacity: usize,
-    entries: VecDeque<(ArchiveCacheKey, Arc<ArchiveTree>)>,
+    entries: VecDeque<(ArchiveCacheKey, ArchiveFormat, Arc<ArchiveTree>)>,
 }
 
 impl Default for ArchiveListCache {
@@ -59,37 +59,45 @@ impl ArchiveListCache {
         }
     }
 
-    pub(super) fn get(&mut self, key: &ArchiveCacheKey) -> Option<Arc<ArchiveTree>> {
-        let idx = self.entries.iter().position(|(k, _)| k == key)?;
-        let (k, tree) = self.entries.remove(idx)?;
-        let hit = Arc::clone(&tree);
-        self.entries.push_back((k, tree));
+    pub(super) fn get(
+        &mut self,
+        key: &ArchiveCacheKey,
+    ) -> Option<(ArchiveFormat, Arc<ArchiveTree>)> {
+        let idx = self.entries.iter().position(|(k, _, _)| k == key)?;
+        let (k, format, tree) = self.entries.remove(idx)?;
+        let hit = (format, Arc::clone(&tree));
+        self.entries.push_back((k, format, tree));
         Some(hit)
     }
 
     /// Caches an unencrypted archive tree. Trees with encrypted entries are never retained.
-    pub(super) fn insert(&mut self, key: ArchiveCacheKey, tree: Arc<ArchiveTree>) {
+    pub(super) fn insert(
+        &mut self,
+        key: ArchiveCacheKey,
+        format: ArchiveFormat,
+        tree: Arc<ArchiveTree>,
+    ) {
         if self.capacity == 0 || tree.stats().encrypted_entries > 0 {
             return;
         }
         self.entries
-            .retain(|(existing, _)| existing.canonical_path != key.canonical_path);
+            .retain(|(existing, _, _)| existing.canonical_path != key.canonical_path);
         while self.entries.len() >= self.capacity {
             self.entries.pop_front();
         }
-        self.entries.push_back((key, tree));
+        self.entries.push_back((key, format, tree));
     }
 
     pub(super) fn invalidate_path(&mut self, path: &Path) {
         let canonical = fs::canonicalize(path).ok();
-        self.entries.retain(|(k, _)| {
+        self.entries.retain(|(k, _, _)| {
             k.canonical_path != path && canonical.as_deref() != Some(k.canonical_path.as_path())
         });
     }
 
     pub(super) fn invalidate_dir(&mut self, dir: &Path) {
         let canonical = fs::canonicalize(dir).ok();
-        self.entries.retain(|(k, _)| {
+        self.entries.retain(|(k, _, _)| {
             !k.canonical_path.starts_with(dir)
                 && !canonical
                     .as_deref()
@@ -100,19 +108,19 @@ impl ArchiveListCache {
 
 pub(super) struct PendingList {
     pub archive_path: PathBuf,
-    pub format: ArchiveFormat,
+    pub format_hint: Option<ArchiveFormat>,
     pub inner_dir: Vec<String>,
     pub password_used: Option<Zeroizing<String>>,
     pub cache_key: Option<ArchiveCacheKey>,
     pub record_history: bool,
     pub cancel: CancelHandle,
-    pub rx: Receiver<anvilzip_types::Result<Vec<EntryMetadata>>>,
+    pub rx: Receiver<anvilzip_types::Result<(ArchiveFormat, Vec<EntryMetadata>)>>,
 }
 
 pub(super) enum PendingPasswordTarget {
     List {
         archive_path: PathBuf,
-        format: ArchiveFormat,
+        format: Option<ArchiveFormat>,
         inner_dir: Vec<String>,
         record_history: bool,
     },
@@ -129,12 +137,13 @@ impl AnvilZipApp {
     pub(super) fn start_archive_list(
         &mut self,
         archive_path: PathBuf,
-        format: ArchiveFormat,
+        format_hint: impl Into<Option<ArchiveFormat>>,
         inner_dir: Vec<String>,
         password: Option<Zeroizing<String>>,
         record_history: bool,
         ctx: &Context,
     ) {
+        let format_hint = format_hint.into();
         self.cancel_pending_list();
         self.cancel_folder_size_jobs();
         self.banner_error = None;
@@ -144,9 +153,16 @@ impl AnvilZipApp {
             .then(|| ArchiveCacheKey::from_path(&archive_path))
             .flatten();
         if let Some(key) = cache_key.as_ref()
-            && let Some(tree) = self.archive_list_cache.get(key)
+            && let Some((resolved_format, tree)) = self.archive_list_cache.get(key)
         {
-            self.activate_open_archive(archive_path, format, inner_dir, tree, None, record_history);
+            self.activate_open_archive(
+                archive_path,
+                resolved_format,
+                inner_dir,
+                tree,
+                None,
+                record_history,
+            );
             return;
         }
 
@@ -158,9 +174,9 @@ impl AnvilZipApp {
         let (tx, rx) = mpsc::channel();
 
         thread::spawn(move || {
-            let result = Broker::default().list_with_cancel(
+            let result = Broker::default().list_auto_with_cancel(
                 &worker_path,
-                format,
+                format_hint,
                 worker_pwd,
                 Some(&worker_cancel),
             );
@@ -172,7 +188,7 @@ impl AnvilZipApp {
 
         self.pending_list = Some(PendingList {
             archive_path,
-            format,
+            format_hint,
             inner_dir,
             password_used: password,
             cache_key,
@@ -198,17 +214,18 @@ impl AnvilZipApp {
         };
 
         match outcome {
-            Ok(entries) => {
+            Ok((resolved_format, entries)) => {
                 let tree = Arc::new(ArchiveTree::from_entries(&entries));
                 if finished.password_used.is_none()
                     && tree.stats().encrypted_entries == 0
                     && let Some(cache_key) = finished.cache_key
                 {
-                    self.archive_list_cache.insert(cache_key, Arc::clone(&tree));
+                    self.archive_list_cache
+                        .insert(cache_key, resolved_format, Arc::clone(&tree));
                 }
                 self.activate_open_archive(
                     finished.archive_path,
-                    finished.format,
+                    resolved_format,
                     finished.inner_dir,
                     tree,
                     finished.password_used,
@@ -273,7 +290,7 @@ impl AnvilZipApp {
         );
         self.pending_password = Some(PendingPasswordTarget::List {
             archive_path: finished.archive_path,
-            format: finished.format,
+            format: finished.format_hint,
             inner_dir: finished.inner_dir,
             record_history: finished.record_history,
         });
@@ -287,7 +304,9 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, UNIX_EPOCH};
 
-    use anvilzip_types::{CompressionMethod, EntryKind, EntryMetadata, SafeRelativePath};
+    use anvilzip_types::{
+        ArchiveFormat, CompressionMethod, EntryKind, EntryMetadata, SafeRelativePath,
+    };
     use tempfile::TempDir;
 
     use super::{ArchiveCacheKey, ArchiveListCache};
@@ -318,15 +337,16 @@ mod tests {
     #[test]
     fn cache_hit_and_miss_on_metadata_change() {
         let dir = TempDir::new().expect("temp dir");
-        let file = dir.path().join("sample.zip");
+        let file = dir.path().join("sample.exe");
         fs::write(&file, b"initial").expect("write initial");
 
         let key1 = ArchiveCacheKey::from_path(&file).expect("key1");
-        let tree = sample_tree("readme.txt", false);
+        let tree = sample_tree(".text", false);
         let mut cache = ArchiveListCache::default();
-        cache.insert(key1.clone(), Arc::clone(&tree));
+        cache.insert(key1.clone(), ArchiveFormat::Pe, Arc::clone(&tree));
 
-        let hit = cache.get(&key1).expect("expected cache hit");
+        let (fmt, hit) = cache.get(&key1).expect("expected cache hit");
+        assert_eq!(fmt, ArchiveFormat::Pe);
         assert!(Arc::ptr_eq(&hit, &tree));
 
         fs::write(&file, b"modified payload").expect("rewrite file");
@@ -340,7 +360,7 @@ mod tests {
         let mut cache = ArchiveListCache::default();
         let key = synthetic_key("secret.zip", 100, 1);
         let encrypted_tree = sample_tree("secret.txt", true);
-        cache.insert(key.clone(), encrypted_tree);
+        cache.insert(key.clone(), ArchiveFormat::Zip, encrypted_tree);
         assert!(cache.get(&key).is_none());
         assert!(cache.entries.is_empty());
     }
@@ -356,12 +376,12 @@ mod tests {
         let t2 = sample_tree("b.txt", false);
         let t3 = sample_tree("c.txt", false);
 
-        cache.insert(k1.clone(), Arc::clone(&t1));
-        cache.insert(k2.clone(), Arc::clone(&t2));
+        cache.insert(k1.clone(), ArchiveFormat::Zip, Arc::clone(&t1));
+        cache.insert(k2.clone(), ArchiveFormat::SevenZ, Arc::clone(&t2));
         // Touch k1 so k2 becomes the least recently used entry.
         assert!(cache.get(&k1).is_some());
 
-        cache.insert(k3.clone(), Arc::clone(&t3));
+        cache.insert(k3.clone(), ArchiveFormat::TarZst, Arc::clone(&t3));
         assert!(cache.get(&k2).is_none(), "LRU entry k2 should be evicted");
         assert!(cache.get(&k1).is_some(), "MRU entry k1 should stay cached");
         assert!(cache.get(&k3).is_some(), "new entry k3 should stay cached");
@@ -387,9 +407,9 @@ mod tests {
         let k3 = ArchiveCacheKey::from_path(&f3).expect("k3");
 
         let mut cache = ArchiveListCache::default();
-        cache.insert(k1.clone(), sample_tree("1.txt", false));
-        cache.insert(k2.clone(), sample_tree("2.txt", false));
-        cache.insert(k3.clone(), sample_tree("3.txt", false));
+        cache.insert(k1.clone(), ArchiveFormat::Zip, sample_tree("1.txt", false));
+        cache.insert(k2.clone(), ArchiveFormat::Zip, sample_tree("2.txt", false));
+        cache.insert(k3.clone(), ArchiveFormat::Zip, sample_tree("3.txt", false));
 
         cache.invalidate_path(&f1);
         assert!(cache.get(&k1).is_none());
