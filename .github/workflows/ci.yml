@@ -132,9 +132,16 @@ jobs:
           & $iscc "/DAppVersion=0.1.0-ci" "/DSourceDir=$releaseDir" "/O$distDir" "packaging\windows\anvilzip.iss"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          $installer = Get-Item (Join-Path $distDir "AnvilZip-Setup-x64.exe")
-          if ($installer.Length -le 0) {
-            throw "Installer artifact is empty"
+          $portable = Join-Path $distDir "AnvilZip-Portable-x64.exe"
+          Copy-Item (Join-Path $releaseDir "anvilzip.exe") $portable
+
+          foreach ($artifact in @(
+            (Join-Path $distDir "AnvilZip-Setup-x64.exe"),
+            $portable
+          )) {
+            if ((Get-Item $artifact).Length -le 0) {
+              throw "Windows package artifact is empty: $artifact"
+            }
           }
       - name: Smoke-test Linux binaries and build packages
         if: runner.os == 'Linux'
@@ -144,7 +151,7 @@ jobs:
           chmod +x packaging/linux/build-packages.sh
           packaging/linux/build-packages.sh "0.1.0-ci" target/release dist
           dpkg-deb --info dist/anvilzip_0.1.0-ci_amd64.deb
-          zstd -t dist/anvilzip-0.1.0-ci-x86_64-unknown-linux-gnu.tar.zst
+          zstd -t dist/anvilzip-0.1.0-ci-linux-x64.tar.zst
       - uses: actions/upload-artifact@v4
         with:
           name: package-${{ matrix.os }}

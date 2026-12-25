@@ -107,7 +107,7 @@ EOF
 fi
 
 # 3. Portable tarball (.tar.zst)
-TAR_NAME="anvilzip-${VERSION}-x86_64-unknown-linux-gnu"
+TAR_NAME="anvilzip-${VERSION}-linux-x64"
 TAR_STAGE="${WORK_DIR}/${TAR_NAME}"
 install -d "${TAR_STAGE}"
 install -m 0755 "${GUI_BIN}" "${TAR_STAGE}/anvilzip"

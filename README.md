@@ -1,6 +1,6 @@
 # AnvilZip
 
-AnvilZip is an open-source, security-first archive manager written in Rust for Windows and Linux, supporting standards-compatible `.zip`, `.7z`, seekable `.tar.zst`, `.tar.gz`/`.tar.xz`, and opt-in read-only `.rar` archives.
+AnvilZip is an open-source, security-first archive manager written in Rust for Windows and Linux, supporting standards-compatible `.zip`, `.7z`, seekable `.tar.zst`, `.tar.gz`/`.tar.xz`, opt-in read-only `.rar`, and sandboxed content auto-detection for ZIP-based packages, SFX executables, and PE images.
 
 ## Architecture Principles
 
@@ -20,11 +20,12 @@ AnvilZip is an open-source, security-first archive manager written in Rust for W
   - **`.tar.zst`:** Single-pass parallel framed Zstandard (4 MiB frames) with per-payload entropy classification, RFC 8878 skippable seek table, and trailing `AZTOC001` index for O(1) listing and targeted extraction while staying readable by standard `tar --zstd`.
   - **`.tar.gz` / `.tar.xz`:** Streaming list, full extraction, and targeted extraction guarded by `anvilzip-guard`.
   - **`.rar` (opt-in read-only):** Disabled by default so the default build remains strictly `MIT OR Apache-2.0`. Enabling `--features rar` adds read-only `.rar` listing and sandboxed extraction via `unrar-rs` under UnRAR license terms (no RAR creation or compression).
+  - **Content auto-detection, SFX, and PE inspection (read-only):** Inside the sandboxed worker, AnvilZip detects real container formats by magic bytes regardless of file extension — opening ZIP-based packages (`.jar`, `.apk`, `.whl`, `.nupkg`, `.vsix`, `.docx`/`.xlsx`/`.pptx`, `.epub`, `.cbz`), self-extracting `.exe` archives (ZIP/7z/RAR SFX), and raw PE32/PE32+ executables (`.exe`/`.dll` sections, `.rsrc` tree, certificates, and overlays) safely without running them.
 
 ## Installation & Usage
 
-- **Windows:** Install via `AnvilZip-Setup-x64.exe` (includes Explorer context menu actions, file associations, and optional `PATH` registration for `anvilzip` and `anvilzip-cli`) or run the standalone portable `anvilzip.exe`.
-- **Linux:** Install the `.deb` package (`anvilzip_<version>_amd64.deb`), run the `AppImage` (`AnvilZip-<version>-x86_64.AppImage`), or unpack the portable `.tar.zst` tarball.
+- **Windows:** Install via `AnvilZip-Setup-x64.exe` (includes per-format archive associations, a cascading Explorer `AnvilZip` context menu on all files and folders, and optional `PATH` registration for `anvilzip` and `anvilzip-cli`) or run the standalone portable `AnvilZip-Portable-x64.exe`.
+- **Linux:** Install the `.deb` package (`anvilzip_<version>_amd64.deb`), run the `AppImage` (`AnvilZip-<version>-x86_64.AppImage`), or unpack the portable `anvilzip-<version>-linux-x64.tar.zst` tarball.
 
 ### Single-Binary Entry Points (`anvilzip`)
 
