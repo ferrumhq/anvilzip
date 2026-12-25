@@ -16,6 +16,7 @@ use crate::zip::{map_compression_method, map_zip_error};
 
 const MAX_SYMLINK_TARGET_BYTES: u64 = 4096;
 const LIST_BUF_CAPACITY: usize = 64 * 1024;
+const EXTRACT_BUF_CAPACITY: usize = 128 * 1024;
 const CENTRAL_DIR_HEADER_LEN: usize = 46;
 const CENTRAL_DIR_SIGNATURE: &[u8; 4] = b"PK\x01\x02";
 const EXTRA_FIELD_EXTENDED_TIMESTAMP: u16 = 0x5455;
@@ -153,7 +154,7 @@ pub fn extract_file_with_password(
     policy: ExtractionPolicy,
 ) -> Result<ExtractReport> {
     let mut guard = GuardContext::for_archive(dest_root, archive_path, policy)?;
-    let file = File::open(archive_path)?;
+    let file = BufReader::with_capacity(EXTRACT_BUF_CAPACITY, File::open(archive_path)?);
     extract_reader_with_password(file, password, &mut guard)
 }
 
@@ -255,7 +256,7 @@ pub fn extract_one_from_file_with_password(
     policy: ExtractionPolicy,
 ) -> Result<u64> {
     let mut guard = GuardContext::for_archive(dest_root, archive_path, policy)?;
-    let file = File::open(archive_path)?;
+    let file = BufReader::with_capacity(EXTRACT_BUF_CAPACITY, File::open(archive_path)?);
     extract_one_from_reader_with_password(file, password, target, &mut guard)
 }
 

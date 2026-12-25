@@ -11,7 +11,7 @@ mod staging_fs;
 
 use staging_fs::{
     cleanup_staging_dir, ensure_not_symlink_or_reparse, ensure_single_normal_component,
-    reject_symlink_or_reparse, remove_staged_file,
+    reject_symlink_or_reparse, remove_staged_file, verify_clean_staging_tree,
 };
 
 static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -220,47 +220,70 @@ fn merge_or_create_dir(
         Ok(dst_meta) => {
             reject_symlink_or_reparse(dst_dir, &dst_meta, dest_root)?;
             if !dst_meta.is_dir() {
-                if conflict_policy == ConflictPolicy::Fail {
-                    return Err(AnvilZipError::FileAlreadyExists {
-                        path: dst_dir.to_path_buf(),
-                    });
-                }
-                return Err(AnvilZipError::Io(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    format!(
-                        "cannot replace non-directory with directory: {}",
-                        dst_dir.display()
-                    ),
-                )));
+                return Err(non_dir_conflict_error(dst_dir, conflict_policy));
             }
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => match fs::create_dir(dst_dir) {
-            Ok(()) => {}
-            Err(create_err) if create_err.kind() == io::ErrorKind::AlreadyExists => {
-                let dst_meta = ensure_not_symlink_or_reparse(dst_dir, dest_root)?;
-                if !dst_meta.is_dir() {
-                    if conflict_policy == ConflictPolicy::Fail {
-                        return Err(AnvilZipError::FileAlreadyExists {
-                            path: dst_dir.to_path_buf(),
-                        });
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            verify_clean_staging_tree(src_dir, dest_root)?;
+            match rename_dir_noreplace(src_dir, dst_dir) {
+                Ok(()) => return Ok(()),
+                Err(rename_err) if rename_err.kind() == io::ErrorKind::AlreadyExists => {
+                    let dst_meta = ensure_not_symlink_or_reparse(dst_dir, dest_root)?;
+                    if !dst_meta.is_dir() {
+                        return Err(non_dir_conflict_error(dst_dir, conflict_policy));
                     }
-                    return Err(AnvilZipError::Io(io::Error::new(
-                        io::ErrorKind::AlreadyExists,
-                        format!(
-                            "cannot replace non-directory with directory: {}",
-                            dst_dir.display()
-                        ),
-                    )));
                 }
+                Err(rename_err) if rename_err.kind() == io::ErrorKind::PermissionDenied => {
+                    match fs::symlink_metadata(dst_dir) {
+                        Ok(dst_meta) => {
+                            reject_symlink_or_reparse(dst_dir, &dst_meta, dest_root)?;
+                            if !dst_meta.is_dir() {
+                                return Err(non_dir_conflict_error(dst_dir, conflict_policy));
+                            }
+                        }
+                        Err(_) => return Err(AnvilZipError::Io(rename_err)),
+                    }
+                }
+                Err(rename_err) => return Err(AnvilZipError::Io(rename_err)),
             }
-            Err(create_err) => return Err(AnvilZipError::Io(create_err)),
-        },
+        }
         Err(err) => return Err(AnvilZipError::Io(err)),
     }
 
     move_dir_contents(src_dir, dst_dir, staging_root, dest_root, conflict_policy)?;
     fs::remove_dir(src_dir)?;
     Ok(())
+}
+
+fn non_dir_conflict_error(dst_dir: &Path, conflict_policy: ConflictPolicy) -> AnvilZipError {
+    if conflict_policy == ConflictPolicy::Fail {
+        AnvilZipError::FileAlreadyExists {
+            path: dst_dir.to_path_buf(),
+        }
+    } else {
+        AnvilZipError::Io(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "cannot replace non-directory with directory: {}",
+                dst_dir.display()
+            ),
+        ))
+    }
+}
+
+fn rename_dir_noreplace(src_dir: &Path, dst_dir: &Path) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        crate::platform::linux::rename_file_noreplace(src_dir, dst_dir)
+    }
+    #[cfg(windows)]
+    {
+        crate::platform::windows::rename_file_noreplace(src_dir, dst_dir)
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        fs::rename(src_dir, dst_dir)
+    }
 }
 
 fn move_regular_file(

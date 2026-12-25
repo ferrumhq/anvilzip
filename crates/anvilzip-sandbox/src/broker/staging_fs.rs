@@ -79,6 +79,44 @@ pub(super) fn ensure_single_normal_component(
     }
 }
 
+/// Walks a staged subdirectory to verify that every descendant is a regular file or
+/// normal directory (no symlinks, reparse points, or special nodes) before moving the
+/// entire subtree into `dest_root` in one rename.
+pub(super) fn verify_clean_staging_tree(src_dir: &Path, dest_root: &Path) -> Result<()> {
+    let mut stack = vec![src_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry_res in fs::read_dir(&dir)? {
+            let entry = entry_res?;
+            let file_name = entry.file_name();
+            let path = dir.join(&file_name);
+            ensure_single_normal_component(&file_name, &path, dest_root)?;
+
+            let ft = entry.file_type()?;
+            if ft.is_symlink() {
+                return Err(AnvilZipError::RootEscape {
+                    path,
+                    root: dest_root.to_path_buf(),
+                });
+            }
+            #[cfg(windows)]
+            {
+                let meta = entry.metadata()?;
+                reject_symlink_or_reparse(&path, &meta, dest_root)?;
+            }
+
+            if ft.is_dir() {
+                stack.push(path);
+            } else if !ft.is_file() {
+                return Err(AnvilZipError::RootEscape {
+                    path,
+                    root: dest_root.to_path_buf(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 fn is_reparse_point(meta: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
@@ -294,5 +332,45 @@ mod tests {
             resolve_noreplace_race(&src_link, &dst_link, &canonical_dest, ConflictPolicy::Skip)
                 .unwrap_err();
         assert!(matches!(err, AnvilZipError::RootEscape { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn fast_subtree_commit_moves_clean_trees_and_rejects_nested_links() {
+        let dir = TempDir::new().expect("tempdir");
+        let outside = dir.path().join("outside");
+        let dest = dir.path().join("dest");
+        fs::create_dir_all(&outside).expect("create outside");
+        fs::create_dir_all(&dest).expect("create dest");
+        let canonical_dest = fs::canonicalize(&dest).expect("canonicalize dest");
+
+        // Clean nested subtree commits in one rename and removes the staging root.
+        let staging_ok = StagingDir::create_in(&canonical_dest).expect("create staging");
+        let staging_ok_path = staging_ok.path().to_path_buf();
+        fs::create_dir_all(staging_ok_path.join("project/src/core")).expect("mkdir tree");
+        fs::write(
+            staging_ok_path.join("project/src/core/lib.rs"),
+            b"pub fn ok() {}",
+        )
+        .expect("write file");
+        staging_ok
+            .commit_to(&canonical_dest, ConflictPolicy::Fail)
+            .expect("commit clean subtree");
+        assert!(!staging_ok_path.exists());
+        assert_eq!(
+            fs::read(canonical_dest.join("project/src/core/lib.rs")).expect("read committed"),
+            b"pub fn ok() {}"
+        );
+
+        // A symlink/junction buried inside a brand-new subtree must fail before rename.
+        let staging_bad = StagingDir::create_in(&canonical_dest).expect("create staging");
+        let staging_bad_path = staging_bad.path().to_path_buf();
+        fs::create_dir_all(staging_bad_path.join("fresh/inner")).expect("mkdir fresh");
+        create_dir_link(&staging_bad_path.join("fresh/inner/escape"), &outside);
+        let err = staging_bad
+            .commit_to(&canonical_dest, ConflictPolicy::Fail)
+            .unwrap_err();
+        assert!(matches!(err, AnvilZipError::RootEscape { .. }), "{err:?}");
+        assert!(!canonical_dest.join("fresh").exists());
+        assert!(!staging_bad_path.exists());
     }
 }
