@@ -176,6 +176,42 @@ fn handle_list(
     Ok((detected.format, entries))
 }
 
+#[derive(Clone, Copy)]
+enum SharedFormat {
+    Zip,
+    TarZst,
+    SevenZ,
+}
+
+fn extract_shared_format(
+    format: SharedFormat,
+    shared: SharedOffsetFile,
+    password: Option<&str>,
+    targets: &[SafeRelativePath],
+    guard: &mut GuardContext,
+) -> Result<ExtractSummary> {
+    let report = if targets.is_empty() {
+        match format {
+            SharedFormat::Zip => zip::extract_shared_file_with_password(shared, password, guard)?,
+            SharedFormat::TarZst => tar_zst::extract_shared_file(shared, guard)?,
+            SharedFormat::SevenZ => {
+                seven_z::extract_shared_file_with_password(shared, password, guard)?
+            }
+        }
+    } else {
+        match format {
+            SharedFormat::Zip => {
+                zip::extract_many_from_shared_file_with_password(shared, password, targets, guard)?
+            }
+            SharedFormat::TarZst => tar_zst::extract_many_from_shared_file(shared, targets, guard)?,
+            SharedFormat::SevenZ => seven_z::extract_many_from_shared_file_with_password(
+                shared, password, targets, guard,
+            )?,
+        }
+    };
+    Ok(ExtractSummary::from(report))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_extract(
     archive_path: &Path,
@@ -194,7 +230,14 @@ fn handle_extract(
     let mut file = open_archive_file(archive_path, inherited_handles)?;
     let detected = resolve_container(&mut file, format)?;
 
-    if detected.format == ArchiveFormat::Zip {
+    let shared_format = match detected.format {
+        ArchiveFormat::Zip => Some(SharedFormat::Zip),
+        ArchiveFormat::TarZst => Some(SharedFormat::TarZst),
+        ArchiveFormat::SevenZ => Some(SharedFormat::SevenZ),
+        _ => None,
+    };
+
+    if let Some(shared_fmt) = shared_format {
         let shared = SharedOffsetFile::new(file, detected.offset)?;
         let archive_bytes = shared.logical_len();
         let mut guard = build_extract_guard(
@@ -205,12 +248,7 @@ fn handle_extract(
             min_free_bytes,
             report_progress,
         )?;
-        let report = if targets.is_empty() {
-            zip::extract_shared_file_with_password(shared, password, &mut guard)?
-        } else {
-            zip::extract_many_from_shared_file_with_password(shared, password, targets, &mut guard)?
-        };
-        return Ok(ExtractSummary::from(report));
+        return extract_shared_format(shared_fmt, shared, password, targets, &mut guard);
     }
 
     let stream = OffsetReader::new(file, detected.offset)?;
