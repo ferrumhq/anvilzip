@@ -12,9 +12,11 @@ use anvilzip_types::{
 };
 
 use crate::common::{ExtractReport, check_decompressed_quota};
+use crate::offset_reader::SharedOffsetFile;
 use crate::tar_common::{
     SharedCountReader, extract_many_from_tar_stream, extract_tar_stream, list_tar_stream,
 };
+use crate::tar_zst::extract_parallel::extract_shared_file;
 use crate::tar_zst::toc::{
     FrameIndexEntry, TarZstToc, TocEntry, TocEntryKind, corrupt, read_toc_from_reader,
 };
@@ -76,7 +78,8 @@ pub fn extract_file(
 ) -> Result<ExtractReport> {
     let mut guard = GuardContext::for_archive(dest_root, archive_path, policy)?;
     let file = File::open(archive_path)?;
-    extract_reader(file, &mut guard)
+    let shared = SharedOffsetFile::new(file, 0)?;
+    extract_shared_file(shared, &mut guard)
 }
 
 /// Extracts the selected `targets` from a `.tar.zst` archive.
@@ -243,7 +246,7 @@ fn extract_many_via_toc<R: Read + Seek>(
     Ok(report)
 }
 
-fn select_toc_targets<'a>(
+pub(super) fn select_toc_targets<'a>(
     toc: &'a TarZstToc,
     targets: &[SafeRelativePath],
     base_entries_seen: u64,
@@ -427,7 +430,7 @@ fn copy_or_skip_frame_bytes<R: Read>(
     Ok(())
 }
 
-fn find_covering_frame_range(
+pub(super) fn find_covering_frame_range(
     frames: &[FrameIndexEntry],
     start: u64,
     end: u64,
