@@ -1,6 +1,7 @@
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anvilzip_guard::{ExtractionPolicy, GuardedFile, extract_anvilzip_error};
@@ -9,6 +10,73 @@ use tracing::warn;
 
 /// Output write buffer capacity (4 MiB) used to coalesce archive metadata and frame writes.
 pub const ARCHIVE_WRITE_BUF_CAPACITY: usize = 4 * 1024 * 1024;
+
+/// Thread-safe reusable byte-buffer pool scoped to a single pack operation.
+///
+/// Reuses slab allocations across worker threads and the sequential writer to avoid
+/// repeated OS virtual memory allocations in the hot compression loop, releasing
+/// all memory when the pool is dropped.
+#[allow(dead_code)]
+pub(crate) struct SlabPool {
+    buffers: Mutex<Vec<Vec<u8>>>,
+    max_cached: usize,
+    max_buf_cap: usize,
+}
+
+#[allow(dead_code)]
+impl SlabPool {
+    #[must_use]
+    pub(crate) fn new(max_cached: usize, max_buf_cap: usize) -> Self {
+        Self {
+            buffers: Mutex::new(Vec::with_capacity(max_cached)),
+            max_cached,
+            max_buf_cap,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn acquire(&self, min_capacity: usize) -> Vec<u8> {
+        let maybe_buf = {
+            let mut guard = match self.buffers.lock() {
+                Ok(g) => g,
+                Err(poisoned) => {
+                    warn!("slab pool mutex was poisoned during acquire; recovering");
+                    poisoned.into_inner()
+                }
+            };
+            guard.pop()
+        };
+
+        match maybe_buf {
+            Some(mut buf) => {
+                buf.clear();
+                if buf.capacity() < min_capacity {
+                    buf.reserve(min_capacity);
+                }
+                buf
+            }
+            None => Vec::with_capacity(min_capacity),
+        }
+    }
+
+    pub(crate) fn release(&self, mut buf: Vec<u8>) {
+        buf.clear();
+        let cap = buf.capacity();
+        if cap == 0 || cap > self.max_buf_cap || self.max_cached == 0 {
+            return;
+        }
+        let mut guard = match self.buffers.lock() {
+            Ok(g) => g,
+            Err(poisoned) => {
+                warn!("slab pool mutex was poisoned during release; recovering");
+                poisoned.into_inner()
+            }
+        };
+        if guard.len() < self.max_cached {
+            guard.push(buf);
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PackReport {
@@ -382,7 +450,31 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::collect_directory;
+    use super::{SlabPool, collect_directory};
+
+    #[test]
+    fn slab_pool_reuses_buffers_and_enforces_limits() {
+        let pool = SlabPool::new(2, 4096);
+        let mut a = pool.acquire(1024);
+        a.extend_from_slice(&[1u8; 512]);
+        let ptr_a = a.as_ptr();
+        let cap_a = a.capacity();
+        pool.release(a);
+
+        let b = pool.acquire(512);
+        assert_eq!(b.len(), 0);
+        assert_eq!(b.as_ptr(), ptr_a);
+        assert_eq!(b.capacity(), cap_a);
+
+        let oversized = Vec::with_capacity(8192);
+        pool.release(oversized);
+        pool.release(b);
+        pool.release(Vec::with_capacity(256));
+        pool.release(Vec::with_capacity(256));
+
+        let cached = pool.buffers.lock().expect("lock").len();
+        assert_eq!(cached, 2);
+    }
 
     #[test]
     fn collects_sorted_entries_with_and_without_root_name() {
