@@ -282,3 +282,223 @@ fn parallel_tar_zst_packing_matches_single_thread_and_supports_seek_extract() {
         b"parallel-seek-target"
     );
 }
+
+#[test]
+fn parallel_shared_tar_zst_extracts_intra_two_frame_multi_frame_mtime_and_selective() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use anvilzip_formats::SharedOffsetFile;
+    use anvilzip_formats::tar_zst::{extract_many_from_shared_file, extract_shared_file};
+
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(src.join("empty_dir")).unwrap();
+    fs::create_dir_all(src.join("nested/sub")).unwrap();
+
+    let target_secs: u64 = 1_700_000_300;
+    let target_mtime = UNIX_EPOCH + Duration::from_secs(target_secs);
+    let set_mtime = |p: &std::path::Path| {
+        fs::File::options()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_modified(target_mtime)
+            .unwrap();
+    };
+
+    // Frame size 3 MiB -> exercises:
+    // - intra-frame > 2 MiB (00_intra_large.bin = 2.5 MiB)
+    // - 2-frame spanning <= 2 MiB (01_span_small.bin = 1 MiB crossing 3 MiB boundary)
+    // - intra-frame <= 2 MiB (nested/sub/small_*.txt)
+    // - 2-frame spanning 4 MiB (04_span_4m.bin = 4 MiB crossing 6 MiB boundary)
+    // - >=3-frame multi-frame spanning (05_multi_frame.bin = 7 MiB across 3+ frames)
+    // - empty 0-byte file (06_empty.txt) and empty directory (empty_dir)
+    let intra_large = pseudo_random(0x101, 2_560 * 1024);
+    let span_small = pseudo_random(0x202, 1024 * 1024);
+    let pad_mid = pseudo_random(0x303, 1024 * 1024);
+    let span_4m = pseudo_random(0x404, 4 * 1024 * 1024);
+    let multi_frame = pseudo_random(0x505, 7 * 1024 * 1024);
+
+    let mut expected: Vec<(String, Vec<u8>)> = vec![
+        ("00_intra_large.bin".to_owned(), intra_large),
+        ("01_span_small.bin".to_owned(), span_small),
+        ("03_pad_mid.bin".to_owned(), pad_mid),
+        ("04_span_4m.bin".to_owned(), span_4m),
+        ("05_multi_frame.bin".to_owned(), multi_frame),
+        ("06_empty.txt".to_owned(), Vec::new()),
+    ];
+    for i in 0..8usize {
+        let body = format!("intra-small-{i:02}\n").repeat(64).into_bytes();
+        expected.push((format!("nested/sub/small_{i:02}.txt"), body));
+    }
+
+    for (rel, body) in &expected {
+        let path = src.join(rel);
+        fs::write(&path, body).unwrap();
+        set_mtime(&path);
+    }
+
+    let archive = dir.path().join("dag_multi.tar.zst");
+    let opts = TarZstPackOptions {
+        frame_size: 3 * 1024 * 1024,
+        compression_level: 1,
+        threads: 4,
+        ..TarZstPackOptions::default()
+    };
+    pack_directory(&src, &archive, &opts).unwrap();
+
+    // Full parallel extraction via SharedOffsetFile.
+    let out_full = dir.path().join("out_full");
+    let shared = SharedOffsetFile::new(fs::File::open(&archive).unwrap(), 0).unwrap();
+    let mut guard =
+        GuardContext::for_archive(&out_full, &archive, ExtractionPolicy::default()).unwrap();
+    let report = extract_shared_file(shared, &mut guard).unwrap();
+    assert_eq!(report.files_extracted, expected.len() as u64);
+    assert!(out_full.join("empty_dir").is_dir());
+
+    for (rel, body) in &expected {
+        let extracted = out_full.join(rel);
+        assert_eq!(fs::read(&extracted).unwrap(), *body, "mismatch on {rel}");
+        let mtime = fs::metadata(&extracted)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert!(
+            mtime.abs_diff(target_secs) <= 2,
+            "mtime mismatch for {rel}: got {mtime}, expected ~{target_secs}"
+        );
+    }
+
+    // Selective multi-frame extraction via extract_many_from_shared_file.
+    let out_many = dir.path().join("out_many");
+    let targets = vec![
+        SafeRelativePath::parse("01_span_small.bin").unwrap(),
+        SafeRelativePath::parse("04_span_4m.bin").unwrap(),
+        SafeRelativePath::parse("05_multi_frame.bin").unwrap(),
+        SafeRelativePath::parse("06_empty.txt").unwrap(),
+        SafeRelativePath::parse("nested/sub/small_03.txt").unwrap(),
+    ];
+    let shared_many = SharedOffsetFile::new(fs::File::open(&archive).unwrap(), 0).unwrap();
+    let mut guard_many =
+        GuardContext::for_archive(&out_many, &archive, ExtractionPolicy::default()).unwrap();
+    let many_report =
+        extract_many_from_shared_file(shared_many, &targets, &mut guard_many).unwrap();
+    assert_eq!(many_report.files_extracted, targets.len() as u64);
+    assert!(!out_many.join("00_intra_large.bin").exists());
+    for target in &targets {
+        let (_, expected_body) = expected
+            .iter()
+            .find(|(rel, _)| rel == target.as_str())
+            .unwrap();
+        assert_eq!(
+            fs::read(out_many.join(target.as_str())).unwrap(),
+            *expected_body
+        );
+    }
+}
+
+#[test]
+fn parallel_shared_tar_zst_falls_back_without_toc_and_on_duplicate_paths() {
+    use anvilzip_formats::SharedOffsetFile;
+    use anvilzip_formats::tar_zst::extract_shared_file;
+    use anvilzip_guard::ConflictPolicy;
+
+    let dir = TempDir::new().unwrap();
+
+    // 1. Plain non-seekable tar.zst (no AZTOC001) falls back cleanly.
+    let plain_path = dir.path().join("plain.tar.zst");
+    {
+        let file = fs::File::create(&plain_path).unwrap();
+        let encoder = zstd::stream::write::Encoder::new(file, 1)
+            .unwrap()
+            .auto_finish();
+        let mut builder = tar::Builder::new(encoder);
+        let payload = b"plain-shared-fallback";
+        let mut hdr = tar::Header::new_gnu();
+        hdr.set_size(payload.len() as u64);
+        hdr.set_mode(0o644);
+        hdr.set_cksum();
+        builder
+            .append_data(&mut hdr, "plain.txt", &payload[..])
+            .unwrap();
+        builder.finish().unwrap();
+    }
+    let out_plain = dir.path().join("out_plain");
+    let shared_plain = SharedOffsetFile::new(fs::File::open(&plain_path).unwrap(), 0).unwrap();
+    let mut guard_plain = GuardContext::new(&out_plain, ExtractionPolicy::default()).unwrap();
+    let rep = extract_shared_file(shared_plain, &mut guard_plain).unwrap();
+    assert_eq!(rep.files_extracted, 1);
+    assert_eq!(
+        fs::read(out_plain.join("plain.txt")).unwrap(),
+        b"plain-shared-fallback"
+    );
+
+    // 2. Archive with duplicate SafeRelativePath in TOC falls back to sequential with ConflictPolicy.
+    let mut raw_tar = Vec::new();
+    {
+        let mut builder = tar::Builder::new(&mut raw_tar);
+        for body in [
+            b"first-version-data".as_slice(),
+            b"second-version-win".as_slice(),
+        ] {
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(body.len() as u64);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            builder.append_data(&mut hdr, "dup.txt", body).unwrap();
+        }
+        builder.finish().unwrap();
+    }
+    let split = raw_tar.len() / 2;
+    let f0 = zstd::bulk::compress(&raw_tar[..split], 1).unwrap();
+    let f1 = zstd::bulk::compress(&raw_tar[split..], 1).unwrap();
+
+    let mut raw_toc = Vec::new();
+    raw_toc.extend_from_slice(&2u32.to_le_bytes());
+    raw_toc.extend_from_slice(&0u64.to_le_bytes());
+    raw_toc.extend_from_slice(&u32::try_from(f0.len()).unwrap().to_le_bytes());
+    raw_toc.extend_from_slice(&0u64.to_le_bytes());
+    raw_toc.extend_from_slice(&u32::try_from(split).unwrap().to_le_bytes());
+    raw_toc.extend_from_slice(&(f0.len() as u64).to_le_bytes());
+    raw_toc.extend_from_slice(&u32::try_from(f1.len()).unwrap().to_le_bytes());
+    raw_toc.extend_from_slice(&(split as u64).to_le_bytes());
+    raw_toc.extend_from_slice(&u32::try_from(raw_tar.len() - split).unwrap().to_le_bytes());
+    raw_toc.extend_from_slice(&2u32.to_le_bytes());
+    for data_off in [512u64, 1536u64] {
+        raw_toc.push(0u8);
+        raw_toc.push(0u8);
+        raw_toc.extend_from_slice(&7u32.to_le_bytes());
+        raw_toc.extend_from_slice(b"dup.txt");
+        raw_toc.extend_from_slice(&18u64.to_le_bytes());
+        raw_toc.extend_from_slice(&data_off.to_le_bytes());
+    }
+    let comp_toc = zstd::bulk::compress(&raw_toc, 1).unwrap();
+    let mut dup_archive = Vec::new();
+    dup_archive.extend_from_slice(&f0);
+    dup_archive.extend_from_slice(&f1);
+    dup_archive.extend_from_slice(&0x184D_2A5Fu32.to_le_bytes());
+    dup_archive.extend_from_slice(&u32::try_from(comp_toc.len() + 16).unwrap().to_le_bytes());
+    dup_archive.extend_from_slice(&comp_toc);
+    dup_archive.extend_from_slice(&u32::try_from(comp_toc.len()).unwrap().to_le_bytes());
+    dup_archive.extend_from_slice(&u32::try_from(raw_toc.len()).unwrap().to_le_bytes());
+    dup_archive.extend_from_slice(b"AZTOC001");
+
+    let dup_path = dir.path().join("dup.tar.zst");
+    fs::write(&dup_path, &dup_archive).unwrap();
+
+    let out_ow = dir.path().join("out_overwrite");
+    let ow_policy = ExtractionPolicy {
+        conflict_policy: ConflictPolicy::Overwrite,
+        ..ExtractionPolicy::default()
+    };
+    let shared_dup = SharedOffsetFile::new(fs::File::open(&dup_path).unwrap(), 0).unwrap();
+    let mut guard_ow = GuardContext::new(&out_ow, ow_policy).unwrap();
+    extract_shared_file(shared_dup, &mut guard_ow).unwrap();
+    assert_eq!(
+        fs::read(out_ow.join("dup.txt")).unwrap(),
+        b"second-version-win"
+    );
+}

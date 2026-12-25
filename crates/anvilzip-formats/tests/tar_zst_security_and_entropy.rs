@@ -398,3 +398,89 @@ fn rejects_invalid_tar_zst_toc_frame_sizes_and_bounds() {
         Err(AnvilZipError::CorruptArchive { .. })
     ));
 }
+
+#[test]
+fn parallel_shared_tar_zst_rejects_bomb_and_corrupt_decompressed_size() {
+    use anvilzip_formats::SharedOffsetFile;
+    use anvilzip_formats::tar_zst::extract_shared_file;
+
+    let dir = TempDir::new().unwrap();
+
+    // 1. Multi-frame zstd bomb (> 100x ratio across two frames) must return QuotaExceeded.
+    let f0_raw = vec![0u8; 2 * 1024 * 1024];
+    let f1_raw = vec![0u8; 2 * 1024 * 1024];
+    let f0_comp = zstd::bulk::compress(&f0_raw, 3).unwrap();
+    let f1_comp = zstd::bulk::compress(&f1_raw, 3).unwrap();
+    let mut combined = f0_comp.clone();
+    combined.extend_from_slice(&f1_comp);
+    let bomb_archive = craft_tar_zst_with_toc(
+        &combined,
+        &[
+            (
+                0,
+                u32::try_from(f0_comp.len()).unwrap(),
+                0,
+                u32::try_from(f0_raw.len()).unwrap(),
+            ),
+            (
+                f0_comp.len() as u64,
+                u32::try_from(f1_comp.len()).unwrap(),
+                f0_raw.len() as u64,
+                u32::try_from(f1_raw.len()).unwrap(),
+            ),
+        ],
+        &[("a.bin", 16, 0), ("b.bin", 16, f0_raw.len() as u64)],
+    )
+    .unwrap();
+    let bomb_path = dir.path().join("bomb_parallel.tar.zst");
+    fs::write(&bomb_path, &bomb_archive).unwrap();
+
+    let bomb_out = dir.path().join("bomb_out");
+    let policy = ExtractionPolicy {
+        max_entry_bytes: Some(16 * 1024 * 1024),
+        max_total_bytes: Some(16 * 1024 * 1024),
+        max_compression_ratio: Some(100),
+        ratio_check_min_bytes: 64 * 1024,
+        ..ExtractionPolicy::default()
+    };
+    let shared_bomb = SharedOffsetFile::new(fs::File::open(&bomb_path).unwrap(), 0).unwrap();
+    let mut guard_bomb = GuardContext::for_archive(&bomb_out, &bomb_path, policy).unwrap();
+    let err = extract_shared_file(shared_bomb, &mut guard_bomb).unwrap_err();
+    assert!(matches!(
+        err,
+        AnvilZipError::QuotaExceeded {
+            kind: QuotaKind::CompressionRatio,
+            ..
+        }
+    ));
+
+    // 2. Tampered decompressed_size in AZTOC001 must return CorruptArchive.
+    let good_f0 = zstd::bulk::compress(&pseudo_random(0x701, 4096), 1).unwrap();
+    let good_f1 = zstd::bulk::compress(&pseudo_random(0x702, 4096), 1).unwrap();
+    let mut tampered_frames = good_f0.clone();
+    tampered_frames.extend_from_slice(&good_f1);
+    let tampered = craft_tar_zst_with_toc(
+        &tampered_frames,
+        &[
+            (0, u32::try_from(good_f0.len()).unwrap(), 0, 4096),
+            // Lie about frame 1 decompressed size (4096 actual vs 8192 claimed).
+            (
+                good_f0.len() as u64,
+                u32::try_from(good_f1.len()).unwrap(),
+                4096,
+                8192,
+            ),
+        ],
+        &[("first.bin", 64, 0), ("second.bin", 64, 4096)],
+    )
+    .unwrap();
+    let tampered_path = dir.path().join("tampered.tar.zst");
+    fs::write(&tampered_path, &tampered).unwrap();
+
+    let tampered_out = dir.path().join("tampered_out");
+    let shared_tampered =
+        SharedOffsetFile::new(fs::File::open(&tampered_path).unwrap(), 0).unwrap();
+    let mut guard_tampered = GuardContext::new(&tampered_out, ExtractionPolicy::default()).unwrap();
+    let err2 = extract_shared_file(shared_tampered, &mut guard_tampered).unwrap_err();
+    assert!(matches!(err2, AnvilZipError::CorruptArchive { .. }));
+}
