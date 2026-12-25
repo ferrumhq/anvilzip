@@ -742,3 +742,199 @@ fn pipelined_7z_extracts_multi_dir_tree_and_restores_mtime() {
         );
     }
 }
+
+#[test]
+fn parallel_shared_7z_extracts_multiblock_encrypted_and_selective() {
+    use anvilzip_formats::SharedOffsetFile;
+    use anvilzip_formats::seven_z::{
+        extract_many_from_shared_file, extract_many_from_shared_file_with_password,
+        extract_shared_file, extract_shared_file_with_password,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(src.join("empty_dir")).unwrap();
+
+    let mut expected = Vec::new();
+    for i in 0..12usize {
+        let ext = match i % 3 {
+            0 => "rs",
+            1 => "json",
+            _ => "log",
+        };
+        let rel = format!("solid_{i:02}.{ext}");
+        let body = format!("multiblock-7z-payload-{i:02}-{ext}\n")
+            .repeat(800)
+            .into_bytes();
+        fs::write(src.join(&rel), &body).unwrap();
+        expected.push((rel, body));
+    }
+    for i in 0..4usize {
+        let rel = format!("copy_{i:02}.bin");
+        let body = pseudo_random(48 * 1024 + i * 512);
+        fs::write(src.join(&rel), &body).unwrap();
+        expected.push((rel, body));
+    }
+    fs::write(src.join("zero.txt"), b"").unwrap();
+    expected.push(("zero.txt".to_owned(), Vec::new()));
+
+    let plain_7z = dir.path().join("multiblock.7z");
+    let opts = SevenZPackOptions::default()
+        .with_solid_block_size(64 * 1024)
+        .with_compression_level(1);
+    pack_directory(&src, &plain_7z, &opts).unwrap();
+    assert!(sevenz_rust2::Archive::open(&plain_7z).unwrap().blocks.len() >= 6);
+
+    let out_full = dir.path().join("out_full");
+    let shared = SharedOffsetFile::new(fs::File::open(&plain_7z).unwrap(), 0).unwrap();
+    let mut guard =
+        GuardContext::for_archive(&out_full, &plain_7z, ExtractionPolicy::default()).unwrap();
+    let report = extract_shared_file(shared, &mut guard).unwrap();
+    assert_eq!(report.files_extracted, expected.len() as u64);
+    assert!(out_full.join("empty_dir").is_dir());
+    for (rel, body) in &expected {
+        assert_eq!(fs::read(out_full.join(rel)).unwrap(), *body);
+    }
+
+    let targets = vec![
+        SafeRelativePath::parse("solid_00.rs").unwrap(),
+        SafeRelativePath::parse("solid_07.json").unwrap(),
+        SafeRelativePath::parse("copy_02.bin").unwrap(),
+        SafeRelativePath::parse("zero.txt").unwrap(),
+    ];
+    let out_many = dir.path().join("out_many");
+    let shared_many = SharedOffsetFile::new(fs::File::open(&plain_7z).unwrap(), 0).unwrap();
+    let mut guard_many =
+        GuardContext::for_archive(&out_many, &plain_7z, ExtractionPolicy::default()).unwrap();
+    let many_report =
+        extract_many_from_shared_file(shared_many, &targets, &mut guard_many).unwrap();
+    assert_eq!(many_report.files_extracted, targets.len() as u64);
+    assert!(!out_many.join("copy_00.bin").exists());
+    for target in &targets {
+        let (_, body) = expected.iter().find(|(r, _)| r == target.as_str()).unwrap();
+        assert_eq!(fs::read(out_many.join(target.as_str())).unwrap(), *body);
+    }
+
+    let enc_7z = dir.path().join("multiblock_enc.7z");
+    let mut enc_opts = opts.with_password("dag-7z-secret");
+    enc_opts.encrypt_header = false;
+    pack_directory(&src, &enc_7z, &enc_opts).unwrap();
+
+    let shared_bad = SharedOffsetFile::new(fs::File::open(&enc_7z).unwrap(), 0).unwrap();
+    let mut guard_bad =
+        GuardContext::new(&dir.path().join("out_bad"), ExtractionPolicy::default()).unwrap();
+    let bad_pw_res =
+        extract_shared_file_with_password(shared_bad, Some("wrong-pass"), &mut guard_bad);
+    assert!(
+        matches!(bad_pw_res, Err(AnvilZipError::InvalidPassword)),
+        "expected InvalidPassword, got {bad_pw_res:?}"
+    );
+
+    let out_enc = dir.path().join("out_enc");
+    let shared_enc = SharedOffsetFile::new(fs::File::open(&enc_7z).unwrap(), 0).unwrap();
+    let mut guard_enc = GuardContext::new(&out_enc, ExtractionPolicy::default()).unwrap();
+    extract_shared_file_with_password(shared_enc, Some("dag-7z-secret"), &mut guard_enc).unwrap();
+    for (rel, body) in &expected {
+        assert_eq!(fs::read(out_enc.join(rel)).unwrap(), *body);
+    }
+
+    let out_enc_many = dir.path().join("out_enc_many");
+    let shared_enc_many = SharedOffsetFile::new(fs::File::open(&enc_7z).unwrap(), 0).unwrap();
+    let mut guard_enc_many = GuardContext::new(&out_enc_many, ExtractionPolicy::default()).unwrap();
+    extract_many_from_shared_file_with_password(
+        shared_enc_many,
+        Some("dag-7z-secret"),
+        &targets,
+        &mut guard_enc_many,
+    )
+    .unwrap();
+    for target in &targets {
+        let (_, body) = expected.iter().find(|(r, _)| r == target.as_str()).unwrap();
+        assert_eq!(fs::read(out_enc_many.join(target.as_str())).unwrap(), *body);
+    }
+}
+
+#[test]
+fn parallel_shared_7z_handles_sfx_blocks_symlink_and_enforces_quota() {
+    use anvilzip_formats::SharedOffsetFile;
+    use anvilzip_formats::seven_z::extract_shared_file;
+
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    for i in 0..4usize {
+        fs::write(
+            src.join(format!("solid_{i:02}.log")),
+            format!("sfx-solid-{i:02}\n").repeat(1600),
+        )
+        .unwrap();
+        fs::write(
+            src.join(format!("copy_{i:02}.bin")),
+            pseudo_random(48 * 1024),
+        )
+        .unwrap();
+    }
+
+    let plain_7z = dir.path().join("sfx_src.7z");
+    let opts = SevenZPackOptions::default()
+        .with_solid_block_size(64 * 1024)
+        .with_compression_level(1);
+    pack_directory(&src, &plain_7z, &opts).unwrap();
+
+    let sfx_stub = vec![0x4D, 0x5A, 0x90, 0x00, 0xAA, 0xBB, 0xCC, 0xDD];
+    let mut sfx_bytes = sfx_stub.clone();
+    sfx_bytes.extend_from_slice(&fs::read(&plain_7z).unwrap());
+    let sfx_path = dir.path().join("sfx_stub.exe");
+    fs::write(&sfx_path, &sfx_bytes).unwrap();
+    let out_sfx = dir.path().join("out_sfx");
+    let shared_sfx =
+        SharedOffsetFile::new(fs::File::open(&sfx_path).unwrap(), sfx_stub.len() as u64).unwrap();
+    let mut guard_sfx = GuardContext::new(&out_sfx, ExtractionPolicy::default()).unwrap();
+    let sfx_rep = extract_shared_file(shared_sfx, &mut guard_sfx).unwrap();
+    assert_eq!(sfx_rep.files_extracted, 8);
+    assert_eq!(
+        fs::read(out_sfx.join("copy_02.bin")).unwrap(),
+        fs::read(src.join("copy_02.bin")).unwrap()
+    );
+
+    let sym_path = dir.path().join("multiblock_sym.7z");
+    {
+        let file = fs::File::create(&sym_path).unwrap();
+        let mut w = sevenz_rust2::ArchiveWriter::new(file).unwrap();
+        w.push_archive_entry(
+            sevenz_rust2::ArchiveEntry::new_file("ok.txt"),
+            Some(Cursor::new(b"safe-file".as_slice())),
+        )
+        .unwrap();
+        w.set_content_methods(vec![sevenz_rust2::EncoderMethod::COPY.into()]);
+        let mut sym = sevenz_rust2::ArchiveEntry::new_file("evil_link");
+        sym.has_windows_attributes = true;
+        sym.windows_attributes = (0o120_777 << 16) | 0x8000;
+        w.push_archive_entry(sym, Some(Cursor::new(b"../../etc/passwd".as_slice())))
+            .unwrap();
+        w.finish().unwrap();
+    }
+    let out_sym = dir.path().join("out_sym");
+    let shared_sym = SharedOffsetFile::new(fs::File::open(&sym_path).unwrap(), 0).unwrap();
+    let mut guard_sym = GuardContext::new(&out_sym, ExtractionPolicy::default()).unwrap();
+    assert!(matches!(
+        extract_shared_file(shared_sym, &mut guard_sym),
+        Err(AnvilZipError::SymlinkBlocked { .. })
+    ));
+    assert!(!out_sym.join("evil_link").exists());
+
+    let out_quota = dir.path().join("out_quota");
+    let tight_policy = ExtractionPolicy {
+        max_total_bytes: Some(64 * 1024),
+        ..ExtractionPolicy::default()
+    };
+    let shared_quota = SharedOffsetFile::new(fs::File::open(&plain_7z).unwrap(), 0).unwrap();
+    let mut guard_quota = GuardContext::new(&out_quota, tight_policy).unwrap();
+    assert!(matches!(
+        extract_shared_file(shared_quota, &mut guard_quota),
+        Err(AnvilZipError::QuotaExceeded {
+            kind: QuotaKind::TotalBytes,
+            ..
+        })
+    ));
+}

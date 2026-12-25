@@ -13,12 +13,14 @@ use crate::common::{ExtractReport, SlabPool, copy_to_guarded, skip_reader_with_q
 use crate::extract_pipeline::{
     DiskWriterHandle, DiskWriterPool, SMALL_FILE_THRESHOLD, STREAM_SCRATCH_LEN,
 };
+use crate::offset_reader::SharedOffsetFile;
+use crate::seven_z::extract_parallel::extract_shared_file_with_password;
 use crate::seven_z::{
     block_packed_size, collect_metadata, default_threads, entry_metadata, map_7z_block_error,
     map_7z_open_error, map_block_method, map_encrypted_decode_error,
 };
 
-const MAX_SYMLINK_TARGET_BYTES: u64 = 4096;
+pub(super) const MAX_SYMLINK_TARGET_BYTES: u64 = 4096;
 
 /// Lists all entries in a `.7z` archive from header metadata without decompressing payloads.
 ///
@@ -126,13 +128,38 @@ pub fn extract_reader_with_password<R: Read + Seek>(
         return Ok(report);
     }
 
+    extract_blocks_sequential(
+        &archive,
+        &metadata,
+        &pw,
+        has_password,
+        threads,
+        &mut reader,
+        guard,
+        &mut report,
+    )?;
+
+    Ok(report)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn extract_blocks_sequential<R: Read + Seek>(
+    archive: &Archive,
+    metadata: &[EntryMetadata],
+    pw: &Password,
+    has_password: bool,
+    threads: u32,
+    reader: &mut R,
+    guard: &mut GuardContext,
+    report: &mut ExtractReport,
+) -> Result<()> {
     for block_index in 0..archive.blocks.len() {
         let (_, block_encrypted) = map_block_method(&archive.blocks[block_index]);
         let start = archive.stream_map.block_first_file_index[block_index];
         let mut file_idx = start;
         let mut callback_err: Option<AnvilZipError> = None;
 
-        let decoder = BlockDecoder::new(threads, block_index, &archive, &pw, &mut reader);
+        let decoder = BlockDecoder::new(threads, block_index, archive, pw, reader);
         let decode_res = decoder.for_each_entries(&mut |entry, entry_reader| {
             let current = file_idx;
             file_idx += 1;
@@ -141,7 +168,7 @@ pub fn extract_reader_with_password<R: Read + Seek>(
             }
 
             if let Err(err) =
-                extract_streamed_entry(&metadata[current], entry_reader, guard, &mut report)
+                extract_streamed_entry(&metadata[current], entry_reader, guard, report)
             {
                 callback_err = Some(map_encrypted_decode_error(
                     err,
@@ -158,8 +185,7 @@ pub fn extract_reader_with_password<R: Read + Seek>(
         }
         decode_res.map_err(|err| map_7z_block_error(err, block_encrypted, has_password))?;
     }
-
-    Ok(report)
+    Ok(())
 }
 
 /// Extracts a `.7z` file from disk into `dest_root`, automatically inheriting any
@@ -189,7 +215,8 @@ pub fn extract_file_with_password(
 ) -> Result<ExtractReport> {
     let mut guard = GuardContext::for_archive(dest_root, archive_path, policy)?;
     let file = File::open(archive_path)?;
-    extract_reader_with_password(file, password, &mut guard)
+    let shared = SharedOffsetFile::new(file, 0)?;
+    extract_shared_file_with_password(shared, password, &mut guard)
 }
 
 /// Extracts the selected `targets` from a `.7z` archive, decoding each touched solid block once.
@@ -359,7 +386,7 @@ type PartitionedTargets = (
     BTreeMap<usize, BTreeMap<usize, EntryMetadata>>,
 );
 
-fn partition_target_entries(
+pub(super) fn partition_target_entries(
     archive: &Archive,
     targets: &[SafeRelativePath],
     base_entries_seen: u64,
@@ -416,7 +443,7 @@ fn partition_target_entries(
     Ok((streamless, by_block))
 }
 
-fn check_total_bytes_with_skipped(
+pub(super) fn check_total_bytes_with_skipped(
     policy: &ExtractionPolicy,
     written: u64,
     skipped: u64,
@@ -467,7 +494,7 @@ pub fn extract_one_from_file_with_password(
     extract_one_from_reader_with_password(file, password, target, &mut guard)
 }
 
-fn extract_streamless_entry(
+pub(super) fn extract_streamless_entry(
     meta: &EntryMetadata,
     guard: &mut GuardContext,
     report: &mut ExtractReport,
@@ -545,7 +572,7 @@ fn extract_streamed_entry(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn extract_blocks_pipelined<R: Read + Seek>(
+pub(super) fn extract_blocks_pipelined<R: Read + Seek>(
     archive: &Archive,
     metadata: &[EntryMetadata],
     pw: &Password,
@@ -619,7 +646,7 @@ fn extract_blocks_pipelined<R: Read + Seek>(
     Ok(())
 }
 
-fn extract_streamed_entry_pipelined(
+pub(super) fn extract_streamed_entry_pipelined(
     meta: &EntryMetadata,
     reader: &mut dyn Read,
     session: &ParallelGuard<'_>,
@@ -662,7 +689,7 @@ fn extract_streamed_entry_pipelined(
     Ok(())
 }
 
-fn to_password(password: Option<&str>) -> Password {
+pub(super) fn to_password(password: Option<&str>) -> Password {
     match password {
         Some(pw) if !pw.is_empty() => Password::from(pw),
         _ => Password::empty(),
