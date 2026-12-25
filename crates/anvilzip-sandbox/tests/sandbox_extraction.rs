@@ -843,3 +843,253 @@ fn broker_extract_many_subset_rar() {
         AnvilZipError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::NotFound
     ));
 }
+
+fn to_u32(v: usize) -> u32 {
+    u32::try_from(v).unwrap()
+}
+
+fn build_minimal_pe64(
+    text_bytes: &[u8],
+    manifest: Option<&[u8]>,
+    overlay: Option<&[u8]>,
+) -> Vec<u8> {
+    let mut img = vec![0u8; 0x400];
+    img[0..2].copy_from_slice(b"MZ");
+    let pe_off: usize = 0x80;
+    img[0x3C..0x40].copy_from_slice(&to_u32(pe_off).to_le_bytes());
+
+    let num_sections: u16 = if manifest.is_some() { 2 } else { 1 };
+    let opt_size: u16 = 240;
+    img[pe_off..pe_off + 4].copy_from_slice(b"PE\0\0");
+    img[pe_off + 4..pe_off + 6].copy_from_slice(&0x8664u16.to_le_bytes());
+    img[pe_off + 6..pe_off + 8].copy_from_slice(&num_sections.to_le_bytes());
+    img[pe_off + 20..pe_off + 22].copy_from_slice(&opt_size.to_le_bytes());
+
+    let opt = pe_off + 24;
+    img[opt..opt + 2].copy_from_slice(&0x020Bu16.to_le_bytes());
+    img[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
+
+    let sec = opt + usize::from(opt_size);
+    let text_off = to_u32(img.len());
+    let text_len = to_u32(text_bytes.len());
+    img[sec..sec + 8].copy_from_slice(b".text\0\0\0");
+    img[sec + 8..sec + 12].copy_from_slice(&text_len.to_le_bytes());
+    img[sec + 12..sec + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+    img[sec + 16..sec + 20].copy_from_slice(&text_len.to_le_bytes());
+    img[sec + 20..sec + 24].copy_from_slice(&text_off.to_le_bytes());
+    img.extend_from_slice(text_bytes);
+
+    if let Some(xml) = manifest {
+        while !img.len().is_multiple_of(0x200) {
+            img.push(0);
+        }
+        let rsrc_off = to_u32(img.len());
+        let rsrc_rva = 0x2000u32;
+        let mut rsrc = Vec::new();
+        // Root dir (24 = MANIFEST) -> Name dir (1) -> Lang dir (1033) -> Data entry -> xml
+        for (id, child_off) in [
+            (24u32, 0x0018_u32 | 0x8000_0000),
+            (1, 0x0030 | 0x8000_0000),
+            (1033, 72),
+        ] {
+            let dir_start = rsrc.len();
+            rsrc.extend_from_slice(&[0u8; 16]);
+            rsrc[dir_start + 14..dir_start + 16].copy_from_slice(&1u16.to_le_bytes());
+            rsrc.extend_from_slice(&id.to_le_bytes());
+            rsrc.extend_from_slice(&child_off.to_le_bytes());
+        }
+        rsrc.extend_from_slice(&(rsrc_rva + 88).to_le_bytes());
+        rsrc.extend_from_slice(&to_u32(xml.len()).to_le_bytes());
+        rsrc.extend_from_slice(&[0u8; 8]);
+        rsrc.extend_from_slice(xml);
+
+        let rsrc_sec = sec + 40;
+        let rlen = to_u32(rsrc.len());
+        img[rsrc_sec..rsrc_sec + 8].copy_from_slice(b".rsrc\0\0\0");
+        img[rsrc_sec + 8..rsrc_sec + 12].copy_from_slice(&rlen.to_le_bytes());
+        img[rsrc_sec + 12..rsrc_sec + 16].copy_from_slice(&rsrc_rva.to_le_bytes());
+        img[rsrc_sec + 16..rsrc_sec + 20].copy_from_slice(&rlen.to_le_bytes());
+        img[rsrc_sec + 20..rsrc_sec + 24].copy_from_slice(&rsrc_off.to_le_bytes());
+        img[opt + 112 + 16..opt + 112 + 20].copy_from_slice(&rsrc_rva.to_le_bytes());
+        img[opt + 112 + 20..opt + 112 + 24].copy_from_slice(&rlen.to_le_bytes());
+        img.extend_from_slice(&rsrc);
+    }
+
+    if let Some(tail) = overlay {
+        img.extend_from_slice(tail);
+    }
+    img
+}
+
+#[test]
+fn broker_auto_opens_and_extracts_synthetic_pe_and_sfx_containers() {
+    let dir = TempDir::new().unwrap();
+    let broker = test_broker();
+    let policy = ExtractionPolicy::default();
+
+    // 1. Raw PE32+ image with .text, .rsrc/MANIFEST/1/1033, and OVERLAY
+    let manifest = b"<assembly manifestVersion=\"1.0\"/>";
+    let overlay = b"PE-OVERLAY-TAIL";
+    let pe_path = dir.path().join("sample.exe");
+    fs::write(
+        &pe_path,
+        build_minimal_pe64(b"CODE", Some(manifest), Some(overlay)),
+    )
+    .unwrap();
+
+    let (pe_fmt, pe_entries) = broker.list_auto(&pe_path, None, None).unwrap();
+    assert_eq!(pe_fmt, ArchiveFormat::Pe);
+    let pe_names: Vec<&str> = pe_entries.iter().map(|e| e.path.as_str()).collect();
+    assert!(pe_names.contains(&".text"));
+    assert!(pe_names.contains(&".rsrc/MANIFEST/1/1033"));
+    assert!(pe_names.contains(&"OVERLAY"));
+
+    let out_pe = dir.path().join("out_pe");
+    let mut progress_seen = 0usize;
+    let pe_report = broker
+        .extract_auto_with_progress(
+            &pe_path,
+            None,
+            &out_pe,
+            &policy,
+            None,
+            Vec::new(),
+            None,
+            |_| {
+                progress_seen += 1;
+            },
+        )
+        .unwrap();
+    assert_eq!(pe_report.files_extracted, 3);
+    assert!(progress_seen >= 1);
+    assert_eq!(
+        fs::read(out_pe.join(".rsrc/MANIFEST/1/1033")).unwrap(),
+        manifest
+    );
+    assert_eq!(fs::read(out_pe.join("OVERLAY")).unwrap(), overlay);
+
+    let out_pe_one = dir.path().join("out_pe_one");
+    broker
+        .extract_auto_with_progress(
+            &pe_path,
+            None,
+            &out_pe_one,
+            &policy,
+            None,
+            vec![SafeRelativePath::parse("OVERLAY").unwrap()],
+            None,
+            |_| {},
+        )
+        .unwrap();
+    assert_eq!(fs::read(out_pe_one.join("OVERLAY")).unwrap(), overlay);
+    assert!(!out_pe_one.join(".text").exists());
+}
+
+#[test]
+fn broker_auto_opens_and_extracts_synthetic_sfx_and_extensionless_archives() {
+    let dir = TempDir::new().unwrap();
+    let broker = test_broker();
+    let policy = ExtractionPolicy::default();
+
+    // Synthetic SFX executables: PE stub + 7z and PE stub + ZIP
+    let src = dir.path().join("sfx_src");
+    seed_sample_tree(&src);
+    let stub = build_minimal_pe64(b"SFX_STUB_CODE", None, None);
+
+    let raw_7z = dir.path().join("inner.7z");
+    pack_7z(&src, &raw_7z, &SevenZPackOptions::default()).unwrap();
+    let sfx_7z_path = dir.path().join("installer_7z.exe");
+    let mut sfx_7z_bytes = stub.clone();
+    sfx_7z_bytes.extend_from_slice(&fs::read(&raw_7z).unwrap());
+    fs::write(&sfx_7z_path, &sfx_7z_bytes).unwrap();
+
+    let (fmt_7z, entries_7z) = broker.list_auto(&sfx_7z_path, None, None).unwrap();
+    assert_eq!(fmt_7z, ArchiveFormat::SevenZ);
+    assert!(
+        entries_7z
+            .iter()
+            .any(|e| e.path.as_str() == "docs/readme.txt")
+    );
+    let (hinted_7z, _) = broker
+        .list_auto(&sfx_7z_path, Some(ArchiveFormat::SevenZ), None)
+        .unwrap();
+    assert_eq!(hinted_7z, ArchiveFormat::SevenZ);
+
+    let out_7z = dir.path().join("out_sfx_7z");
+    broker
+        .extract_auto_with_progress(
+            &sfx_7z_path,
+            None,
+            &out_7z,
+            &policy,
+            None,
+            Vec::new(),
+            None,
+            |_| {},
+        )
+        .unwrap();
+    assert_eq!(
+        fs::read(out_7z.join("docs/readme.txt")).unwrap(),
+        b"AnvilZip sandbox test payload\n"
+    );
+
+    let raw_zip = dir.path().join("inner.zip");
+    pack_zip(&src, &raw_zip, &ZipPackOptions::default()).unwrap();
+    let sfx_zip_path = dir.path().join("installer_zip.exe");
+    let mut sfx_zip_bytes = stub;
+    sfx_zip_bytes.extend_from_slice(&fs::read(&raw_zip).unwrap());
+    fs::write(&sfx_zip_path, &sfx_zip_bytes).unwrap();
+
+    let (fmt_zip, entries_zip) = broker.list_auto(&sfx_zip_path, None, None).unwrap();
+    assert_eq!(fmt_zip, ArchiveFormat::Zip);
+    assert!(
+        entries_zip
+            .iter()
+            .any(|e| e.path.as_str() == "docs/readme.txt")
+    );
+    let out_zip = dir.path().join("out_sfx_zip");
+    broker
+        .extract_auto_with_progress(
+            &sfx_zip_path,
+            None,
+            &out_zip,
+            &policy,
+            None,
+            Vec::new(),
+            None,
+            |_| {},
+        )
+        .unwrap();
+    assert_eq!(
+        fs::read(out_zip.join("docs/readme.txt")).unwrap(),
+        b"AnvilZip sandbox test payload\n"
+    );
+
+    // 3. Extensionless archive and unsupported plain file
+    let no_ext = dir.path().join("payload_without_ext");
+    pack_tar_zst(&src, &no_ext, &TarZstPackOptions::default()).unwrap();
+    let (fmt_tzst, _) = broker.list_auto(&no_ext, None, None).unwrap();
+    assert_eq!(fmt_tzst, ArchiveFormat::TarZst);
+
+    let junk = dir.path().join("notes.txt");
+    fs::write(&junk, b"plain text, not an archive").unwrap();
+    assert!(matches!(
+        broker.list_auto(&junk, None, None),
+        Err(AnvilZipError::UnsupportedFormat(_))
+    ));
+}
+
+#[cfg(windows)]
+#[test]
+fn broker_auto_lists_real_current_pe_binary_in_sandbox() {
+    let dir = TempDir::new().unwrap();
+    let exe_copy = dir.path().join("runner_copy.exe");
+    fs::copy(std::env::current_exe().unwrap(), &exe_copy).unwrap();
+
+    let (fmt, entries) = test_broker().list_auto(&exe_copy, None, None).unwrap();
+    assert_eq!(fmt, ArchiveFormat::Pe);
+    assert!(
+        entries.iter().any(|e| e.path.as_str() == ".text"),
+        "expected .text section from sandboxed real PE binary"
+    );
+}
