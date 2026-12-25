@@ -20,6 +20,9 @@ fn test_broker() -> Broker {
 }
 
 fn has_staging_leftover(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
     fs::read_dir(dir).unwrap().any(|entry| {
         entry
             .unwrap()
@@ -498,4 +501,70 @@ fn broker_enforces_disk_space_reserve_inside_sandbox_and_cleans_staging() {
     }
     assert!(!dest_root.join("hello.txt").exists());
     assert!(!has_staging_leftover(&dest_root));
+}
+
+#[test]
+fn broker_extract_into_new_dir_fast_commits_preserves_motw_and_cleans_parent_on_error() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(src.join("nested/deep")).unwrap();
+    fs::write(src.join("nested/deep/app.exe"), b"MZ\x90\x00binary").unwrap();
+    fs::write(src.join("readme.txt"), b"fast-commit-ok").unwrap();
+
+    let archive = dir.path().join("fresh.zip");
+    pack_zip(&src, &archive, &ZipPackOptions::default()).unwrap();
+
+    #[cfg(windows)]
+    {
+        let ads_path = format!("{}:Zone.Identifier", archive.display());
+        fs::write(&ads_path, b"[ZoneTransfer]\r\nZoneId=3\r\n").unwrap();
+    }
+
+    // Target directory does not exist yet -> broker uses sibling StagingDir + O(1) commit_as_new_dir.
+    let new_dest = dir.path().join("brand_new_target");
+    assert!(!new_dest.exists());
+
+    let report = test_broker()
+        .extract(
+            &archive,
+            ArchiveFormat::Zip,
+            &new_dest,
+            &ExtractionPolicy::default(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(report.files_extracted, 2);
+    assert_eq!(
+        fs::read(new_dest.join("nested/deep/app.exe")).unwrap(),
+        b"MZ\x90\x00binary"
+    );
+    assert_eq!(
+        fs::read(new_dest.join("readme.txt")).unwrap(),
+        b"fast-commit-ok"
+    );
+    assert!(!has_staging_leftover(dir.path()));
+    assert!(!has_staging_leftover(&new_dest));
+
+    #[cfg(windows)]
+    {
+        assert!(
+            anvilzip_guard::read_motw(&new_dest.join("nested/deep/app.exe"))
+                .unwrap()
+                .is_some(),
+            "MoTW must be preserved across O(1) fast-commit"
+        );
+    }
+
+    // Worker failure on a brand-new target must clean up the sibling staging dir and leave no empty target.
+    let failed_dest = dir.path().join("should_not_exist");
+    let strict = ExtractionPolicy {
+        max_total_bytes: Some(4),
+        ..ExtractionPolicy::default()
+    };
+    let err = test_broker()
+        .extract(&archive, ArchiveFormat::Zip, &failed_dest, &strict, None)
+        .unwrap_err();
+    assert!(matches!(err, AnvilZipError::QuotaExceeded { .. }));
+    assert!(!failed_dest.exists());
+    assert!(!has_staging_leftover(dir.path()));
 }

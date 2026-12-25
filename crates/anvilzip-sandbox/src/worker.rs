@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 
 #[cfg(feature = "rar")]
 use anvilzip_formats::rar;
-use anvilzip_formats::{OffsetReader, detect, pe, seven_z, tar_gz, tar_xz, tar_zst, zip};
+use anvilzip_formats::{
+    OffsetReader, SharedOffsetFile, detect, pe, seven_z, tar_gz, tar_xz, tar_zst, zip,
+};
 use anvilzip_guard::{ExtractionPolicy, GuardContext, MotwTag};
 use anvilzip_types::{AnvilZipError, ArchiveFormat, EntryMetadata, Result, SafeRelativePath};
 
@@ -191,39 +193,37 @@ fn handle_extract(
     let motw = source_motw_raw.and_then(MotwTag::from_raw);
     let mut file = open_archive_file(archive_path, inherited_handles)?;
     let detected = resolve_container(&mut file, format)?;
+
+    if detected.format == ArchiveFormat::Zip {
+        let shared = SharedOffsetFile::new(file, detected.offset)?;
+        let archive_bytes = shared.logical_len();
+        let mut guard = build_extract_guard(
+            dest_root,
+            policy,
+            motw,
+            archive_bytes,
+            min_free_bytes,
+            report_progress,
+        )?;
+        let report = if targets.is_empty() {
+            zip::extract_shared_file_with_password(shared, password, &mut guard)?
+        } else {
+            zip::extract_many_from_shared_file_with_password(shared, password, targets, &mut guard)?
+        };
+        return Ok(ExtractSummary::from(report));
+    }
+
     let stream = OffsetReader::new(file, detected.offset)?;
     let archive_bytes = stream.logical_len();
     let stream = io::BufReader::with_capacity(EXTRACT_BUF_CAPACITY, stream);
-    let mut guard = GuardContext::new(dest_root, policy)?
-        .with_motw(motw)
-        .with_archive_size(Some(archive_bytes));
-    if let Some(min_free) = min_free_bytes {
-        let probe_root = dest_root.to_path_buf();
-        guard = guard.with_free_space_check(min_free, move || {
-            query_volume_space(&probe_root).map(|s| s.available_bytes)
-        });
-    }
-    if report_progress {
-        let mut last_emit = Instant::now()
-            .checked_sub(PROGRESS_EMIT_INTERVAL)
-            .unwrap_or_else(Instant::now);
-        guard = guard.with_progress(move |snap| {
-            let now = Instant::now();
-            if now.duration_since(last_emit) < PROGRESS_EMIT_INTERVAL {
-                return;
-            }
-            last_emit = now;
-            let summary = ExtractSummary {
-                files_extracted: snap.files_extracted,
-                dirs_created: snap.dirs_created,
-                bytes_written: snap.bytes_written,
-            };
-            let mut writer = io::stdout().lock();
-            if let Err(err) = write_frame(&mut writer, &WorkerResponse::Progress(summary)) {
-                tracing::warn!(error = %err, "failed to write worker progress frame");
-            }
-        });
-    }
+    let mut guard = build_extract_guard(
+        dest_root,
+        policy,
+        motw,
+        archive_bytes,
+        min_free_bytes,
+        report_progress,
+    )?;
 
     let report = if targets.is_empty() {
         match detected.format {
@@ -271,6 +271,47 @@ fn handle_extract(
         }
     };
     Ok(ExtractSummary::from(report))
+}
+
+fn build_extract_guard(
+    dest_root: &Path,
+    policy: ExtractionPolicy,
+    motw: Option<MotwTag>,
+    archive_bytes: u64,
+    min_free_bytes: Option<u64>,
+    report_progress: bool,
+) -> Result<GuardContext> {
+    let mut guard = GuardContext::new(dest_root, policy)?
+        .with_motw(motw)
+        .with_archive_size(Some(archive_bytes));
+    if let Some(min_free) = min_free_bytes {
+        let probe_root = dest_root.to_path_buf();
+        guard = guard.with_free_space_check(min_free, move || {
+            query_volume_space(&probe_root).map(|s| s.available_bytes)
+        });
+    }
+    if report_progress {
+        let mut last_emit = Instant::now()
+            .checked_sub(PROGRESS_EMIT_INTERVAL)
+            .unwrap_or_else(Instant::now);
+        guard = guard.with_progress(move |snap| {
+            let now = Instant::now();
+            if now.duration_since(last_emit) < PROGRESS_EMIT_INTERVAL {
+                return;
+            }
+            last_emit = now;
+            let summary = ExtractSummary {
+                files_extracted: snap.files_extracted,
+                dirs_created: snap.dirs_created,
+                bytes_written: snap.bytes_written,
+            };
+            let mut writer = io::stdout().lock();
+            if let Err(err) = write_frame(&mut writer, &WorkerResponse::Progress(summary)) {
+                tracing::warn!(error = %err, "failed to write worker progress frame");
+            }
+        });
+    }
+    Ok(guard)
 }
 
 fn run_self_test(
