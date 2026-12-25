@@ -156,17 +156,20 @@ pub(super) fn process_coalesced_batch(
         }
         check_small_quotas(task, session, task.uncompressed_size)?;
 
-        let buf = match extract_in_chunk_slice(chunk, offset, task)? {
-            Some(compressed_slice) => decode_small_from_slice(
-                compressed_slice,
-                task,
-                session,
-                slab_pool,
-                &mut scratch.decompress,
-                scratch.zstd_bulk.as_mut(),
-                &mut scratch.fallback_scratch,
-                || writer_handle.is_aborted(),
-            )?,
+        let (buf, lfh_mtime) = match extract_in_chunk_slice(chunk, offset, task)? {
+            Some((compressed_slice, mtime)) => (
+                decode_small_from_slice(
+                    compressed_slice,
+                    task,
+                    session,
+                    slab_pool,
+                    &mut scratch.decompress,
+                    scratch.zstd_bulk.as_mut(),
+                    &mut scratch.fallback_scratch,
+                    || writer_handle.is_aborted(),
+                )?,
+                mtime,
+            ),
             None => decode_small_from_source(
                 source,
                 task,
@@ -177,7 +180,11 @@ pub(super) fn process_coalesced_batch(
             )?,
         };
 
-        if writer_handle.submit(task.meta.clone(), buf).is_err() {
+        let mut meta = task.meta.clone();
+        if let Some(secs) = lfh_mtime {
+            meta.modified_unix_secs = Some(secs);
+        }
+        if writer_handle.submit(meta, buf).is_err() {
             return Ok(());
         }
     }
@@ -189,7 +196,7 @@ fn extract_in_chunk_slice<'a>(
     chunk: &'a [u8],
     chunk_offset: u64,
     task: &ParallelZipTask,
-) -> Result<Option<&'a [u8]>> {
+) -> Result<Option<(&'a [u8], Option<i64>)>> {
     let Some(rel_u64) = task.header_start.checked_sub(chunk_offset) else {
         return Ok(None);
     };
@@ -218,10 +225,12 @@ fn extract_in_chunk_slice<'a>(
     let Ok(comp_len) = usize::try_from(task.compressed_size) else {
         return Ok(None);
     };
-    let Some(data_start) = lfh_end
-        .checked_add(name_len)
-        .and_then(|v| v.checked_add(extra_len))
-    else {
+    let Some(extra_start) = lfh_end.checked_add(name_len) else {
+        return Err(AnvilZipError::CorruptArchive {
+            context: format!("local file header offset overflow for `{}`", task.meta.path),
+        });
+    };
+    let Some(data_start) = extra_start.checked_add(extra_len) else {
         return Err(AnvilZipError::CorruptArchive {
             context: format!("local file header offset overflow for `{}`", task.meta.path),
         });
@@ -232,7 +241,23 @@ fn extract_in_chunk_slice<'a>(
     if data_end > chunk.len() {
         return Ok(None);
     }
-    Ok(Some(&chunk[data_start..data_end]))
+    let lfh_mtime = parse_extended_timestamp_mtime(&chunk[extra_start..data_start]);
+    Ok(Some((&chunk[data_start..data_end], lfh_mtime)))
+}
+
+fn parse_extended_timestamp_mtime(mut extra: &[u8]) -> Option<i64> {
+    while extra.len() >= 4 {
+        let header_id = u16::from_le_bytes([extra[0], extra[1]]);
+        let data_size = usize::from(u16::from_le_bytes([extra[2], extra[3]]));
+        let rest = extra.get(4..)?;
+        let field = rest.get(..data_size)?;
+        if header_id == 0x5455 && field.len() >= 5 && (field[0] & 0x01) != 0 {
+            let secs = u32::from_le_bytes([field[1], field[2], field[3], field[4]]);
+            return Some(i64::from(secs));
+        }
+        extra = &rest[data_size..];
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -396,8 +421,8 @@ fn decode_small_from_source<F: Fn() -> bool>(
     slab_pool: &SlabPool,
     scratch: &mut [u8],
     is_aborted: F,
-) -> Result<Vec<u8>> {
-    let data_start = parse_local_data_start(source, task)?;
+) -> Result<(Vec<u8>, Option<i64>)> {
+    let (data_start, lfh_mtime) = parse_local_header(source, task)?;
     let expected_usize =
         usize::try_from(task.uncompressed_size).map_err(|_| AnvilZipError::CorruptArchive {
             context: format!("uncompressed size overflow for `{}`", task.meta.path),
@@ -441,7 +466,7 @@ fn decode_small_from_source<F: Fn() -> bool>(
         slab_pool.release(buf);
         return Err(err);
     }
-    Ok(buf)
+    Ok((buf, lfh_mtime))
 }
 
 fn decode_small_stream<R: Read, F: Fn() -> bool>(
@@ -485,10 +510,10 @@ fn decode_small_stream<R: Read, F: Fn() -> bool>(
     verify_len_and_crc(task, total, crc.sum())
 }
 
-pub(super) fn parse_local_data_start(
+pub(super) fn parse_local_header(
     source: &SharedOffsetFile,
     task: &ParallelZipTask,
-) -> Result<u64> {
+) -> Result<(u64, Option<i64>)> {
     let mut lfh = [0u8; LOCAL_FILE_HEADER_LEN];
     source
         .read_exact_at(task.header_start, &mut lfh)
@@ -502,14 +527,32 @@ pub(super) fn parse_local_data_start(
         });
     }
     let name_len = u64::from(u16::from_le_bytes([lfh[26], lfh[27]]));
-    let extra_len = u64::from(u16::from_le_bytes([lfh[28], lfh[29]]));
-    task.header_start
+    let extra_len = usize::from(u16::from_le_bytes([lfh[28], lfh[29]]));
+    let extra_start = task
+        .header_start
         .checked_add(LOCAL_FILE_HEADER_LEN as u64)
         .and_then(|v| v.checked_add(name_len))
-        .and_then(|v| v.checked_add(extra_len))
         .ok_or_else(|| AnvilZipError::CorruptArchive {
             context: format!("local file header offset overflow for `{}`", task.meta.path),
-        })
+        })?;
+    let data_start =
+        extra_start
+            .checked_add(extra_len as u64)
+            .ok_or_else(|| AnvilZipError::CorruptArchive {
+                context: format!("local file header offset overflow for `{}`", task.meta.path),
+            })?;
+
+    let lfh_mtime = if extra_len > 0 && extra_len <= 4096 {
+        let mut extra_buf = vec![0u8; extra_len];
+        source
+            .read_exact_at(extra_start, &mut extra_buf)
+            .map_err(|err| map_decode_io_error(err, &task.meta.path))?;
+        parse_extended_timestamp_mtime(&extra_buf)
+    } else {
+        None
+    };
+
+    Ok((data_start, lfh_mtime))
 }
 
 fn check_small_quotas(

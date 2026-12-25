@@ -17,7 +17,7 @@ use crate::zip::datetime::zip_datetime_to_unix_secs;
 use crate::zip::extract::{extract_entry_at, is_symlink_entry, resolve_target_indices};
 use crate::zip::extract_coalesce::{
     CoalesceScratch, ParallelZipTask, ZipWorkUnit, aborted_error, map_decode_io_error,
-    parse_local_data_start, plan_work_units, process_coalesced_batch, verify_len_and_crc,
+    parse_local_header, plan_work_units, process_coalesced_batch, verify_len_and_crc,
 };
 use crate::zip::{map_compression_method, map_zip_error};
 
@@ -346,7 +346,7 @@ fn extract_large_task<F: Fn() -> bool>(
     session: &ParallelGuard<'_>,
     is_aborted: F,
 ) -> Result<u64> {
-    let data_start = parse_local_data_start(source, task)?;
+    let (data_start, lfh_mtime) = parse_local_header(source, task)?;
     if task.compression == ZipMethod::Stored && task.compressed_size != task.uncompressed_size {
         return Err(AnvilZipError::CorruptArchive {
             context: format!(
@@ -356,7 +356,11 @@ fn extract_large_task<F: Fn() -> bool>(
         });
     }
 
-    let mut guarded = session.create_file(&task.meta)?;
+    let mut meta = task.meta.clone();
+    if let Some(secs) = lfh_mtime {
+        meta.modified_unix_secs = Some(secs);
+    }
+    let mut guarded = session.create_file(&meta)?;
     let payload = source.slice(data_start, task.compressed_size)?;
     let (total, actual_crc) = match task.compression {
         ZipMethod::Stored => {
