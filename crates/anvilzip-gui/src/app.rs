@@ -19,7 +19,8 @@ use crate::folder_size::{
 };
 use crate::fs_model::{
     ArchiveTree, BrowserRow, Location, ResolvedAddress, RowKind, SortKey, SortSpec,
-    filter_local_rows, read_local_dir_with_hidden, resolve_address_input, sort_rows,
+    display_clean_path, filter_local_rows, read_local_dir_with_hidden, resolve_address_input,
+    sort_rows, strip_verbatim_prefix,
 };
 use crate::jobs::{ActiveJob, Toast};
 use crate::launch::GuiLaunchAction;
@@ -114,7 +115,7 @@ impl AnvilZipApp {
             sort: SortSpec::default(),
             search_query: String::new(),
             focus_search: false,
-            path_input: fallback_dir.display().to_string(),
+            path_input: display_clean_path(&fallback_dir),
             editing_path: false,
             path_error: None,
             pending_list: None,
@@ -182,7 +183,9 @@ impl AnvilZipApp {
             return;
         }
 
-        let archive_path = std::fs::canonicalize(archive).unwrap_or_else(|_| archive.to_path_buf());
+        let archive_path = strip_verbatim_prefix(
+            std::fs::canonicalize(archive).unwrap_or_else(|_| archive.to_path_buf()),
+        );
         let parent_dir = archive_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -207,7 +210,7 @@ impl AnvilZipApp {
         let canonical_paths: Vec<PathBuf> = paths
             .into_iter()
             .filter(|p| p.exists())
-            .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+            .map(|p| strip_verbatim_prefix(std::fs::canonicalize(&p).unwrap_or(p)))
             .collect();
         let Some(first) = canonical_paths.first() else {
             self.load_local_dir(fallback_dir, None, ctx);
@@ -227,12 +230,16 @@ impl AnvilZipApp {
 
     fn open_initial_path(&mut self, target: &Path, ctx: &Context) {
         if target.is_dir() {
-            let dir = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+            let dir = strip_verbatim_prefix(
+                std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf()),
+            );
             self.set_initial_local_dir(&dir, ctx);
             return;
         }
         if target.is_file() {
-            let archive = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+            let archive = strip_verbatim_prefix(
+                std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf()),
+            );
             if let Some(parent) = archive.parent() {
                 self.set_initial_local_dir(parent, ctx);
             }
