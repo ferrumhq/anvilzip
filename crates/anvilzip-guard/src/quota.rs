@@ -133,6 +133,28 @@ impl<W> QuotaWriter<W> {
         self.bytes_written
     }
 
+    pub const fn inner_ref(&self) -> &W {
+        &self.inner
+    }
+
+    pub(crate) fn check_projected_bytes(&self, bytes: u64) -> Result<(), AnvilZipError> {
+        let projected = self.bytes_written.saturating_add(bytes);
+        self.config.check(projected)
+    }
+
+    /// Records `bytes` written directly to the underlying target (such as an OS block clone)
+    /// after verifying all configured byte and compression-ratio quotas.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AnvilZipError::QuotaExceeded`] if adding `bytes` exceeds any quota.
+    pub fn record_direct_bytes(&mut self, bytes: u64) -> Result<(), AnvilZipError> {
+        let projected = self.bytes_written.saturating_add(bytes);
+        self.config.check(projected)?;
+        self.bytes_written = projected;
+        Ok(())
+    }
+
     pub fn into_inner(self) -> W {
         self.inner
     }
