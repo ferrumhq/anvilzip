@@ -226,12 +226,12 @@ pub fn read_prefix<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize>
     Ok(total)
 }
 
-/// Returns the default number of parallel compression worker threads capped at 16.
+/// Returns the default number of parallel compression worker threads capped at 64.
 #[must_use]
 pub fn default_worker_threads() -> usize {
     std::thread::available_parallelism()
         .map_or(1, std::num::NonZeroUsize::get)
-        .min(16)
+        .min(64)
 }
 
 /// Reads a filesystem modification timestamp, ignoring `Unsupported` and logging unexpected errors.

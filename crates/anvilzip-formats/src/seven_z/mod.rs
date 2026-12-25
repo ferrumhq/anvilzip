@@ -182,7 +182,7 @@ pub(super) fn nt_time_to_unix_secs(nt: NtTime) -> Option<i64> {
 }
 
 pub(super) fn default_threads() -> u32 {
-    std::thread::available_parallelism().map_or(1, |n| u32::try_from(n.get()).unwrap_or(1).min(4))
+    std::thread::available_parallelism().map_or(1, |n| u32::try_from(n.get()).unwrap_or(1).min(64))
 }
 
 pub(super) fn collect_metadata(archive: &Archive) -> Result<Vec<EntryMetadata>> {
