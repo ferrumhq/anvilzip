@@ -10,7 +10,10 @@ use anvilzip_types::{AnvilZipError, Result, SafeRelativePath};
 use tempfile::Builder;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::common::{InputEntry, PackReport, collect_directory};
+use crate::common::{
+    ARCHIVE_WRITE_BUF_CAPACITY, CachedInputMeta, InputEntry, PackReport, collect_directory,
+    is_reparse_point,
+};
 use crate::seven_z::{self, SevenZPackOptions};
 use crate::tar_zst::{self, TarZstPackOptions};
 use crate::zip::{self, ZipCompression, ZipPackOptions};
@@ -192,15 +195,45 @@ pub fn collect_inputs(inputs: &[PathBuf], include_root: bool) -> Result<Collecte
         ));
     }
 
-    let mut entries = if inputs.len() == 1 && fs::symlink_metadata(&inputs[0])?.is_dir() {
-        collect_directory(&inputs[0], include_root)?
+    let mut entries = if inputs.len() == 1 {
+        let meta = fs::symlink_metadata(&inputs[0])?;
+        if meta.file_type().is_symlink() || is_reparse_point(&meta) {
+            return Err(invalid_input(&format!(
+                "refusing to pack symlink or reparse point `{}`",
+                inputs[0].display()
+            )));
+        }
+        if meta.is_dir() {
+            collect_directory(&inputs[0], include_root)?
+        } else if meta.is_file() {
+            let name = inputs[0]
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| {
+                    invalid_input(&format!(
+                        "input file `{}` has no valid UTF-8 name",
+                        inputs[0].display()
+                    ))
+                })?;
+            let rel = SafeRelativePath::parse(name)?;
+            vec![InputEntry::file_with_meta(
+                &inputs[0],
+                rel,
+                CachedInputMeta::from_metadata(&meta, &inputs[0]),
+            )]
+        } else {
+            return Err(invalid_input(&format!(
+                "unsupported input entry `{}`",
+                inputs[0].display()
+            )));
+        }
     } else {
         let mut all = Vec::new();
         for input in inputs {
             let meta = fs::symlink_metadata(input)?;
-            if meta.file_type().is_symlink() {
+            if meta.file_type().is_symlink() || is_reparse_point(&meta) {
                 return Err(invalid_input(&format!(
-                    "refusing to pack symlink input `{}`",
+                    "refusing to pack symlink or reparse point `{}`",
                     input.display()
                 )));
             }
@@ -214,7 +247,11 @@ pub fn collect_inputs(inputs: &[PathBuf], include_root: bool) -> Result<Collecte
                     ))
                 })?;
                 let rel = SafeRelativePath::parse(name)?;
-                all.push(InputEntry::file(input, rel));
+                all.push(InputEntry::file_with_meta(
+                    input,
+                    rel,
+                    CachedInputMeta::from_metadata(&meta, input),
+                ));
             } else {
                 return Err(invalid_input(&format!(
                     "unsupported input entry `{}`",
@@ -241,7 +278,10 @@ pub fn collect_inputs(inputs: &[PathBuf], include_root: bool) -> Result<Collecte
     let mut total_files = 0u64;
     for entry in &entries {
         if !entry.is_dir {
-            let len = fs::symlink_metadata(&entry.source_path)?.len();
+            let len = match entry.cached_meta {
+                Some(meta) => meta.size,
+                None => fs::symlink_metadata(&entry.source_path)?.len(),
+            };
             total_input_bytes = total_input_bytes.saturating_add(len);
             total_files = total_files.saturating_add(1);
         }
@@ -365,8 +405,9 @@ pub fn pack_inputs_to_file<F: FnMut(PackProgress)>(
     });
 
     let report = {
+        let buffered = io::BufWriter::with_capacity(ARCHIVE_WRITE_BUF_CAPACITY, temp.as_file_mut());
         let mut writer = CancelProgressWriter::new(
-            temp.as_file_mut(),
+            buffered,
             cancel_flag,
             collected.total_input_bytes,
             collected.total_files,

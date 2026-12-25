@@ -8,7 +8,8 @@ use anvilzip_entropy::{DEFAULT_SAMPLE_SIZE, EntropyClassifier};
 use anvilzip_types::{AnvilZipError, Result};
 
 use crate::common::{
-    InputEntry, PackReport, collect_directory, read_modified_unix_secs, read_prefix,
+    ARCHIVE_WRITE_BUF_CAPACITY, InputEntry, PackReport, collect_directory, read_modified_unix_secs,
+    read_prefix,
 };
 use crate::zip::datetime::{
     EXTENDED_TIMESTAMP_HEADER_ID, extended_timestamp_extra_payload, unix_secs_to_dos_local_datetime,
@@ -114,8 +115,11 @@ pub fn pack_directory(
     options: &ZipPackOptions,
 ) -> Result<PackReport> {
     let entries = collect_directory(source_dir, false)?;
-    let out = File::create(archive_path)?;
-    pack_entries_to_writer(out, &entries, options)
+    let mut out =
+        io::BufWriter::with_capacity(ARCHIVE_WRITE_BUF_CAPACITY, File::create(archive_path)?);
+    let report = pack_entries_to_writer(&mut out, &entries, options)?;
+    out.flush()?;
+    Ok(report)
 }
 
 fn apply_timestamps(

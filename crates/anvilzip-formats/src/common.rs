@@ -7,6 +7,9 @@ use anvilzip_guard::{ExtractionPolicy, GuardedFile, extract_anvilzip_error};
 use anvilzip_types::{AnvilZipError, QuotaKind, Result, SafeRelativePath};
 use tracing::warn;
 
+/// Output write buffer capacity (4 MiB) used to coalesce archive metadata and frame writes.
+pub const ARCHIVE_WRITE_BUF_CAPACITY: usize = 4 * 1024 * 1024;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PackReport {
     pub entries_packed: u64,
@@ -22,11 +25,34 @@ pub struct ExtractReport {
     pub bytes_written: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CachedInputMeta {
+    pub size: u64,
+    pub modified: Option<SystemTime>,
+    pub modified_unix_secs: Option<i64>,
+    pub unix_mode: Option<u32>,
+}
+
+impl CachedInputMeta {
+    #[must_use]
+    pub fn from_metadata(meta: &fs::Metadata, path: &Path) -> Self {
+        let modified = read_modified_time(meta, path);
+        let modified_unix_secs = modified.and_then(|ts| system_time_to_unix_secs(ts, path));
+        Self {
+            size: if meta.is_dir() { 0 } else { meta.len() },
+            modified,
+            modified_unix_secs,
+            unix_mode: read_unix_mode(meta),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InputEntry {
     pub archive_path: SafeRelativePath,
     pub source_path: PathBuf,
     pub is_dir: bool,
+    pub cached_meta: Option<CachedInputMeta>,
 }
 
 impl InputEntry {
@@ -36,6 +62,7 @@ impl InputEntry {
             archive_path,
             source_path: source_path.into(),
             is_dir: false,
+            cached_meta: None,
         }
     }
 
@@ -45,6 +72,35 @@ impl InputEntry {
             archive_path,
             source_path: source_path.into(),
             is_dir: true,
+            cached_meta: None,
+        }
+    }
+
+    #[must_use]
+    pub fn file_with_meta(
+        source_path: impl Into<PathBuf>,
+        archive_path: SafeRelativePath,
+        cached_meta: CachedInputMeta,
+    ) -> Self {
+        Self {
+            archive_path,
+            source_path: source_path.into(),
+            is_dir: false,
+            cached_meta: Some(cached_meta),
+        }
+    }
+
+    #[must_use]
+    pub fn directory_with_meta(
+        source_path: impl Into<PathBuf>,
+        archive_path: SafeRelativePath,
+        cached_meta: CachedInputMeta,
+    ) -> Self {
+        Self {
+            archive_path,
+            source_path: source_path.into(),
+            is_dir: true,
+            cached_meta: Some(cached_meta),
         }
     }
 }
@@ -59,6 +115,15 @@ impl InputEntry {
 /// if a discovered path cannot be represented as a [`SafeRelativePath`].
 pub fn collect_directory(root: &Path, include_root_name: bool) -> Result<Vec<InputEntry>> {
     let root_meta = fs::symlink_metadata(root)?;
+    if root_meta.file_type().is_symlink() || is_reparse_point(&root_meta) {
+        return Err(AnvilZipError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to pack symlink or reparse point `{}`",
+                root.display()
+            ),
+        )));
+    }
     if !root_meta.is_dir() {
         return Err(AnvilZipError::Io(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -75,7 +140,11 @@ pub fn collect_directory(root: &Path, include_root_name: bool) -> Result<Vec<Inp
             ))
         })?;
         let rel = SafeRelativePath::parse(name)?;
-        entries.push(InputEntry::directory(root, rel.clone()));
+        entries.push(InputEntry::directory_with_meta(
+            root,
+            rel.clone(),
+            CachedInputMeta::from_metadata(&root_meta, root),
+        ));
         Some(rel.as_str().to_owned())
     } else {
         None
@@ -90,11 +159,17 @@ fn walk_dir(dir: &Path, prefix: Option<&str>, out: &mut Vec<InputEntry>) -> Resu
     for item in fs::read_dir(dir)? {
         let item = item?;
         let path = item.path();
-        let meta = fs::symlink_metadata(&path)?;
-        let file_type = meta.file_type();
+        let file_type = item.file_type()?;
 
         if file_type.is_symlink() {
             warn!(path = %path.display(), "skipping symlink while collecting archive inputs");
+            continue;
+        }
+
+        // `DirEntry::metadata` does not follow symlinks and reads cached `WIN32_FIND_DATAW` on Windows.
+        let meta = item.metadata()?;
+        if is_reparse_point(&meta) {
+            warn!(path = %path.display(), "skipping reparse point while collecting archive inputs");
             continue;
         }
 
@@ -111,12 +186,17 @@ fn walk_dir(dir: &Path, prefix: Option<&str>, out: &mut Vec<InputEntry>) -> Resu
             None => name_str.to_owned(),
         };
         let archive_path = SafeRelativePath::parse(&raw_rel)?;
+        let cached = CachedInputMeta::from_metadata(&meta, &path);
 
         if file_type.is_dir() {
-            out.push(InputEntry::directory(&path, archive_path.clone()));
+            out.push(InputEntry::directory_with_meta(
+                &path,
+                archive_path.clone(),
+                cached,
+            ));
             walk_dir(&path, Some(archive_path.as_str()), out)?;
         } else if file_type.is_file() {
-            out.push(InputEntry::file(path, archive_path));
+            out.push(InputEntry::file_with_meta(path, archive_path, cached));
         }
     }
     Ok(())
@@ -251,6 +331,10 @@ pub fn read_modified_time(meta: &fs::Metadata, path: &Path) -> Option<SystemTime
 #[must_use]
 pub fn read_modified_unix_secs(meta: &fs::Metadata, path: &Path) -> Option<i64> {
     let ts = read_modified_time(meta, path)?;
+    system_time_to_unix_secs(ts, path)
+}
+
+fn system_time_to_unix_secs(ts: SystemTime, path: &Path) -> Option<i64> {
     match ts.duration_since(UNIX_EPOCH) {
         Ok(d) => match i64::try_from(d.as_secs()) {
             Ok(secs) => Some(secs),
@@ -264,6 +348,32 @@ pub fn read_modified_unix_secs(meta: &fs::Metadata, path: &Path) -> Option<i64> 
             None
         }
     }
+}
+
+#[cfg_attr(unix, allow(clippy::unnecessary_wraps))]
+#[cfg_attr(not(unix), allow(unused_variables))]
+pub(crate) fn read_unix_mode(meta: &fs::Metadata) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        Some(meta.permissions().mode() & 0o777)
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+#[cfg(not(windows))]
+pub(crate) const fn is_reparse_point(_meta: &fs::Metadata) -> bool {
+    false
 }
 
 #[cfg(test)]
@@ -295,5 +405,77 @@ mod tests {
             paths,
             vec!["bundle", "bundle/sub", "bundle/sub/a.txt", "bundle/z.txt"]
         );
+
+        for entry in &with_root {
+            let meta = entry
+                .cached_meta
+                .expect("collect_directory must populate cached_meta");
+            if entry.is_dir {
+                assert_eq!(meta.size, 0);
+            } else if entry.archive_path.as_str().ends_with("z.txt") {
+                assert_eq!(meta.size, 4);
+            } else {
+                assert_eq!(meta.size, 5);
+            }
+            assert!(meta.modified.is_some());
+            assert!(meta.modified_unix_secs.is_some());
+            #[cfg(unix)]
+            assert!(meta.unix_mode.is_some());
+        }
+    }
+
+    #[test]
+    fn skips_symlinks_and_reparse_points_during_collection() {
+        let dir = TempDir::new().expect("tempdir");
+        let outside = TempDir::new().expect("outside");
+        fs::write(outside.path().join("secret.txt"), b"external").expect("write outside");
+
+        let root = dir.path().join("src");
+        fs::create_dir_all(&root).expect("mkdir src");
+        fs::write(root.join("keep.txt"), b"inside").expect("write inside");
+
+        let dir_link = root.join("linked_dir");
+        #[cfg(unix)]
+        let symlink_ok = std::os::unix::fs::symlink(outside.path(), &dir_link).is_ok()
+            && std::os::unix::fs::symlink(
+                outside.path().join("secret.txt"),
+                root.join("linked_file.txt"),
+            )
+            .is_ok();
+        #[cfg(windows)]
+        let symlink_ok = std::os::windows::fs::symlink_dir(outside.path(), &dir_link).is_ok()
+            && std::os::windows::fs::symlink_file(
+                outside.path().join("secret.txt"),
+                root.join("linked_file.txt"),
+            )
+            .is_ok();
+
+        #[cfg(windows)]
+        let junction_path = {
+            let junc = root.join("junction_dir");
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&junc)
+                .arg(outside.path())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            status.is_ok_and(|s| s.success()).then_some(junc)
+        };
+
+        let collected = collect_directory(&root, false).expect("collect");
+        let names: Vec<&str> = collected.iter().map(|e| e.archive_path.as_str()).collect();
+        assert_eq!(names, vec!["keep.txt"]);
+        assert_eq!(collected[0].cached_meta.expect("meta").size, 6);
+
+        if symlink_ok {
+            assert!(collect_directory(&dir_link, false).is_err());
+        }
+
+        #[cfg(windows)]
+        if let Some(junc) = junction_path {
+            assert!(collect_directory(&junc, false).is_err());
+            fs::remove_dir(&junc).expect("remove junction");
+        }
     }
 }
