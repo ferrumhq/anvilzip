@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -50,6 +51,61 @@ impl StagingDir {
 
     pub(super) fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Atomically promotes this staging directory to `canonical_parent.join(target_name)`
+    /// via a single same-volume `O(1)` rename after verifying the entire staging tree is
+    /// free of symlinks and reparse points.
+    ///
+    /// If another process creates `dest_dir` concurrently, verifies `dest_dir` is a normal
+    /// directory and falls back to [`StagingDir::commit_to`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AnvilZipError::RootEscape`], [`AnvilZipError::FileAlreadyExists`], or
+    /// [`AnvilZipError::Io`].
+    pub(super) fn commit_as_new_dir(
+        mut self,
+        canonical_parent: &Path,
+        target_name: &OsStr,
+        conflict_policy: ConflictPolicy,
+    ) -> Result<()> {
+        let src_meta = ensure_not_symlink_or_reparse(&self.path, canonical_parent)?;
+        if !src_meta.is_dir() {
+            return Err(AnvilZipError::RootEscape {
+                path: self.path.clone(),
+                root: canonical_parent.to_path_buf(),
+            });
+        }
+        let dest_dir = canonical_parent.join(target_name);
+        ensure_single_normal_component(target_name, &dest_dir, canonical_parent)?;
+        verify_clean_staging_tree(&self.path, canonical_parent)?;
+
+        match rename_dir_noreplace(&self.path, &dest_dir) {
+            Ok(()) => {
+                self.cleaned = true;
+                Ok(())
+            }
+            Err(rename_err)
+                if matches!(
+                    rename_err.kind(),
+                    io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                match fs::symlink_metadata(&dest_dir) {
+                    Ok(dst_meta) => {
+                        reject_symlink_or_reparse(&dest_dir, &dst_meta, canonical_parent)?;
+                        if !dst_meta.is_dir() {
+                            return Err(non_dir_conflict_error(&dest_dir, conflict_policy));
+                        }
+                        let canonical_dest = fs::canonicalize(&dest_dir)?;
+                        self.commit_to(&canonical_dest, conflict_policy)
+                    }
+                    Err(_) => Err(AnvilZipError::Io(rename_err)),
+                }
+            }
+            Err(rename_err) => Err(AnvilZipError::Io(rename_err)),
+        }
     }
 
     /// Moves all validated entries from the staging directory into `canonical_dest`
@@ -404,5 +460,65 @@ fn move_file_noreplace(src_file: &Path, dst_file: &Path) -> io::Result<()> {
     #[cfg(not(any(unix, windows)))]
     {
         fs::rename(src_file, dst_file)
+    }
+}
+
+#[cfg(test)]
+mod fast_commit_tests {
+    use std::ffi::OsStr;
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn commit_as_new_dir_renames_cleanly_and_falls_back_on_race() {
+        let dir = TempDir::new().unwrap();
+        let canonical_parent = fs::canonicalize(dir.path()).unwrap();
+
+        // 1. Brand-new target: single O(1) rename.
+        let staging = StagingDir::create_in(&canonical_parent).unwrap();
+        let staging_path = staging.path().to_path_buf();
+        fs::create_dir_all(staging_path.join("a/b")).unwrap();
+        fs::write(staging_path.join("a/b/file.txt"), b"fast-commit").unwrap();
+        staging
+            .commit_as_new_dir(&canonical_parent, OsStr::new("fresh"), ConflictPolicy::Fail)
+            .unwrap();
+        assert!(!staging_path.exists());
+        assert_eq!(
+            fs::read(canonical_parent.join("fresh/a/b/file.txt")).unwrap(),
+            b"fast-commit"
+        );
+
+        // 2. Concurrent race where `raced` already exists as a directory: falls back to commit_to.
+        let raced_dir = canonical_parent.join("raced");
+        fs::create_dir_all(&raced_dir).unwrap();
+        fs::write(raced_dir.join("existing.txt"), b"keep").unwrap();
+
+        let staging_race = StagingDir::create_in(&canonical_parent).unwrap();
+        let staging_race_path = staging_race.path().to_path_buf();
+        fs::write(staging_race_path.join("added.txt"), b"new").unwrap();
+        staging_race
+            .commit_as_new_dir(&canonical_parent, OsStr::new("raced"), ConflictPolicy::Fail)
+            .unwrap();
+        assert!(!staging_race_path.exists());
+        assert_eq!(fs::read(raced_dir.join("existing.txt")).unwrap(), b"keep");
+        assert_eq!(fs::read(raced_dir.join("added.txt")).unwrap(), b"new");
+
+        // 3. Concurrent race where `raced_file` is a regular file -> conflict error + cleanup.
+        let raced_file = canonical_parent.join("raced_file");
+        fs::write(&raced_file, b"regular").unwrap();
+        let staging_conflict = StagingDir::create_in(&canonical_parent).unwrap();
+        let staging_conflict_path = staging_conflict.path().to_path_buf();
+        fs::write(staging_conflict_path.join("x.txt"), b"x").unwrap();
+        let err = staging_conflict
+            .commit_as_new_dir(
+                &canonical_parent,
+                OsStr::new("raced_file"),
+                ConflictPolicy::Fail,
+            )
+            .unwrap_err();
+        assert!(matches!(err, AnvilZipError::FileAlreadyExists { .. }));
+        assert!(!staging_conflict_path.exists());
+        assert_eq!(fs::read(&raced_file).unwrap(), b"regular");
     }
 }

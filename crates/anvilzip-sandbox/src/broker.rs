@@ -1,6 +1,7 @@
+use std::ffi::OsString;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anvilzip_formats::ExtractReport;
 use anvilzip_guard::{DiskReservePolicy, ExtractionPolicy, compute_adaptive_reserve, read_motw};
@@ -400,8 +401,8 @@ impl Broker {
             return Err(cancelled_error());
         }
         let canonical_archive = fs::canonicalize(archive_path)?;
-        fs::create_dir_all(dest_root)?;
-        let canonical_dest = fs::canonicalize(dest_root)?;
+
+        let commit_target = prepare_staging_target(dest_root)?;
 
         let source_motw_raw = if policy.propagate_motw {
             read_motw(&canonical_archive)?.map(|tag| tag.as_str().to_owned())
@@ -409,9 +410,16 @@ impl Broker {
             None
         };
 
-        let staging = StagingDir::create_in(&canonical_dest)?;
+        let (staging, reserve_dir) = match &commit_target {
+            StagingCommitTarget::NewDir {
+                canonical_parent, ..
+            } => (StagingDir::create_in(canonical_parent)?, canonical_parent),
+            StagingCommitTarget::ExistingDir(canonical_dest) => {
+                (StagingDir::create_in(canonical_dest)?, canonical_dest)
+            }
+        };
         let staging_path = staging.path().to_path_buf();
-        let min_free_bytes = resolve_min_free_bytes(policy.disk_reserve, &canonical_dest);
+        let min_free_bytes = resolve_min_free_bytes(policy.disk_reserve, reserve_dir);
         let report_progress = on_progress.is_some();
 
         let mut envelope = WorkerEnvelope {
@@ -442,8 +450,16 @@ impl Broker {
         let report = ExtractReport::from(summary);
 
         // Worker has already exited and its temporary ACL grant has been revoked;
-        // commit validated staging entries into `canonical_dest`.
-        staging.commit_to(&canonical_dest, policy.conflict_policy)?;
+        // commit validated staging entries into the target directory.
+        match commit_target {
+            StagingCommitTarget::NewDir {
+                canonical_parent,
+                leaf,
+            } => staging.commit_as_new_dir(&canonical_parent, &leaf, policy.conflict_policy)?,
+            StagingCommitTarget::ExistingDir(canonical_dest) => {
+                staging.commit_to(&canonical_dest, policy.conflict_policy)?;
+            }
+        }
         Ok(report)
     }
 
@@ -566,6 +582,53 @@ impl Broker {
         let was_cancelled = cancel.is_some_and(CancelHandle::is_cancelled);
         finalize_worker_outcome(worker, response_res, was_cancelled)
     }
+}
+
+enum StagingCommitTarget {
+    NewDir {
+        canonical_parent: PathBuf,
+        leaf: OsString,
+    },
+    ExistingDir(PathBuf),
+}
+
+fn prepare_staging_target(dest_root: &Path) -> Result<StagingCommitTarget> {
+    if let Some((parent_dir, leaf)) = split_new_dir_leaf(dest_root) {
+        fs::create_dir_all(&parent_dir)?;
+        let canonical_parent = fs::canonicalize(&parent_dir)?;
+        match fs::symlink_metadata(canonical_parent.join(&leaf)) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Ok(StagingCommitTarget::NewDir {
+                    canonical_parent,
+                    leaf,
+                });
+            }
+            Ok(_) => {}
+            Err(err) => return Err(AnvilZipError::Io(err)),
+        }
+    }
+    fs::create_dir_all(dest_root)?;
+    let canonical_dest = fs::canonicalize(dest_root)?;
+    Ok(StagingCommitTarget::ExistingDir(canonical_dest))
+}
+
+fn split_new_dir_leaf(dest_root: &Path) -> Option<(PathBuf, OsString)> {
+    match fs::symlink_metadata(dest_root) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        _ => return None,
+    }
+    let mut comps = dest_root.components();
+    let leaf = match comps.next_back()? {
+        Component::Normal(name) => name.to_os_string(),
+        _ => return None,
+    };
+    let parent = comps.as_path();
+    let parent_dir = if parent.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        parent.to_path_buf()
+    };
+    Some((parent_dir, leaf))
 }
 
 fn resolve_min_free_bytes(reserve: DiskReservePolicy, dest_dir: &Path) -> Option<u64> {
