@@ -11,13 +11,13 @@ pub fn enter_eco_background_qos() {
     linux_impl::set_thread_nice(10);
 }
 
-/// Lowers the current thread to below-normal scheduling so CPU-heavy archive work yields
-/// immediately to interactive UI and foreground applications while using full idle capacity.
+/// Keeps the current archive worker thread at normal scheduling priority so hybrid CPUs
+/// (such as Intel Thread Director) schedule active compression and extraction on P-cores.
 pub fn enter_worker_qos() {
     #[cfg(windows)]
     windows_impl::enter_worker_qos();
     #[cfg(target_os = "linux")]
-    linux_impl::set_thread_nice(5);
+    linux_impl::set_thread_nice(0);
 }
 
 /// Returns `Ok(true)` if `path` is not a regular traversable directory (non-directory, symlink,
@@ -82,7 +82,7 @@ mod windows_impl {
     use windows_sys::Win32::System::Threading::{
         GetCurrentThread, SetThreadInformation, SetThreadPriority, SetThreadPriorityBoost,
         THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED,
-        THREAD_POWER_THROTTLING_STATE, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_IDLE,
+        THREAD_POWER_THROTTLING_STATE, THREAD_PRIORITY_IDLE, THREAD_PRIORITY_NORMAL,
         ThreadPowerThrottling,
     };
 
@@ -142,10 +142,10 @@ mod windows_impl {
 
     pub(super) fn enter_worker_qos() {
         // SAFETY: `GetCurrentThread` returns the current thread pseudo-handle.
-        if unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) } == 0 {
+        if unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL) } == 0 {
             warn!(
                 error = %io::Error::last_os_error(),
-                "SetThreadPriority(THREAD_PRIORITY_BELOW_NORMAL) failed"
+                "SetThreadPriority(THREAD_PRIORITY_NORMAL) failed"
             );
         }
     }

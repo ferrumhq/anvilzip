@@ -201,7 +201,8 @@ fn test_after_creation_verifies_archive_and_marks_outcome() {
 }
 
 #[test]
-fn default_pack_threads_uses_full_available_parallelism() {
-    let expected = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+fn default_pack_threads_reserves_one_thread_for_gui() {
+    let expected =
+        std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(1).clamp(1, 64));
     assert_eq!(default_pack_threads(), expected);
 }

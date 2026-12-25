@@ -218,7 +218,6 @@ impl ActiveJob {
         let repaint = ctx.clone();
 
         thread::spawn(move || {
-            anvilzip_sandbox::qos::enter_worker_qos();
             let outcome = match worker_spec {
                 JobSpec::Extract(s) => run_extract_job(s, &worker_cancel, &tx, &repaint),
                 JobSpec::CopyFromArchive(s) => {
