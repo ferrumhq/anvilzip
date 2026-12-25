@@ -1,5 +1,6 @@
 mod datetime;
 mod extract;
+mod extract_parallel;
 mod pack;
 
 use std::io;
@@ -17,6 +18,10 @@ pub use extract::{
     extract_one_from_file_with_password, extract_one_from_reader,
     extract_one_from_reader_with_password, extract_reader, extract_reader_with_password, list_file,
     list_reader,
+};
+pub use extract_parallel::{
+    extract_many_from_shared_file, extract_many_from_shared_file_with_password,
+    extract_shared_file, extract_shared_file_with_password,
 };
 pub use pack::{pack_directory, pack_entries_to_writer};
 
