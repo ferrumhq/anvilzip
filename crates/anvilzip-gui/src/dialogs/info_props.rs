@@ -115,6 +115,7 @@ fn render_local_item_props(
     prop_row(ui, theme, "Path", &path.display().to_string());
     let kind_label = match kind {
         RowKind::Folder => "Folder".to_owned(),
+        RowKind::Archive(ArchiveFormat::Pe) => "PE executable (read-only)".to_owned(),
         RowKind::Archive(fmt) => format!("Archive (.{fmt})"),
         RowKind::File => "File".to_owned(),
         RowKind::Link => "Link".to_owned(),
@@ -167,7 +168,11 @@ fn render_open_archive_props(
     stats: &ArchiveStats,
 ) {
     prop_row(ui, theme, "Archive", &path.display().to_string());
-    prop_row(ui, theme, "Format", &format!(".{format}"));
+    let format_label = match format {
+        ArchiveFormat::Pe => "PE executable (read-only)".to_owned(),
+        other => format!(".{other}"),
+    };
+    prop_row(ui, theme, "Format", &format_label);
     prop_row(
         ui,
         theme,

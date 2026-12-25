@@ -2,11 +2,10 @@ use anvilzip_sandbox::{CancelHandle, ExtractSummary};
 use anvilzip_types::{Result, SafeRelativePath};
 use zeroize::Zeroizing;
 
-use crate::cli::{ExtractOneArgs, UnpackArgs, detect_format};
+use crate::cli::{ExtractOneArgs, UnpackArgs};
 use crate::progress::{format_bytes, install_broker_cancel, make_extract_spinner};
 
 pub fn run_unpack(args: &UnpackArgs) -> Result<()> {
-    let format = detect_format(&args.archive)?;
     let policy = args.policy.to_policy()?;
     let broker = args.policy.build_broker()?;
 
@@ -14,12 +13,13 @@ pub fn run_unpack(args: &UnpackArgs) -> Result<()> {
     install_broker_cancel(&cancel);
     let spinner = make_extract_spinner(args.quiet);
 
-    let result = broker.extract_with_progress(
+    let result = broker.extract_auto_with_progress(
         &args.archive,
-        format,
+        None,
         &args.output,
         &policy,
         args.password.clone().map(Zeroizing::new),
+        Vec::new(),
         Some(&cancel),
         |summary| update_spinner(spinner.as_ref(), summary),
     );
@@ -42,7 +42,6 @@ pub fn run_unpack(args: &UnpackArgs) -> Result<()> {
 }
 
 pub fn run_extract_one(args: &ExtractOneArgs) -> Result<()> {
-    let format = detect_format(&args.archive)?;
     let target = SafeRelativePath::parse(&args.entry)?;
     let policy = args.policy.to_policy()?;
     let broker = args.policy.build_broker()?;
@@ -51,13 +50,13 @@ pub fn run_extract_one(args: &ExtractOneArgs) -> Result<()> {
     install_broker_cancel(&cancel);
     let spinner = make_extract_spinner(args.quiet);
 
-    let result = broker.extract_one_with_progress(
+    let result = broker.extract_auto_with_progress(
         &args.archive,
-        format,
-        &target,
+        None,
         &args.output,
         &policy,
         args.password.clone().map(Zeroizing::new),
+        vec![target.clone()],
         Some(&cancel),
         |summary| update_spinner(spinner.as_ref(), summary),
     );
@@ -66,12 +65,12 @@ pub fn run_extract_one(args: &ExtractOneArgs) -> Result<()> {
         pb.finish_and_clear();
     }
 
-    let bytes = result?;
+    let report = result?;
     if !args.quiet {
         println!(
             "Extracted `{}` ({}) -> {}",
             target,
-            format_bytes(bytes),
+            format_bytes(report.bytes_written),
             args.output.display()
         );
     }

@@ -193,12 +193,13 @@ impl AnvilZipApp {
                     self.activate_row(idx, ctx);
                 }
             }
+            TableShortcut::OpenAsArchive => self.open_selected_as_archive(ctx),
             TableShortcut::Space => self.request_selected_folder_sizes(ctx),
             TableShortcut::MoveSelection { forward } => self.move_selection_step(forward),
         }
     }
 
-    fn active_row_index(&self) -> Option<usize> {
+    pub(super) fn active_row_index(&self) -> Option<usize> {
         if let Some(cur) = self.cursor.as_deref()
             && let Some(idx) = self.visible_rows.iter().position(|r| r.key == cur)
         {
@@ -285,6 +286,7 @@ enum TableShortcut {
     Escape,
     Back,
     Enter,
+    OpenAsArchive,
     Space,
     MoveSelection { forward: bool },
 }
@@ -310,6 +312,11 @@ const TABLE_KEY_BINDINGS: &[KeyBinding<TableShortcut>] = &[
     KeyBinding::plain(Key::Escape, TableShortcut::Escape),
     KeyBinding::plain(Key::Backspace, TableShortcut::Back),
     KeyBinding::plain(Key::Enter, TableShortcut::Enter),
+    KeyBinding::cmd(
+        Key::PageDown,
+        ShiftRule::Forbidden,
+        TableShortcut::OpenAsArchive,
+    ),
     KeyBinding::plain(Key::Space, TableShortcut::Space),
     KeyBinding::repeat(
         Key::ArrowDown,
@@ -513,6 +520,35 @@ mod tests {
             eval_table(
                 vec![key_event(Key::F2, Some(Key::F2), Modifiers::NONE, true)],
                 Modifiers::NONE,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn ctrl_page_down_maps_to_open_as_archive() {
+        let cmd_shift = Modifiers::COMMAND | Modifiers::SHIFT;
+        assert_eq!(
+            eval_table(
+                vec![key_event(
+                    Key::PageDown,
+                    Some(Key::PageDown),
+                    Modifiers::COMMAND,
+                    false
+                )],
+                Modifiers::COMMAND,
+            ),
+            Some(TableShortcut::OpenAsArchive)
+        );
+        assert_eq!(
+            eval_table(
+                vec![key_event(
+                    Key::PageDown,
+                    Some(Key::PageDown),
+                    cmd_shift,
+                    false
+                )],
+                cmd_shift,
             ),
             None
         );

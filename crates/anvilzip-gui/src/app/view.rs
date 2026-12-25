@@ -1,8 +1,9 @@
 use std::path::PathBuf;
 
+use anvilzip_types::ArchiveFormat;
 use egui::{Context, Frame, Margin, RichText, Stroke};
 
-use super::{AnvilZipApp, Location, RowKind, SortKey, resolve_address_input};
+use super::{AnvilZipApp, Location, ResolvedAddress, RowKind, SortKey, resolve_address_input};
 use crate::icons::Icon;
 use crate::theme::{Theme, size};
 use crate::ui::NavCaps;
@@ -59,23 +60,54 @@ impl AnvilZipApp {
         }
     }
 
+    pub(super) fn selected_single_local_file(&self) -> Option<PathBuf> {
+        if self.location.is_in_archive() || self.selected.len() != 1 {
+            return None;
+        }
+        let key = self.selected.iter().next()?;
+        let row = self.visible_rows.iter().find(|r| &r.key == key)?;
+        if matches!(row.kind, RowKind::File | RowKind::Archive(_)) {
+            row.local_path.clone()
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn open_selected_as_archive(&mut self, ctx: &Context) {
+        if self.location.is_in_archive() {
+            return;
+        }
+        let path = self
+            .active_row_index()
+            .and_then(|idx| self.visible_rows.get(idx))
+            .filter(|row| matches!(row.kind, RowKind::File | RowKind::Archive(_)))
+            .and_then(|row| row.local_path.clone())
+            .or_else(|| self.selected_single_local_file());
+        if let Some(path) = path {
+            self.start_archive_list(path, None::<ArchiveFormat>, Vec::new(), None, true, ctx);
+        }
+    }
+
     pub(super) fn open_archive_picker(&mut self, ctx: &Context) {
-        let mut dialog = rfd::FileDialog::new().set_title("Open Archive");
+        let mut dialog = rfd::FileDialog::new().set_title("Open Archive or Container");
         #[cfg(feature = "rar")]
-        let exts: &[&str] = &["zip", "7z", "zst", "tzst", "gz", "tgz", "xz", "txz", "rar"];
+        let exts: &[&str] = &[
+            "zip", "7z", "zst", "tzst", "gz", "tgz", "xz", "txz", "rar", "cbr", "exe", "dll",
+            "jar", "apk", "whl", "nupkg", "vsix", "docx", "xlsx", "pptx", "epub", "cbz",
+        ];
         #[cfg(not(feature = "rar"))]
-        let exts: &[&str] = &["zip", "7z", "zst", "tzst", "gz", "tgz", "xz", "txz"];
-        dialog = dialog.add_filter("Supported archives", exts);
+        let exts: &[&str] = &[
+            "zip", "7z", "zst", "tzst", "gz", "tgz", "xz", "txz", "exe", "dll", "jar", "apk",
+            "whl", "nupkg", "vsix", "docx", "xlsx", "pptx", "epub", "cbz",
+        ];
+        dialog = dialog
+            .add_filter("Archives & Executables", exts)
+            .add_filter("All files (*.*)", &["*"]);
         if let Location::LocalDir(dir) = &self.location {
             dialog = dialog.set_directory(dir);
         }
         if let Some(path) = dialog.pick_file() {
-            if let Some(format) = crate::fs_model::detect_openable_archive(&path) {
-                self.start_archive_list(path, format, Vec::new(), None, true, ctx);
-            } else {
-                self.banner_error =
-                    Some(format!("Unsupported archive format: `{}`", path.display()));
-            }
+            self.start_archive_list(path, None::<ArchiveFormat>, Vec::new(), None, true, ctx);
         }
     }
 
@@ -85,9 +117,16 @@ impl AnvilZipApp {
         };
         match row.kind {
             RowKind::Folder => self.activate_folder_row(row, ctx),
-            RowKind::Archive(format) => {
+            RowKind::Archive(_) => {
                 if let Some(path) = row.local_path {
-                    self.start_archive_list(path, format, Vec::new(), None, true, ctx);
+                    self.start_archive_list(
+                        path,
+                        None::<ArchiveFormat>,
+                        Vec::new(),
+                        None,
+                        true,
+                        ctx,
+                    );
                 }
             }
             RowKind::File => {
@@ -132,8 +171,15 @@ impl AnvilZipApp {
         match action {
             ToolbarAction::AddArchive => self.open_add_dialog(),
             ToolbarAction::OpenArchive => {
-                if let Some((path, format)) = self.selected_single_archive() {
-                    self.start_archive_list(path, format, Vec::new(), None, true, ctx);
+                if let Some(path) = self.selected_single_local_file() {
+                    self.start_archive_list(
+                        path,
+                        None::<ArchiveFormat>,
+                        Vec::new(),
+                        None,
+                        true,
+                        ctx,
+                    );
                 } else {
                     self.open_archive_picker(ctx);
                 }
@@ -207,6 +253,24 @@ impl AnvilZipApp {
                     self.activate_row(idx, ctx);
                 }
             }
+            RowContextCommand::OpenAsArchive => {
+                if let Some(idx) = data_idx
+                    && let Some(row) = self.visible_rows.get(idx)
+                    && matches!(row.kind, RowKind::File | RowKind::Archive(_))
+                    && let Some(path) = row.local_path.clone()
+                {
+                    self.start_archive_list(
+                        path,
+                        None::<ArchiveFormat>,
+                        Vec::new(),
+                        None,
+                        true,
+                        ctx,
+                    );
+                } else {
+                    self.open_selected_as_archive(ctx);
+                }
+            }
             RowContextCommand::View => self.start_view_selected(ctx),
             RowContextCommand::CopyFiles => self.copy_selected_files(ctx),
             RowContextCommand::CopyPaths => self.copy_selected_paths(),
@@ -268,14 +332,47 @@ impl AnvilZipApp {
                 AddressAction::Forward => self.go_forward(ctx),
                 AddressAction::Up => self.go_up(ctx),
                 AddressAction::QueryChanged => self.rebuild_visible_rows(),
-                AddressAction::SubmitPath(raw) => {
-                    if let Some(target) = resolve_address_input(&raw) {
+                AddressAction::SubmitPath(raw) => match resolve_address_input(&raw) {
+                    Some(ResolvedAddress::LocalDir(dir)) => {
                         self.path_error = None;
-                        self.navigate_to(target, None, true, ctx);
-                    } else {
+                        self.navigate_to(Location::LocalDir(dir), None, true, ctx);
+                    }
+                    Some(ResolvedAddress::Container {
+                        archive_path,
+                        inner_dir,
+                    }) => {
+                        self.path_error = None;
+                        let open_format = self
+                            .open_archive
+                            .as_ref()
+                            .filter(|oa| oa.archive_path == archive_path)
+                            .map(|oa| oa.format);
+                        if let Some(format) = open_format {
+                            self.navigate_to(
+                                Location::Archive {
+                                    archive_path,
+                                    format,
+                                    inner_dir,
+                                },
+                                None,
+                                true,
+                                ctx,
+                            );
+                        } else {
+                            self.start_archive_list(
+                                archive_path,
+                                None::<ArchiveFormat>,
+                                inner_dir,
+                                None,
+                                true,
+                                ctx,
+                            );
+                        }
+                    }
+                    None => {
                         self.path_error = Some(format!("Path not found: {raw}"));
                     }
-                }
+                },
             }
         }
     }

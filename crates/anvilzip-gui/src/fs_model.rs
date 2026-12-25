@@ -508,40 +508,43 @@ pub fn detect_openable_archive(path: &Path) -> Option<ArchiveFormat> {
     Some(format)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedAddress {
+    LocalDir(PathBuf),
+    Container {
+        archive_path: PathBuf,
+        inner_dir: Vec<String>,
+    },
+}
+
 #[must_use]
-pub fn resolve_address_input(raw: &str) -> Option<Location> {
+pub fn resolve_address_input(raw: &str) -> Option<ResolvedAddress> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
     let direct = PathBuf::from(trimmed);
     if direct.is_dir() {
-        return Some(Location::LocalDir(direct));
+        return Some(ResolvedAddress::LocalDir(direct));
     }
-    if direct.is_file()
-        && let Some(format) = detect_openable_archive(&direct)
-    {
-        return Some(Location::Archive {
+    if direct.is_file() {
+        return Some(ResolvedAddress::Container {
             archive_path: direct,
-            format,
             inner_dir: Vec::new(),
         });
     }
 
-    // Check if the path points to a virtual subdirectory inside an archive on disk.
+    // Check if the path points to a virtual subdirectory inside a container file on disk.
     let mut candidate = direct.as_path();
     let mut inner = Vec::new();
     while let Some(parent) = candidate.parent() {
         if let Some(name) = candidate.file_name() {
             inner.push(name.to_string_lossy().into_owned());
         }
-        if parent.is_file()
-            && let Some(format) = detect_openable_archive(parent)
-        {
+        if parent.is_file() {
             inner.reverse();
-            return Some(Location::Archive {
+            return Some(ResolvedAddress::Container {
                 archive_path: parent.to_path_buf(),
-                format,
                 inner_dir: inner,
             });
         }
