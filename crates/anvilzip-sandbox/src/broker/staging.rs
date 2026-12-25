@@ -1,15 +1,19 @@
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use anvilzip_guard::ConflictPolicy;
+use anvilzip_guard::{ConflictPolicy, MotwTag};
 use anvilzip_types::{AnvilZipError, Result};
+
+use crate::qos::{DirEntryKind, visit_dir_entries};
 
 #[path = "staging_fs.rs"]
 mod staging_fs;
 
+#[cfg(windows)]
+use staging_fs::apply_broker_motw_preserving_mtime;
 use staging_fs::{
     cleanup_staging_dir, ensure_not_symlink_or_reparse, ensure_single_normal_component,
     reject_symlink_or_reparse, remove_staged_file, verify_clean_staging_tree,
@@ -69,6 +73,7 @@ impl StagingDir {
         canonical_parent: &Path,
         target_name: &OsStr,
         conflict_policy: ConflictPolicy,
+        source_motw: Option<&MotwTag>,
     ) -> Result<()> {
         let src_meta = ensure_not_symlink_or_reparse(&self.path, canonical_parent)?;
         if !src_meta.is_dir() {
@@ -79,7 +84,7 @@ impl StagingDir {
         }
         let dest_dir = canonical_parent.join(target_name);
         ensure_single_normal_component(target_name, &dest_dir, canonical_parent)?;
-        verify_clean_staging_tree(&self.path, canonical_parent)?;
+        verify_clean_staging_tree(&self.path, canonical_parent, source_motw)?;
 
         match rename_dir_noreplace(&self.path, &dest_dir) {
             Ok(()) => {
@@ -99,7 +104,8 @@ impl StagingDir {
                             return Err(non_dir_conflict_error(&dest_dir, conflict_policy));
                         }
                         let canonical_dest = fs::canonicalize(&dest_dir)?;
-                        self.commit_to(&canonical_dest, conflict_policy)
+                        // `verify_clean_staging_tree` already applied `source_motw` to every staged file.
+                        self.commit_to(&canonical_dest, conflict_policy, None)
                     }
                     Err(_) => Err(AnvilZipError::Io(rename_err)),
                 }
@@ -121,6 +127,7 @@ impl StagingDir {
         mut self,
         canonical_dest: &Path,
         conflict_policy: ConflictPolicy,
+        source_motw: Option<&MotwTag>,
     ) -> Result<()> {
         let src_meta = ensure_not_symlink_or_reparse(&self.path, canonical_dest)?;
         if !src_meta.is_dir() {
@@ -147,6 +154,7 @@ impl StagingDir {
             &self.path,
             canonical_dest,
             conflict_policy,
+            source_motw,
         )?;
 
         match fs::remove_dir(&self.path) {
@@ -177,9 +185,13 @@ fn prescan_conflicts(
     staging_root: &Path,
     dest_root: &Path,
 ) -> Result<()> {
-    for entry_res in fs::read_dir(src_dir)? {
-        let entry = entry_res?;
-        let file_name = entry.file_name();
+    let mut entries: Vec<(OsString, DirEntryKind)> = Vec::new();
+    visit_dir_entries(src_dir, |entry| {
+        entries.push((entry.name.to_os_string(), entry.kind));
+        Ok(true)
+    })?;
+
+    for (file_name, kind) in entries {
         let src_path = src_dir.join(&file_name);
         ensure_single_normal_component(&file_name, &src_path, dest_root)?;
 
@@ -191,9 +203,8 @@ fn prescan_conflicts(
             });
         }
 
-        let src_meta = ensure_not_symlink_or_reparse(&src_path, dest_root)?;
-        if src_meta.is_dir() {
-            match fs::symlink_metadata(&dst_path) {
+        match kind {
+            DirEntryKind::Dir => match fs::symlink_metadata(&dst_path) {
                 Ok(dst_meta) => {
                     reject_symlink_or_reparse(&dst_path, &dst_meta, dest_root)?;
                     if !dst_meta.is_dir() {
@@ -203,21 +214,21 @@ fn prescan_conflicts(
                 }
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                 Err(err) => return Err(AnvilZipError::Io(err)),
-            }
-        } else if src_meta.is_file() {
-            match fs::symlink_metadata(&dst_path) {
+            },
+            DirEntryKind::File => match fs::symlink_metadata(&dst_path) {
                 Ok(dst_meta) => {
                     reject_symlink_or_reparse(&dst_path, &dst_meta, dest_root)?;
                     return Err(AnvilZipError::FileAlreadyExists { path: dst_path });
                 }
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                 Err(err) => return Err(AnvilZipError::Io(err)),
+            },
+            DirEntryKind::ReparseOrSymlink | DirEntryKind::Other => {
+                return Err(AnvilZipError::RootEscape {
+                    path: src_path,
+                    root: dest_root.to_path_buf(),
+                });
             }
-        } else {
-            return Err(AnvilZipError::RootEscape {
-                path: src_path,
-                root: dest_root.to_path_buf(),
-            });
         }
     }
     Ok(())
@@ -229,10 +240,15 @@ fn move_dir_contents(
     staging_root: &Path,
     dest_root: &Path,
     conflict_policy: ConflictPolicy,
+    source_motw: Option<&MotwTag>,
 ) -> Result<()> {
-    for entry_res in fs::read_dir(src_dir)? {
-        let entry = entry_res?;
-        let file_name = entry.file_name();
+    let mut entries: Vec<(OsString, DirEntryKind)> = Vec::new();
+    visit_dir_entries(src_dir, |entry| {
+        entries.push((entry.name.to_os_string(), entry.kind));
+        Ok(true)
+    })?;
+
+    for (file_name, kind) in entries {
         let src_path = src_dir.join(&file_name);
         ensure_single_normal_component(&file_name, &src_path, dest_root)?;
 
@@ -244,22 +260,30 @@ fn move_dir_contents(
             });
         }
 
-        let src_meta = ensure_not_symlink_or_reparse(&src_path, dest_root)?;
-        if src_meta.is_dir() {
-            merge_or_create_dir(
-                &src_path,
-                &dst_path,
-                staging_root,
-                dest_root,
-                conflict_policy,
-            )?;
-        } else if src_meta.is_file() {
-            move_regular_file(&src_path, &dst_path, dest_root, conflict_policy)?;
-        } else {
-            return Err(AnvilZipError::RootEscape {
-                path: src_path,
-                root: dest_root.to_path_buf(),
-            });
+        match kind {
+            DirEntryKind::Dir => {
+                merge_or_create_dir(
+                    &src_path,
+                    &dst_path,
+                    staging_root,
+                    dest_root,
+                    conflict_policy,
+                    source_motw,
+                )?;
+            }
+            DirEntryKind::File => {
+                #[cfg(windows)]
+                if let Some(tag) = source_motw {
+                    apply_broker_motw_preserving_mtime(&src_path, tag, &file_name)?;
+                }
+                move_regular_file(&src_path, &dst_path, dest_root, conflict_policy)?;
+            }
+            DirEntryKind::ReparseOrSymlink | DirEntryKind::Other => {
+                return Err(AnvilZipError::RootEscape {
+                    path: src_path,
+                    root: dest_root.to_path_buf(),
+                });
+            }
         }
     }
     Ok(())
@@ -271,7 +295,9 @@ fn merge_or_create_dir(
     staging_root: &Path,
     dest_root: &Path,
     conflict_policy: ConflictPolicy,
+    source_motw: Option<&MotwTag>,
 ) -> Result<()> {
+    let mut motw_for_merge = source_motw;
     match fs::symlink_metadata(dst_dir) {
         Ok(dst_meta) => {
             reject_symlink_or_reparse(dst_dir, &dst_meta, dest_root)?;
@@ -280,7 +306,8 @@ fn merge_or_create_dir(
             }
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            verify_clean_staging_tree(src_dir, dest_root)?;
+            verify_clean_staging_tree(src_dir, dest_root, source_motw)?;
+            motw_for_merge = None;
             match rename_dir_noreplace(src_dir, dst_dir) {
                 Ok(()) => return Ok(()),
                 Err(rename_err) if rename_err.kind() == io::ErrorKind::AlreadyExists => {
@@ -306,7 +333,14 @@ fn merge_or_create_dir(
         Err(err) => return Err(AnvilZipError::Io(err)),
     }
 
-    move_dir_contents(src_dir, dst_dir, staging_root, dest_root, conflict_policy)?;
+    move_dir_contents(
+        src_dir,
+        dst_dir,
+        staging_root,
+        dest_root,
+        conflict_policy,
+        motw_for_merge,
+    )?;
     fs::remove_dir(src_dir)?;
     Ok(())
 }
@@ -481,7 +515,12 @@ mod fast_commit_tests {
         fs::create_dir_all(staging_path.join("a/b")).unwrap();
         fs::write(staging_path.join("a/b/file.txt"), b"fast-commit").unwrap();
         staging
-            .commit_as_new_dir(&canonical_parent, OsStr::new("fresh"), ConflictPolicy::Fail)
+            .commit_as_new_dir(
+                &canonical_parent,
+                OsStr::new("fresh"),
+                ConflictPolicy::Fail,
+                None,
+            )
             .unwrap();
         assert!(!staging_path.exists());
         assert_eq!(
@@ -498,7 +537,12 @@ mod fast_commit_tests {
         let staging_race_path = staging_race.path().to_path_buf();
         fs::write(staging_race_path.join("added.txt"), b"new").unwrap();
         staging_race
-            .commit_as_new_dir(&canonical_parent, OsStr::new("raced"), ConflictPolicy::Fail)
+            .commit_as_new_dir(
+                &canonical_parent,
+                OsStr::new("raced"),
+                ConflictPolicy::Fail,
+                None,
+            )
             .unwrap();
         assert!(!staging_race_path.exists());
         assert_eq!(fs::read(raced_dir.join("existing.txt")).unwrap(), b"keep");
@@ -515,6 +559,7 @@ mod fast_commit_tests {
                 &canonical_parent,
                 OsStr::new("raced_file"),
                 ConflictPolicy::Fail,
+                None,
             )
             .unwrap_err();
         assert!(matches!(err, AnvilZipError::FileAlreadyExists { .. }));
