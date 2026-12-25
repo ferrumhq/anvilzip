@@ -12,7 +12,9 @@ use tracing::warn;
 
 use crate::common::{ExtractReport, SlabPool, default_worker_threads};
 use crate::extract_pipeline::{DiskWriterHandle, DiskWriterPool, SMALL_FILE_THRESHOLD};
-use crate::offset_reader::{PositionedFileCursor, SharedOffsetFile};
+use crate::offset_reader::{
+    ExtentCloneOutcome, PositionedFileCursor, REFLINK_MIN_BYTES, SharedOffsetFile,
+};
 use crate::zip::datetime::zip_datetime_to_unix_secs;
 use crate::zip::extract::{extract_entry_at, is_symlink_entry, resolve_target_indices};
 use crate::zip::extract_coalesce::{
@@ -364,8 +366,18 @@ fn extract_large_task<F: Fn() -> bool>(
     let payload = source.slice(data_start, task.compressed_size)?;
     let (total, actual_crc) = match task.compression {
         ZipMethod::Stored => {
-            let mut reader = payload;
-            stream_to_large_guarded(&mut reader, &mut guarded, task, is_aborted)?
+            if task.uncompressed_size >= REFLINK_MIN_BYTES
+                && guarded.try_clone_from(task.uncompressed_size, |dst_file| {
+                    source.try_clone_extent(data_start, dst_file, 0, task.uncompressed_size)
+                        == ExtentCloneOutcome::Cloned
+                })?
+            {
+                let mut reader = payload;
+                compute_slice_crc32(&mut reader, task, is_aborted)?
+            } else {
+                let mut reader = payload;
+                stream_to_large_guarded(&mut reader, &mut guarded, task, is_aborted)?
+            }
         }
         ZipMethod::Deflated => {
             let mut decoder = DeflateDecoder::new(payload);
@@ -385,6 +397,39 @@ fn extract_large_task<F: Fn() -> bool>(
 
     verify_len_and_crc(task, total, actual_crc)?;
     guarded.finish()
+}
+
+fn compute_slice_crc32<R: Read, F: Fn() -> bool>(
+    reader: &mut R,
+    task: &ParallelZipTask,
+    is_aborted: F,
+) -> Result<(u64, u32)> {
+    let mut scratch = vec![0u8; LARGE_STREAM_BUF_LEN];
+    let mut crc = Crc::new();
+    let mut total: u64 = 0;
+
+    loop {
+        if is_aborted() {
+            return Err(aborted_error());
+        }
+        let n = match reader.read(&mut scratch) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(map_decode_io_error(err, &task.meta.path)),
+        };
+        total = total.saturating_add(n as u64);
+        if total > task.uncompressed_size {
+            return Err(AnvilZipError::CorruptArchive {
+                context: format!(
+                    "entry `{}` stream exceeded declared uncompressed size {}",
+                    task.meta.path, task.uncompressed_size
+                ),
+            });
+        }
+        crc.update(&scratch[..n]);
+    }
+    Ok((total, crc.sum()))
 }
 
 fn stream_to_large_guarded<R: Read, F: Fn() -> bool>(

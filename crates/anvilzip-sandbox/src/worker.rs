@@ -2,6 +2,7 @@ use std::fs::{self, File};
 use std::io::{self, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "rar")]
@@ -238,7 +239,8 @@ fn handle_extract(
     };
 
     if let Some(shared_fmt) = shared_format {
-        let shared = SharedOffsetFile::new(file, detected.offset)?;
+        let shared = SharedOffsetFile::new(file, detected.offset)?
+            .with_extent_cloner(Arc::new(crate::reflink::try_clone_file_extent));
         let archive_bytes = shared.logical_len();
         let mut guard = build_extract_guard(
             dest_root,

@@ -1,8 +1,23 @@
+use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anvilzip_types::{AnvilZipError, Result};
+
+/// Minimum extent size eligible for Copy-on-Write block cloning (1 MiB).
+pub const REFLINK_MIN_BYTES: u64 = 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtentCloneOutcome {
+    Cloned,
+    UnsupportedForFilesystem,
+    NotApplicable,
+}
+
+pub type ExtentCloner =
+    Arc<dyn Fn(&File, u64, &File, u64, u64) -> ExtentCloneOutcome + Send + Sync>;
 
 /// Wrapper around a seekable stream that exposes `[base_offset..total_len]`
 /// as a logical stream starting at offset `0`.
@@ -114,11 +129,28 @@ impl<R: Seek> Seek for OffsetReader<R> {
 /// Uses lock-free positional OS reads (`seek_read` on Windows, `read_at` on Unix) so
 /// multiple worker threads can read independent archive slices concurrently from a
 /// single open file handle.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SharedOffsetFile {
     file: Arc<File>,
     base_offset: u64,
     logical_len: u64,
+    extent_cloner: Option<ExtentCloner>,
+    reflink_disabled: Arc<AtomicBool>,
+}
+
+impl fmt::Debug for SharedOffsetFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SharedOffsetFile")
+            .field("file", &self.file)
+            .field("base_offset", &self.base_offset)
+            .field("logical_len", &self.logical_len)
+            .field("has_extent_cloner", &self.extent_cloner.is_some())
+            .field(
+                "reflink_disabled",
+                &self.reflink_disabled.load(Ordering::Relaxed),
+            )
+            .finish()
+    }
 }
 
 impl SharedOffsetFile {
@@ -143,7 +175,56 @@ impl SharedOffsetFile {
             file: Arc::new(file),
             base_offset,
             logical_len,
+            extent_cloner: None,
+            reflink_disabled: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    #[must_use]
+    pub fn with_extent_cloner(mut self, cloner: ExtentCloner) -> Self {
+        self.extent_cloner = Some(cloner);
+        self
+    }
+
+    #[must_use]
+    pub fn is_reflink_disabled(&self) -> bool {
+        self.reflink_disabled.load(Ordering::Relaxed)
+    }
+
+    /// Attempts to clone `[logical_offset .. logical_offset + len)` into `dst` at `dst_offset`
+    /// via the configured OS Copy-on-Write callback. Latches `reflink_disabled` after the first
+    /// [`ExtentCloneOutcome::UnsupportedForFilesystem`] so subsequent calls issue zero syscalls.
+    #[must_use]
+    pub fn try_clone_extent(
+        &self,
+        logical_offset: u64,
+        dst: &File,
+        dst_offset: u64,
+        len: u64,
+    ) -> ExtentCloneOutcome {
+        if len < REFLINK_MIN_BYTES {
+            return ExtentCloneOutcome::NotApplicable;
+        }
+        if self.reflink_disabled.load(Ordering::Relaxed) {
+            return ExtentCloneOutcome::UnsupportedForFilesystem;
+        }
+        let Some(cloner) = &self.extent_cloner else {
+            return ExtentCloneOutcome::UnsupportedForFilesystem;
+        };
+        let Some(end) = logical_offset.checked_add(len) else {
+            return ExtentCloneOutcome::NotApplicable;
+        };
+        if end > self.logical_len {
+            return ExtentCloneOutcome::NotApplicable;
+        }
+        let Some(raw_offset) = self.base_offset.checked_add(logical_offset) else {
+            return ExtentCloneOutcome::NotApplicable;
+        };
+        let outcome = cloner(&self.file, raw_offset, dst, dst_offset, len);
+        if outcome == ExtentCloneOutcome::UnsupportedForFilesystem {
+            self.reflink_disabled.store(true, Ordering::Relaxed);
+        }
+        outcome
     }
 
     #[must_use]
