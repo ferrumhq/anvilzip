@@ -57,6 +57,13 @@ impl GuardedWriter {
             apply_modified_time(buf_writer.get_ref(), secs);
         }
     }
+
+    pub(crate) fn raw_file_if_unbuffered(&self) -> Option<&File> {
+        match self {
+            Self::File(buf_writer) if buf_writer.buffer().is_empty() => Some(buf_writer.get_ref()),
+            _ => None,
+        }
+    }
 }
 
 impl Write for GuardedWriter {

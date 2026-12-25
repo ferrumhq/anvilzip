@@ -664,3 +664,59 @@ fn parallel_guard_streaming_large_file_cleans_up_on_drop_and_propagates_motw() {
         Some(tag)
     );
 }
+
+#[test]
+fn parallel_guard_try_clone_from_enforces_quotas_and_rolls_back_on_fallback() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("clone_out");
+    let policy = ExtractionPolicy {
+        max_entry_bytes: Some(2048),
+        max_total_bytes: Some(3000),
+        ..ExtractionPolicy::default()
+    };
+    let mut ctx = GuardContext::new(&root, policy).unwrap();
+
+    let fallback_entry = file_entry("fallback.bin", 1024, 1024).unwrap();
+    let cloned_entry = file_entry("cloned.bin", 1024, 1024).unwrap();
+    // Declare a small header size so `create_file` succeeds and `try_clone_from` enforces total quota.
+    let over_entry = file_entry("over.bin", 512, 512).unwrap();
+
+    ctx.with_parallel_session(|session| {
+        // 1. When clone_fn returns false, reserved total bytes must roll back so fallback write succeeds.
+        let mut f1 = session.create_file(&fallback_entry)?;
+        assert!(!f1.try_clone_from(1024, |_| false)?);
+        f1.write_all(&[0x11u8; 1024])
+            .map_err(extract_anvilzip_error)?;
+        assert_eq!(f1.finish()?, 1024);
+
+        // 2. When clone_fn returns true, bytes are recorded directly on finish without Write calls.
+        let mut f2 = session.create_file(&cloned_entry)?;
+        let did_clone = f2.try_clone_from(1024, |raw_file| raw_file.set_len(1024).is_ok())?;
+        assert!(did_clone);
+        assert_eq!(f2.finish()?, 1024);
+
+        // 3. Exceeding max_total_bytes (2048 + 1024 > 3000) must fail with QuotaExceeded.
+        let mut f3 = session.create_file(&over_entry)?;
+        let err = f3.try_clone_from(1024, |_| true).unwrap_err();
+        assert!(matches!(
+            err,
+            AnvilZipError::QuotaExceeded {
+                kind: QuotaKind::TotalBytes,
+                ..
+            }
+        ));
+        Ok(())
+    })
+    .unwrap();
+
+    assert_eq!(ctx.total_bytes_written(), 2048);
+    assert_eq!(
+        std::fs::metadata(root.join("fallback.bin")).unwrap().len(),
+        1024
+    );
+    assert_eq!(
+        std::fs::metadata(root.join("cloned.bin")).unwrap().len(),
+        1024
+    );
+    assert!(!root.join("over.bin").exists());
+}

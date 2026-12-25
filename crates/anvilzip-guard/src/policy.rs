@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fmt;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 #[cfg(windows)]
 use crate::fs_guard::is_windows_reparse_point;
 use crate::fs_guard::{
-    ensure_contained_and_no_link, ensure_parent_dirs_cached, resolve_within_root_with_hint,
+    ensure_contained_and_no_link, ensure_parent_dirs_cached, open_guarded_dest_file,
+    resolve_within_root_with_hint,
 };
 use crate::motw::{MotwTag, read_motw};
 use crate::quota::{QuotaConfig, QuotaWriter};
@@ -511,53 +512,14 @@ impl GuardContext {
         dest_path: &Path,
         expected_size: u64,
     ) -> Result<(GuardedWriter, bool)> {
-        match self.policy.conflict_policy {
-            ConflictPolicy::Fail | ConflictPolicy::Skip => {
-                match OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(dest_path)
-                {
-                    Ok(file) => Ok((GuardedWriter::buffered_file(file, expected_size), false)),
-                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                        ensure_contained_and_no_link(
-                            dest_path,
-                            &self.canonical_root,
-                            &mut self.canonicalize_restricted,
-                        )?;
-                        if self.policy.conflict_policy == ConflictPolicy::Fail {
-                            Err(AnvilZipError::FileAlreadyExists {
-                                path: dest_path.to_path_buf(),
-                            })
-                        } else {
-                            Ok((GuardedWriter::Sink(io::sink()), true))
-                        }
-                    }
-                    Err(err) => {
-                        if err.kind() == io::ErrorKind::PermissionDenied {
-                            ensure_contained_and_no_link(
-                                dest_path,
-                                &self.canonical_root,
-                                &mut self.canonicalize_restricted,
-                            )?;
-                        }
-                        Err(AnvilZipError::Io(err))
-                    }
-                }
-            }
-            ConflictPolicy::Overwrite => {
-                ensure_contained_and_no_link(
-                    dest_path,
-                    &self.canonical_root,
-                    &mut self.canonicalize_restricted,
-                )?;
-                let file = OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .open(dest_path)?;
-                Ok((GuardedWriter::buffered_file(file, expected_size), false))
-            }
+        match open_guarded_dest_file(
+            dest_path,
+            &self.canonical_root,
+            self.policy.conflict_policy,
+            &mut self.canonicalize_restricted,
+        )? {
+            Some(file) => Ok((GuardedWriter::buffered_file(file, expected_size), false)),
+            None => Ok((GuardedWriter::Sink(io::sink()), true)),
         }
     }
 

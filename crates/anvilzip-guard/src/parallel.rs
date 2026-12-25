@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -10,12 +10,11 @@ use anvilzip_types::{
 };
 use tracing::warn;
 
-use crate::fs_guard::ensure_contained_and_no_link;
+use crate::fs_guard::{ensure_contained_and_no_link, open_guarded_dest_file};
 use crate::motw::{MotwTag, apply_motw_before_close};
 use crate::policy::{
-    ConflictPolicy, DISK_SPACE_CHECK_STRIDE_BYTES, ExtractionPolicy, FreeSpaceGuard, GuardContext,
-    GuardedWriter, PROGRESS_WRITE_STRIDE_BYTES, ProgressCallback, ProgressSnapshot,
-    apply_modified_time,
+    DISK_SPACE_CHECK_STRIDE_BYTES, ExtractionPolicy, FreeSpaceGuard, GuardContext, GuardedWriter,
+    PROGRESS_WRITE_STRIDE_BYTES, ProgressCallback, ProgressSnapshot, apply_modified_time,
 };
 use crate::quota::{QuotaConfig, QuotaWriter, extract_anvilzip_error};
 
@@ -483,52 +482,18 @@ impl ParallelGuard<'_> {
         Ok(dest_path)
     }
 
-    fn ensure_no_link(&self, path: &Path) -> Result<()> {
+    fn open_raw_file(&self, dest_path: &Path) -> Result<Option<fs::File>> {
         let mut restricted = self.canonicalize_restricted.load(Ordering::Relaxed);
-        let res = ensure_contained_and_no_link(path, self.canonical_root, &mut restricted);
+        let res = open_guarded_dest_file(
+            dest_path,
+            self.canonical_root,
+            self.policy.conflict_policy,
+            &mut restricted,
+        );
         if restricted {
             self.canonicalize_restricted.store(true, Ordering::Relaxed);
         }
-        res.map(|_| ())
-    }
-
-    fn open_raw_file(&self, dest_path: &Path) -> Result<Option<fs::File>> {
-        match self.policy.conflict_policy {
-            ConflictPolicy::Fail | ConflictPolicy::Skip => {
-                match OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(dest_path)
-                {
-                    Ok(file) => Ok(Some(file)),
-                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                        self.ensure_no_link(dest_path)?;
-                        if self.policy.conflict_policy == ConflictPolicy::Fail {
-                            Err(AnvilZipError::FileAlreadyExists {
-                                path: dest_path.to_path_buf(),
-                            })
-                        } else {
-                            Ok(None)
-                        }
-                    }
-                    Err(err) => {
-                        if err.kind() == io::ErrorKind::PermissionDenied {
-                            self.ensure_no_link(dest_path)?;
-                        }
-                        Err(AnvilZipError::Io(err))
-                    }
-                }
-            }
-            ConflictPolicy::Overwrite => {
-                self.ensure_no_link(dest_path)?;
-                let file = OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .open(dest_path)?;
-                Ok(Some(file))
-            }
-        }
+        res
     }
 
     fn notify_progress(&self, in_flight_bytes: u64) {
@@ -565,6 +530,65 @@ impl ParallelGuardedFile<'_> {
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.dest_path
+    }
+
+    /// Attempts to populate this file directly via an OS-level extent clone callback
+    /// when no bytes have been written yet and the entry is not skipped.
+    ///
+    /// Enforces per-entry, global total, compression-ratio, and free-space quotas before
+    /// invoking `clone_fn`. Rolls back reserved global quotas when `clone_fn` returns
+    /// `false` so callers can fall back to streaming writes without double-counting.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AnvilZipError::QuotaExceeded`] or filesystem I/O errors if quota or
+    /// free-space checks fail.
+    pub fn try_clone_from<F>(&mut self, expected_len: u64, clone_fn: F) -> Result<bool>
+    where
+        F: FnOnce(&fs::File) -> bool,
+    {
+        if self.skipped || self.committed || expected_len == 0 {
+            return Ok(false);
+        }
+        let Some(writer) = self.writer.as_mut() else {
+            return Ok(false);
+        };
+        if writer.bytes_written() != 0 {
+            return Ok(false);
+        }
+        if let Some(limit) = self.guard.policy.max_entry_bytes
+            && expected_len > limit
+        {
+            return Err(AnvilZipError::QuotaExceeded {
+                kind: QuotaKind::EntryBytes,
+                limit,
+                observed: expected_len,
+            });
+        }
+        writer.check_projected_bytes(expected_len)?;
+        self.guard.reserve_processed_bytes(expected_len)?;
+        if let Err(err) = self.guard.check_free_space(expected_len, false) {
+            self.guard.release_processed_bytes(expected_len);
+            return Err(err);
+        }
+
+        let Some(file) = writer.inner_ref().raw_file_if_unbuffered() else {
+            self.guard.release_processed_bytes(expected_len);
+            return Ok(false);
+        };
+
+        if !clone_fn(file) {
+            self.guard.release_processed_bytes(expected_len);
+            return Ok(false);
+        }
+
+        if let Err(err) = writer.record_direct_bytes(expected_len) {
+            self.guard.release_processed_bytes(expected_len);
+            return Err(err);
+        }
+        self.last_reported_bytes = expected_len;
+        self.guard.notify_progress(expected_len);
+        Ok(true)
     }
 
     /// Flushes the file, restores its modification timestamp on the open handle,
