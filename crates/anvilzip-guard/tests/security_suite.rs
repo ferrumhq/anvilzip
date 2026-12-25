@@ -546,3 +546,121 @@ fn verified_dir_cache_allows_nested_trees_and_blocks_child_links() {
         Err(AnvilZipError::RootEscape { .. })
     ));
 }
+
+#[test]
+fn parallel_guard_precreates_dirs_enforces_atomic_total_quota_and_reconciles() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("par_out");
+    let policy = ExtractionPolicy {
+        max_total_bytes: Some(500),
+        max_entries: Some(100),
+        ..ExtractionPolicy::default()
+    };
+    let mut ctx = GuardContext::new(&root, policy).unwrap();
+
+    let paths: Vec<SafeRelativePath> = (0..10)
+        .map(|i| SafeRelativePath::parse(&format!("a/b{}/f_{i}.bin", i % 3)).unwrap())
+        .collect();
+    ctx.precreate_parent_dirs(paths.iter()).unwrap();
+    for i in 0..3 {
+        assert!(root.join(format!("a/b{i}")).is_dir());
+    }
+
+    // 10 threads each try to write 100 bytes; limit is 500 bytes -> at most 5 succeed, zero overshoot.
+    let successes = AtomicUsize::new(0);
+    let quota_hits = AtomicUsize::new(0);
+    let res = ctx.with_parallel_session(|session| {
+        std::thread::scope(|scope| {
+            for p in &paths {
+                scope.spawn(|| {
+                    let entry = EntryMetadata {
+                        path: p.clone(),
+                        kind: EntryKind::File,
+                        uncompressed_size: 100,
+                        compressed_size: 100,
+                        method: CompressionMethod::Store,
+                        modified_unix_secs: None,
+                        unix_mode: None,
+                        encrypted: false,
+                    };
+                    match session.write_ready_file(&entry, &[0x42u8; 100]) {
+                        Ok(written) => {
+                            assert_eq!(written, 100);
+                            successes.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(AnvilZipError::QuotaExceeded {
+                            kind: QuotaKind::TotalBytes,
+                            ..
+                        }) => {
+                            quota_hits.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(other) => panic!("unexpected error: {other:?}"),
+                    }
+                });
+            }
+        });
+        Err::<(), _>(AnvilZipError::QuotaExceeded {
+            kind: QuotaKind::TotalBytes,
+            limit: 500,
+            observed: 600,
+        })
+    });
+    assert!(matches!(
+        res,
+        Err(AnvilZipError::QuotaExceeded {
+            kind: QuotaKind::TotalBytes,
+            ..
+        })
+    ));
+    let ok_count = successes.load(Ordering::Relaxed);
+    assert_eq!(ok_count, 5);
+    assert_eq!(quota_hits.load(Ordering::Relaxed), 5);
+    // Counters must be reconciled back into GuardContext even when the session returned Err.
+    assert_eq!(ctx.total_bytes_written(), 500);
+    assert_eq!(ctx.entries_seen(), 10);
+}
+
+#[test]
+fn parallel_guard_streaming_large_file_cleans_up_on_drop_and_propagates_motw() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("par_stream");
+    #[cfg(windows)]
+    let tag = anvilzip_guard::MotwTag::internet();
+
+    let mut ctx = GuardContext::new(&root, ExtractionPolicy::default()).unwrap();
+    #[cfg(windows)]
+    {
+        ctx = ctx.with_motw(Some(tag.clone()));
+    }
+
+    let ok_entry = file_entry("deep/ok.exe", 64 * 1024, 32 * 1024).unwrap();
+    let abort_entry = file_entry("deep/aborted.bin", 64 * 1024, 32 * 1024).unwrap();
+    ctx.precreate_parent_dirs([&ok_entry.path, &abort_entry.path])
+        .unwrap();
+
+    ctx.with_parallel_session(|session| {
+        let mut f_ok = session.create_file(&ok_entry)?;
+        f_ok.write_all(&vec![0xAAu8; 64 * 1024])
+            .map_err(extract_anvilzip_error)?;
+        assert_eq!(f_ok.finish()?, 64 * 1024);
+
+        let mut f_abort = session.create_file(&abort_entry)?;
+        f_abort
+            .write_all(&[0xBBu8; 4096])
+            .map_err(extract_anvilzip_error)?;
+        drop(f_abort);
+        Ok(())
+    })
+    .unwrap();
+
+    assert_eq!(ctx.total_bytes_written(), 64 * 1024);
+    assert!(root.join("deep/ok.exe").is_file());
+    assert!(!root.join("deep/aborted.bin").exists());
+    #[cfg(windows)]
+    assert_eq!(
+        anvilzip_guard::read_motw(&root.join("deep/ok.exe")).unwrap(),
+        Some(tag)
+    );
+}
