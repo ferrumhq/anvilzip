@@ -92,6 +92,10 @@ fn staging_subdir_worker_cannot_read_existing_files_in_parent_dest_root() {
         Some(true),
         "worker granted only a staging subdir must not read existing files in parent dest_root: {report:?}"
     );
+    assert!(
+        !staging.join(".anvilzip-sandbox-probe").exists(),
+        "self_test_extract_isolation must clean up its probe file inside container-only grant"
+    );
 }
 
 #[test]
@@ -158,24 +162,27 @@ fn broker_extract_here_into_non_empty_dest_preserves_existing_files_motw_and_cle
 
     #[cfg(windows)]
     {
-        assert_eq!(read_dacl_ace_count(&dest_root), dest_aces_before);
-        assert_eq!(read_dacl_ace_count(&untouched), untouched_aces_before);
+        for dir_p in [&dest_root, &dest_root.join("shared")] {
+            assert_eq!(read_dacl_ace_count(dir_p), dest_aces_before);
+        }
+        for file_p in [
+            &untouched,
+            &existing_replace,
+            &dest_root.join("shared/added.txt"),
+        ] {
+            assert_eq!(read_dacl_ace_count(file_p), untouched_aces_before);
+        }
         assert!(
             anvilzip_guard::read_motw(&existing_replace)
                 .unwrap()
-                .is_some(),
-            "MoTW must be preserved after moving overwritten file from staging"
+                .is_some()
         );
         assert!(
             anvilzip_guard::read_motw(&dest_root.join("shared/added.txt"))
                 .unwrap()
-                .is_some(),
-            "MoTW must be preserved after moving new file from staging"
+                .is_some()
         );
-        assert!(
-            anvilzip_guard::read_motw(&untouched).unwrap().is_none(),
-            "pre-existing unrelated file must not gain MoTW"
-        );
+        assert!(anvilzip_guard::read_motw(&untouched).unwrap().is_none());
     }
 
     // Verify extract_one also overwrites safely through staging with zero leftovers.
@@ -547,6 +554,30 @@ fn broker_extract_into_new_dir_fast_commits_preserves_motw_and_cleans_parent_on_
 
     #[cfg(windows)]
     {
+        let baseline_dir = dir.path().join("baseline_dir");
+        fs::create_dir(&baseline_dir).unwrap();
+        let baseline_file = baseline_dir.join("baseline.txt");
+        fs::write(&baseline_file, b"x").unwrap();
+        let expected_dir_aces = read_dacl_ace_count(&baseline_dir);
+        let expected_file_aces = read_dacl_ace_count(&baseline_file);
+
+        assert_eq!(read_dacl_ace_count(&new_dest), expected_dir_aces);
+        assert_eq!(
+            read_dacl_ace_count(&new_dest.join("nested")),
+            expected_dir_aces
+        );
+        assert_eq!(
+            read_dacl_ace_count(&new_dest.join("nested/deep")),
+            expected_dir_aces
+        );
+        assert_eq!(
+            read_dacl_ace_count(&new_dest.join("readme.txt")),
+            expected_file_aces
+        );
+        assert_eq!(
+            read_dacl_ace_count(&new_dest.join("nested/deep/app.exe")),
+            expected_file_aces
+        );
         assert!(
             anvilzip_guard::read_motw(&new_dest.join("nested/deep/app.exe"))
                 .unwrap()
@@ -567,4 +598,157 @@ fn broker_extract_into_new_dir_fast_commits_preserves_motw_and_cleans_parent_on_
     assert!(matches!(err, AnvilZipError::QuotaExceeded { .. }));
     assert!(!failed_dest.exists());
     assert!(!has_staging_leftover(dir.path()));
+}
+
+#[cfg(windows)]
+#[test]
+fn broker_handles_case_colliding_parallel_zip_paths_under_all_conflict_policies() {
+    let dir = TempDir::new().unwrap();
+    let archive = dir.path().join("case_dups.zip");
+    {
+        let f = fs::File::create(&archive).unwrap();
+        let mut zw = ZipWriter::new(f);
+        let opts = SimpleFileOptions::default().compression_method(ZipMethod::Stored);
+        // Distinct SafeRelativePaths so parallel ZIP extraction (`ParallelGuard`) handles them;
+        // on Windows NTFS they collide on the same directory entry inside container-only AppContainer.
+        zw.start_file("dup/File.txt", opts).unwrap();
+        zw.write_all(b"v1-initial").unwrap();
+        zw.start_file("dup/file.txt", opts).unwrap();
+        zw.write_all(b"v2-updated").unwrap();
+        zw.finish().unwrap();
+    }
+
+    let broker = test_broker();
+
+    let out_fail = dir.path().join("out_fail");
+    let err = broker
+        .extract(
+            &archive,
+            ArchiveFormat::Zip,
+            &out_fail,
+            &ExtractionPolicy {
+                conflict_policy: ConflictPolicy::Fail,
+                ..ExtractionPolicy::default()
+            },
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, AnvilZipError::FileAlreadyExists { .. }),
+        "expected FileAlreadyExists on case-colliding path under Fail, got {err:?}"
+    );
+    assert!(!out_fail.exists());
+
+    let out_skip = dir.path().join("out_skip");
+    broker
+        .extract(
+            &archive,
+            ArchiveFormat::Zip,
+            &out_skip,
+            &ExtractionPolicy {
+                conflict_policy: ConflictPolicy::Skip,
+                ..ExtractionPolicy::default()
+            },
+            None,
+        )
+        .unwrap();
+    let skip_content = fs::read(out_skip.join("dup/file.txt")).unwrap();
+    assert!(
+        skip_content == b"v1-initial" || skip_content == b"v2-updated",
+        "Skip must preserve first-arriving entry cleanly"
+    );
+
+    let out_overwrite = dir.path().join("out_overwrite");
+    broker
+        .extract(
+            &archive,
+            ArchiveFormat::Zip,
+            &out_overwrite,
+            &ExtractionPolicy {
+                conflict_policy: ConflictPolicy::Overwrite,
+                ..ExtractionPolicy::default()
+            },
+            None,
+        )
+        .unwrap();
+    let overwrite_content = fs::read(out_overwrite.join("dup/file.txt")).unwrap();
+    assert!(
+        overwrite_content == b"v1-initial" || overwrite_content == b"v2-updated",
+        "Overwrite must succeed cleanly via FILE_DELETE_CHILD unlink+recreate"
+    );
+}
+
+#[test]
+fn broker_motw_preserves_archive_mtime_across_fast_and_merge_commit() {
+    use std::time::{Duration, UNIX_EPOCH};
+    use zip::DateTime;
+
+    let dir = TempDir::new().unwrap();
+    let archive = dir.path().join("timed_motw.zip");
+    // 2021-06-15 12:34:56 UTC -> 1_623_760_496
+    let fixed_dt = DateTime::from_date_and_time(2021, 6, 15, 12, 34, 56).unwrap();
+    let expected_unix: u64 = 1_623_760_496;
+    {
+        let f = fs::File::create(&archive).unwrap();
+        let mut zw = ZipWriter::new(f);
+        let opts = SimpleFileOptions::default()
+            .compression_method(ZipMethod::Stored)
+            .last_modified_time(fixed_dt);
+        zw.start_file("notes.txt", opts).unwrap();
+        zw.write_all(b"timed-note").unwrap();
+        zw.start_file("nested/script.ps1", opts).unwrap();
+        zw.write_all(b"Write-Host ok\n").unwrap();
+        zw.finish().unwrap();
+    }
+
+    #[cfg(windows)]
+    {
+        let ads_path = format!("{}:Zone.Identifier", archive.display());
+        fs::write(&ads_path, b"[ZoneTransfer]\r\nZoneId=3\r\n").unwrap();
+    }
+
+    let broker = test_broker();
+    let policy = ExtractionPolicy::default();
+
+    // 1. Brand-new target (`commit_as_new_dir` -> `verify_clean_staging_tree`).
+    let new_dest = dir.path().join("fresh_timed");
+    broker
+        .extract(&archive, ArchiveFormat::Zip, &new_dest, &policy, None)
+        .unwrap();
+
+    // 2. Existing target (`commit_to` -> `move_dir_contents` + `merge_or_create_dir`).
+    let existing_dest = dir.path().join("existing_timed");
+    fs::create_dir_all(existing_dest.join("nested")).unwrap();
+    fs::write(existing_dest.join("keep.txt"), b"keep").unwrap();
+    broker
+        .extract(&archive, ArchiveFormat::Zip, &existing_dest, &policy, None)
+        .unwrap();
+
+    for root in [&new_dest, &existing_dest] {
+        for rel in ["notes.txt", "nested/script.ps1"] {
+            let file_path = root.join(rel);
+            let mtime = fs::metadata(&file_path)
+                .unwrap()
+                .modified()
+                .unwrap()
+                .duration_since(UNIX_EPOCH)
+                .unwrap();
+            let diff = mtime.abs_diff(Duration::from_secs(expected_unix));
+            // DOS timestamps lack timezone; allow up to 24h for UTC offset while still catching
+            // any drift to current wall-clock time (years later).
+            assert!(
+                diff < Duration::from_hours(24),
+                "mtime drifted for {}: got {:?}s vs expected {}s",
+                file_path.display(),
+                mtime.as_secs(),
+                expected_unix
+            );
+            #[cfg(windows)]
+            assert!(
+                anvilzip_guard::read_motw(&file_path).unwrap().is_some(),
+                "broker MoTW missing on {}",
+                file_path.display()
+            );
+        }
+    }
 }

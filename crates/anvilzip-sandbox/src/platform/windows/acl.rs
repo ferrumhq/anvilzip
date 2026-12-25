@@ -14,10 +14,11 @@ use windows_sys::Win32::Security::Authorization::{
     TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::{
-    ACL, CreateWellKnownSid, GetTokenInformation, InitializeSecurityDescriptor, NO_INHERITANCE,
-    PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE,
-    SUB_CONTAINERS_AND_OBJECTS_INHERIT, SetSecurityDescriptorControl, SetSecurityDescriptorDacl,
-    TOKEN_QUERY, TOKEN_USER, TokenUser, WinBuiltinAnyPackageSid,
+    ACL, CONTAINER_INHERIT_ACE, CreateWellKnownSid, GetTokenInformation,
+    InitializeSecurityDescriptor, NO_INHERITANCE, PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
+    SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+    SetSecurityDescriptorControl, SetSecurityDescriptorDacl, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    WinBuiltinAnyPackageSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, DELETE, FILE_ALL_ACCESS, FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE,
@@ -28,10 +29,13 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken}
 
 use super::appcontainer::AppContainerIdentity;
 use super::{OwnedHandle, to_wide_null};
+use crate::qos::{DirEntryKind, visit_dir_entries};
 
 mod dacl;
 use dacl::{
-    LocalMem, NamedDaclLock, apply_path_ace, dacl_grants_rights, modify_path_ace, read_path_dacl,
+    LocalMem, NamedDaclLock, apply_path_ace, dacl_grants_rights, dacl_mentions_sid,
+    grant_dir_ace_no_propagate, read_path_dacl, revoke_dir_ace_no_propagate,
+    set_path_dacl_no_propagate,
 };
 
 const EXEC_RIGHTS: u32 = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
@@ -126,43 +130,118 @@ fn all_application_packages_sid(buf: &mut [u8; SECURITY_MAX_SID_SIZE as usize]) 
     Ok(buf.as_mut_ptr().cast())
 }
 
-/// Temporarily grants a worker's `AppContainer` SID write/delete access to a
-/// directory and revokes that SID's ACE automatically when dropped.
+/// Temporarily grants a worker's `AppContainer` SID container-only write/delete access
+/// (`CONTAINER_INHERIT_ACE` without `OBJECT_INHERIT_ACE`) to a directory and restores
+/// only directory DACLs in `O(D)` when dropped so regular files never inherit the worker SID.
 pub struct TempAclGrant {
     path: PathBuf,
     identity: Rc<AppContainerIdentity>,
+    original_sd: LocalMem,
+    was_empty_on_grant: bool,
 }
 
 impl TempAclGrant {
     pub fn grant_directory(dir: &Path, identity: Rc<AppContainerIdentity>) -> Result<Self> {
-        modify_path_ace(
+        let mut was_empty_on_grant = true;
+        visit_dir_entries(dir, |_| {
+            was_empty_on_grant = false;
+            Ok(false)
+        })?;
+
+        let wide = to_wide_null(dir.as_os_str());
+        let (old_dacl, original_sd) = read_path_dacl(wide.as_ptr())?;
+        grant_dir_ace_no_propagate(
             dir,
+            old_dacl,
             identity.as_psid(),
             WRITE_DIR_RIGHTS,
-            SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-            true,
+            CONTAINER_INHERIT_ACE,
         )?;
         Ok(Self {
             path: dir.to_path_buf(),
             identity,
+            original_sd,
+            was_empty_on_grant,
         })
     }
 }
 
 impl Drop for TempAclGrant {
     fn drop(&mut self) {
-        if let Err(err) = modify_path_ace(
-            &self.path,
-            self.identity.as_psid(),
-            0,
-            SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-            false,
-        ) {
+        if let Err(err) = set_path_dacl_no_propagate(&self.path, self.original_sd.0) {
             warn!(
                 path = %self.path.display(),
                 error = %err,
-                "failed to revoke temporary AppContainer ACE from extraction directory"
+                "failed to restore original DACL on extraction directory"
             );
+        }
+
+        let mut stack = vec![self.path.clone()];
+        while let Some(dir) = stack.pop() {
+            let mut subdirs = Vec::new();
+            if let Err(err) = visit_dir_entries(&dir, |entry| {
+                if entry.kind == DirEntryKind::Dir {
+                    subdirs.push(dir.join(entry.name));
+                }
+                Ok(true)
+            }) {
+                warn!(
+                    path = %dir.display(),
+                    error = %err,
+                    "failed to enumerate subdirectories while cleaning temporary AppContainer ACEs"
+                );
+                continue;
+            }
+
+            for subdir in subdirs {
+                if self.was_empty_on_grant {
+                    if let Err(err) = set_path_dacl_no_propagate(&subdir, self.original_sd.0) {
+                        warn!(
+                            path = %subdir.display(),
+                            error = %err,
+                            "failed to restore original DACL on staged subdirectory"
+                        );
+                    }
+                } else {
+                    let wide = to_wide_null(subdir.as_os_str());
+                    match read_path_dacl(wide.as_ptr()) {
+                        Ok((sub_dacl, _sub_sd)) => {
+                            match dacl_mentions_sid(sub_dacl, self.identity.as_psid()) {
+                                Ok(true) => {
+                                    if let Err(err) = revoke_dir_ace_no_propagate(
+                                        &subdir,
+                                        sub_dacl,
+                                        self.identity.as_psid(),
+                                        CONTAINER_INHERIT_ACE,
+                                    ) {
+                                        warn!(
+                                            path = %subdir.display(),
+                                            error = %err,
+                                            "failed to revoke AppContainer ACE from subdirectory"
+                                        );
+                                    }
+                                }
+                                Ok(false) => {}
+                                Err(err) => {
+                                    warn!(
+                                        path = %subdir.display(),
+                                        error = %err,
+                                        "failed to inspect subdirectory DACL for worker SID"
+                                    );
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            warn!(
+                                path = %subdir.display(),
+                                error = %err,
+                                "failed to read subdirectory DACL during cleanup"
+                            );
+                        }
+                    }
+                }
+                stack.push(subdir);
+            }
         }
     }
 }
@@ -315,5 +394,68 @@ mod tests {
         drop(recovered);
         let reacquired = NamedDaclLock::acquire_named(&name).expect("reacquire after release");
         drop(reacquired);
+    }
+
+    #[test]
+    fn temp_acl_grant_is_container_only_and_leaves_zero_worker_sid_after_drop() {
+        let dir = TempDir::new().expect("tempdir");
+        let staging = dir.path().join("staging");
+        fs::create_dir(&staging).expect("mkdir staging");
+
+        let identity =
+            Rc::new(AppContainerIdentity::create_for_worker().expect("create worker identity"));
+        let worker_sid = identity.as_psid();
+
+        let grant =
+            TempAclGrant::grant_directory(&staging, Rc::clone(&identity)).expect("grant staging");
+
+        let nested = staging.join("a/b/c");
+        fs::create_dir_all(&nested).expect("mkdir nested");
+        let root_file = staging.join("root.txt");
+        let deep_file = nested.join("deep.txt");
+        fs::write(&root_file, b"root").expect("write root");
+        fs::write(&deep_file, b"deep").expect("write deep");
+
+        let has_sid = |p: &Path| -> bool {
+            let wide = to_wide_null(p.as_os_str());
+            let (dacl, _sd) = read_path_dacl(wide.as_ptr()).expect("read dacl");
+            dacl_mentions_sid(dacl, worker_sid).expect("check sid")
+        };
+
+        assert!(has_sid(&staging), "root staging dir must have worker SID");
+        assert!(
+            has_sid(&staging.join("a")),
+            "nested subdir must inherit worker SID via CONTAINER_INHERIT_ACE"
+        );
+        assert!(has_sid(&nested), "deep subdir must inherit worker SID");
+        assert!(
+            !has_sid(&root_file),
+            "regular file at root must NOT inherit worker SID"
+        );
+        assert!(
+            !has_sid(&deep_file),
+            "regular file in nested dir must NOT inherit worker SID"
+        );
+
+        drop(grant);
+
+        assert!(
+            !has_sid(&staging),
+            "root staging dir must have zero worker SID after drop"
+        );
+        assert!(
+            !has_sid(&staging.join("a")),
+            "subdir a must have zero worker SID after drop"
+        );
+        assert!(
+            !has_sid(&staging.join("a/b")),
+            "subdir a/b must have zero worker SID after drop"
+        );
+        assert!(
+            !has_sid(&nested),
+            "deep subdir must have zero worker SID after drop"
+        );
+        assert!(!has_sid(&root_file));
+        assert!(!has_sid(&deep_file));
     }
 }

@@ -3,8 +3,11 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path};
 
+use anvilzip_guard::MotwTag;
 use anvilzip_types::{AnvilZipError, Result};
 use tracing::warn;
+
+use crate::qos::{DirEntryKind, visit_dir_entries};
 
 pub(super) fn remove_staged_file(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
@@ -79,40 +82,217 @@ pub(super) fn ensure_single_normal_component(
     }
 }
 
-/// Walks a staged subdirectory to verify that every descendant is a regular file or
-/// normal directory (no symlinks, reparse points, or special nodes) before moving the
-/// entire subtree into `dest_root` in one rename.
-pub(super) fn verify_clean_staging_tree(src_dir: &Path, dest_root: &Path) -> Result<()> {
+/// Walks a staged subdirectory using batch kernel enumeration to verify that every
+/// descendant is a regular file or normal directory (no symlinks, reparse points, or
+/// special nodes) before moving the subtree into `dest_root`. When `source_motw` is set
+/// on Windows, applies `:Zone.Identifier` to every file in the same pass while preserving
+/// each file's modification timestamp.
+#[cfg_attr(not(windows), allow(unused_variables))]
+pub(super) fn verify_clean_staging_tree(
+    src_dir: &Path,
+    dest_root: &Path,
+    source_motw: Option<&MotwTag>,
+) -> Result<()> {
     let mut stack = vec![src_dir.to_path_buf()];
+    #[cfg(windows)]
+    let mut motw_files: Vec<(std::path::PathBuf, std::ffi::OsString)> = Vec::new();
+
     while let Some(dir) = stack.pop() {
-        for entry_res in fs::read_dir(&dir)? {
-            let entry = entry_res?;
-            let file_name = entry.file_name();
-            let path = dir.join(&file_name);
-            ensure_single_normal_component(&file_name, &path, dest_root)?;
-
-            let ft = entry.file_type()?;
-            if ft.is_symlink() {
-                return Err(AnvilZipError::RootEscape {
-                    path,
-                    root: dest_root.to_path_buf(),
-                });
+        let mut validation_err: Option<AnvilZipError> = None;
+        visit_dir_entries(&dir, |entry| {
+            let path = dir.join(entry.name);
+            if let Err(err) = ensure_single_normal_component(entry.name, &path, dest_root) {
+                validation_err = Some(err);
+                return Ok(false);
             }
-            #[cfg(windows)]
-            {
-                let meta = entry.metadata()?;
-                reject_symlink_or_reparse(&path, &meta, dest_root)?;
+            match entry.kind {
+                DirEntryKind::Dir => {
+                    stack.push(path);
+                }
+                DirEntryKind::File =>
+                {
+                    #[cfg(windows)]
+                    if source_motw.is_some() {
+                        motw_files.push((path, entry.name.to_os_string()));
+                    }
+                }
+                DirEntryKind::ReparseOrSymlink | DirEntryKind::Other => {
+                    validation_err = Some(AnvilZipError::RootEscape {
+                        path,
+                        root: dest_root.to_path_buf(),
+                    });
+                    return Ok(false);
+                }
             }
-
-            if ft.is_dir() {
-                stack.push(path);
-            } else if !ft.is_file() {
-                return Err(AnvilZipError::RootEscape {
-                    path,
-                    root: dest_root.to_path_buf(),
-                });
-            }
+            Ok(true)
+        })?;
+        if let Some(err) = validation_err {
+            return Err(err);
         }
+    }
+
+    #[cfg(windows)]
+    if let Some(tag) = source_motw {
+        apply_broker_motw_batch(&motw_files, tag)?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn apply_broker_motw_batch(
+    files: &[(std::path::PathBuf, std::ffi::OsString)],
+    tag: &MotwTag,
+) -> Result<()> {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    if files.len() < 8 {
+        for (path, name) in files {
+            apply_broker_motw_preserving_mtime(path, tag, name)?;
+        }
+        return Ok(());
+    }
+
+    let threads = std::thread::available_parallelism()
+        .map_or(4, std::num::NonZeroUsize::get)
+        .min(8)
+        .min(files.len());
+    let next_idx = AtomicUsize::new(0);
+    let aborted = AtomicBool::new(false);
+    let first_err: Mutex<Option<AnvilZipError>> = Mutex::new(None);
+
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                while !aborted.load(Ordering::Acquire) {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    let Some((path, name)) = files.get(idx) else {
+                        break;
+                    };
+                    if let Err(err) = apply_broker_motw_preserving_mtime(path, tag, name) {
+                        aborted.store(true, Ordering::Release);
+                        let mut slot = first_err
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if slot.is_none() {
+                            *slot = Some(err);
+                        }
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    if let Some(err) = first_err
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    {
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(super) fn apply_broker_motw_preserving_mtime(
+    target: &Path,
+    tag: &MotwTag,
+    file_name: &OsStr,
+) -> Result<()> {
+    match write_motw_ads_preserving_mtime(target, tag) {
+        Ok(()) => Ok(()),
+        Err(source) => {
+            let dangerous = file_name
+                .to_str()
+                .and_then(|name| anvilzip_types::SafeRelativePath::parse(name).ok())
+                .is_none_or(|rel| anvilzip_guard::is_dangerous_extension(&rel));
+            let unsupported_fs = matches!(source.raw_os_error(), Some(1 | 50 | 87 | 123));
+            if !dangerous && unsupported_fs {
+                warn!(
+                    path = %target.display(),
+                    error = %source,
+                    "target filesystem does not support Zone.Identifier ADS for non-executable file"
+                );
+                return Ok(());
+            }
+            Err(AnvilZipError::MotwPropagationFailed {
+                path: target.to_path_buf(),
+                source,
+            })
+        }
+    }
+}
+
+#[cfg(windows)]
+fn write_motw_ads_preserving_mtime(target: &Path, tag: &MotwTag) -> io::Result<()> {
+    use std::ptr::{null, null_mut};
+
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CREATE_ALWAYS, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, SetFileTime, WriteFile,
+    };
+
+    use crate::platform::windows::{OwnedHandle, to_wide_null};
+
+    let mut ads_os = target.as_os_str().to_os_string();
+    ads_os.push(":Zone.Identifier");
+    let wide = to_wide_null(&ads_os);
+
+    // SAFETY: `wide` is NUL-terminated UTF-16; opening the `:Zone.Identifier` stream directly
+    // with `FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES` allows suppressing LastWriteTime drift.
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null(),
+            CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            null_mut(),
+        )
+    };
+    let handle = OwnedHandle::new(raw)?;
+
+    // Setting LastWriteTime to `-1` (`u32::MAX`, `u32::MAX`) instructs NTFS not to update
+    // the file's modification timestamp on writes or close of this ADS handle.
+    let suppress_mtime = FILETIME {
+        dwLowDateTime: u32::MAX,
+        dwHighDateTime: u32::MAX,
+    };
+    // SAFETY: `handle` has `FILE_WRITE_ATTRIBUTES` and `suppress_mtime` is a valid `FILETIME`.
+    if unsafe { SetFileTime(handle.raw(), null(), null(), &raw const suppress_mtime) } == 0 {
+        warn!(
+            path = %target.display(),
+            error = %io::Error::last_os_error(),
+            "SetFileTime(-1) on Zone.Identifier ADS failed"
+        );
+    }
+
+    let mut remaining = tag.as_str().as_bytes();
+    while !remaining.is_empty() {
+        let chunk_len = u32::try_from(remaining.len()).unwrap_or(u32::MAX);
+        let mut written: u32 = 0;
+        // SAFETY: `handle` is valid and `remaining[..chunk_len]` is readable for the call.
+        if unsafe {
+            WriteFile(
+                handle.raw(),
+                remaining.as_ptr(),
+                chunk_len,
+                &raw mut written,
+                null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if written == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "short write to Zone.Identifier ADS",
+            ));
+        }
+        remaining = &remaining[written as usize..];
     }
     Ok(())
 }
@@ -253,7 +433,7 @@ mod tests {
         let staging_src_path = staging_src.path().to_path_buf();
         create_dir_link(&staging_src_path.join("escape"), &outside);
         let err = staging_src
-            .commit_to(&canonical_dest, ConflictPolicy::Fail)
+            .commit_to(&canonical_dest, ConflictPolicy::Fail, None)
             .unwrap_err();
         assert!(matches!(err, AnvilZipError::RootEscape { .. }), "{err:?}");
         assert!(!staging_src_path.exists());
@@ -266,7 +446,7 @@ mod tests {
         fs::create_dir_all(staging_dst_path.join("link_dir")).expect("create staged subdir");
         fs::write(staging_dst_path.join("link_dir/pwn.txt"), b"nope").expect("write staged file");
         let err = staging_dst
-            .commit_to(&canonical_dest, ConflictPolicy::Fail)
+            .commit_to(&canonical_dest, ConflictPolicy::Fail, None)
             .unwrap_err();
         assert!(matches!(err, AnvilZipError::RootEscape { .. }), "{err:?}");
         assert!(!outside.join("pwn.txt").exists());
@@ -353,7 +533,7 @@ mod tests {
         )
         .expect("write file");
         staging_ok
-            .commit_to(&canonical_dest, ConflictPolicy::Fail)
+            .commit_to(&canonical_dest, ConflictPolicy::Fail, None)
             .expect("commit clean subtree");
         assert!(!staging_ok_path.exists());
         assert_eq!(
@@ -367,7 +547,7 @@ mod tests {
         fs::create_dir_all(staging_bad_path.join("fresh/inner")).expect("mkdir fresh");
         create_dir_link(&staging_bad_path.join("fresh/inner/escape"), &outside);
         let err = staging_bad
-            .commit_to(&canonical_dest, ConflictPolicy::Fail)
+            .commit_to(&canonical_dest, ConflictPolicy::Fail, None)
             .unwrap_err();
         assert!(matches!(err, AnvilZipError::RootEscape { .. }), "{err:?}");
         assert!(!canonical_dest.join("fresh").exists());

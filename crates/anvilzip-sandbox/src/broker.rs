@@ -404,11 +404,15 @@ impl Broker {
 
         let commit_target = prepare_staging_target(dest_root)?;
 
-        let source_motw_raw = if policy.propagate_motw {
-            read_motw(&canonical_archive)?.map(|tag| tag.as_str().to_owned())
+        let source_motw = if policy.propagate_motw {
+            read_motw(&canonical_archive)?
         } else {
             None
         };
+        #[cfg(windows)]
+        let source_motw_raw = None;
+        #[cfg(not(windows))]
+        let source_motw_raw = source_motw.as_ref().map(|tag| tag.as_str().to_owned());
 
         let (staging, reserve_dir) = match &commit_target {
             StagingCommitTarget::NewDir {
@@ -450,14 +454,23 @@ impl Broker {
         let report = ExtractReport::from(summary);
 
         // Worker has already exited and its temporary ACL grant has been revoked;
-        // commit validated staging entries into the target directory.
+        // commit validated staging entries (applying trusted broker-side MoTW) into the target.
         match commit_target {
             StagingCommitTarget::NewDir {
                 canonical_parent,
                 leaf,
-            } => staging.commit_as_new_dir(&canonical_parent, &leaf, policy.conflict_policy)?,
+            } => staging.commit_as_new_dir(
+                &canonical_parent,
+                &leaf,
+                policy.conflict_policy,
+                source_motw.as_ref(),
+            )?,
             StagingCommitTarget::ExistingDir(canonical_dest) => {
-                staging.commit_to(&canonical_dest, policy.conflict_policy)?;
+                staging.commit_to(
+                    &canonical_dest,
+                    policy.conflict_policy,
+                    source_motw.as_ref(),
+                )?;
             }
         }
         Ok(report)
