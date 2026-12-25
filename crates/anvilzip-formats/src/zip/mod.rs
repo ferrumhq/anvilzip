@@ -1,5 +1,6 @@
 mod datetime;
 mod extract;
+mod extract_coalesce;
 mod extract_parallel;
 mod pack;
 
