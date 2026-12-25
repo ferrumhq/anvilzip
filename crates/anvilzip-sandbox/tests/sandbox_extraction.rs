@@ -1093,3 +1093,110 @@ fn broker_auto_lists_real_current_pe_binary_in_sandbox() {
         "expected .text section from sandboxed real PE binary"
     );
 }
+
+#[test]
+fn broker_worker_parallel_multiframe_tar_zst_and_multiblock_7z_full_and_selective() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("multi_src");
+    fs::create_dir_all(src.join("empty_dir")).unwrap();
+    fs::create_dir_all(src.join("nested")).unwrap();
+
+    let mut state: u64 = 0x517C_C1B7_2722_0A95;
+    let mut make_bytes = |len: usize| -> Vec<u8> {
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            out.push((state >> 56) as u8);
+        }
+        out
+    };
+
+    let mut expected = Vec::new();
+    for i in 0..6usize {
+        let rel = format!("nested/text_{i:02}.log");
+        let body = format!("sandbox-dag-text-{i:02}\n")
+            .repeat(1200)
+            .into_bytes();
+        fs::write(src.join(&rel), &body).unwrap();
+        expected.push((rel, body));
+    }
+    for i in 0..4usize {
+        let rel = format!("blob_{i:02}.bin");
+        let body = make_bytes(80 * 1024);
+        fs::write(src.join(&rel), &body).unwrap();
+        expected.push((rel, body));
+    }
+    let spanning = make_bytes(200 * 1024);
+    fs::write(src.join("spanning_big.bin"), &spanning).unwrap();
+    expected.push(("spanning_big.bin".to_owned(), spanning));
+    fs::write(src.join("zero.txt"), b"").unwrap();
+    expected.push(("zero.txt".to_owned(), Vec::new()));
+
+    let tz_path = dir.path().join("multi.tar.zst");
+    pack_tar_zst(
+        &src,
+        &tz_path,
+        &TarZstPackOptions {
+            frame_size: 64 * 1024,
+            compression_level: 1,
+            threads: 4,
+            ..TarZstPackOptions::default()
+        },
+    )
+    .unwrap();
+
+    let sz_path = dir.path().join("multi.7z");
+    pack_7z(
+        &src,
+        &sz_path,
+        &SevenZPackOptions::default()
+            .with_solid_block_size(64 * 1024)
+            .with_compression_level(1),
+    )
+    .unwrap();
+
+    let broker = test_broker();
+    let policy = ExtractionPolicy::default();
+    let targets = vec![
+        SafeRelativePath::parse("nested/text_01.log").unwrap(),
+        SafeRelativePath::parse("blob_02.bin").unwrap(),
+        SafeRelativePath::parse("spanning_big.bin").unwrap(),
+        SafeRelativePath::parse("zero.txt").unwrap(),
+    ];
+
+    for (archive, format, label) in [
+        (&tz_path, ArchiveFormat::TarZst, "tar_zst"),
+        (&sz_path, ArchiveFormat::SevenZ, "7z"),
+    ] {
+        let out_full = dir.path().join(format!("out_full_{label}"));
+        let full_rep = broker
+            .extract(archive, format, &out_full, &policy, None)
+            .unwrap();
+        assert_eq!(full_rep.files_extracted, expected.len() as u64, "{label}");
+        assert!(out_full.join("empty_dir").is_dir(), "{label}");
+        for (rel, body) in &expected {
+            assert_eq!(
+                fs::read(out_full.join(rel)).unwrap(),
+                *body,
+                "{label}:{rel}"
+            );
+        }
+
+        let out_many = dir.path().join(format!("out_many_{label}"));
+        let many_rep = broker
+            .extract_many(archive, format, &targets, &out_many, &policy, None)
+            .unwrap();
+        assert_eq!(many_rep.files_extracted, targets.len() as u64, "{label}");
+        assert!(!out_many.join("blob_00.bin").exists(), "{label}");
+        for target in &targets {
+            let (_, body) = expected.iter().find(|(r, _)| r == target.as_str()).unwrap();
+            assert_eq!(
+                fs::read(out_many.join(target.as_str())).unwrap(),
+                *body,
+                "{label}:{target}"
+            );
+        }
+    }
+}
