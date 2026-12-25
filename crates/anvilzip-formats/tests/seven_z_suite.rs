@@ -534,3 +534,151 @@ fn propagates_windows_motw_on_7z_extraction() {
     extract_one_from_file(&archive, &target, &dest_one, ExtractionPolicy::default()).unwrap();
     assert_eq!(read_motw(&dest_one.join("tool.exe")).unwrap(), Some(tag));
 }
+
+#[test]
+fn parallel_solid_blocks_match_single_threaded_order_and_roundtrip() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(src.join("empty_dir")).unwrap();
+
+    let mut expected = Vec::new();
+    for i in 0..24usize {
+        let ext = match i % 3 {
+            0 => "rs",
+            1 => "json",
+            _ => "log",
+        };
+        let name = format!("item_{i:02}.{ext}");
+        let body = format!("solid-item-{i:02} ext={ext} payload=anvilzip_parallel_7z\n")
+            .repeat(600)
+            .into_bytes();
+        fs::write(src.join(&name), &body).unwrap();
+        expected.push((name, body));
+    }
+    for i in 0..4usize {
+        let name = format!("rand_{i:02}.bin");
+        let body = pseudo_random(24 * 1024 + i * 1024);
+        fs::write(src.join(&name), &body).unwrap();
+        expected.push((name, body));
+    }
+    fs::write(src.join("zero.txt"), b"").unwrap();
+    expected.push(("zero.txt".to_owned(), Vec::new()));
+
+    let single_path = dir.path().join("single.7z");
+    let parallel_path = dir.path().join("parallel.7z");
+
+    let mut opts_1 = SevenZPackOptions::default()
+        .with_solid_block_size(64 * 1024)
+        .with_compression_level(3);
+    opts_1.threads = 1;
+    let mut opts_4 = opts_1.clone();
+    opts_4.threads = 4;
+
+    let r1 = pack_directory(&src, &single_path, &opts_1).unwrap();
+    let r4 = pack_directory(&src, &parallel_path, &opts_4).unwrap();
+    assert_eq!(r4, r1);
+    assert_eq!(r4.files_compressed, 24);
+    assert_eq!(r4.files_stored, 5);
+
+    let raw1 = sevenz_rust2::Archive::open(&single_path).unwrap();
+    let raw4 = sevenz_rust2::Archive::open(&parallel_path).unwrap();
+    assert!(raw4.blocks.len() >= 10, "expected >= 10 solid+copy blocks");
+    assert_eq!(raw4.blocks.len(), raw1.blocks.len());
+    let names1: Vec<&str> = raw1
+        .files
+        .iter()
+        .map(sevenz_rust2::ArchiveEntry::name)
+        .collect();
+    let names4: Vec<&str> = raw4
+        .files
+        .iter()
+        .map(sevenz_rust2::ArchiveEntry::name)
+        .collect();
+    assert_eq!(names4, names1);
+
+    let dest = dir.path().join("out");
+    let ext = extract_file(&parallel_path, &dest, ExtractionPolicy::default()).unwrap();
+    assert_eq!(ext.files_extracted, expected.len() as u64);
+    assert!(dest.join("empty_dir").is_dir());
+    for (name, body) in &expected {
+        assert_eq!(fs::read(dest.join(name)).unwrap(), *body);
+    }
+}
+
+#[test]
+fn parallel_encrypted_solid_blocks_use_distinct_aes_ivs_and_roundtrip() {
+    use std::collections::HashSet;
+
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+
+    let mut expected = Vec::new();
+    for i in 0..8usize {
+        let name = format!("secret_{i:02}.log");
+        let body = format!("classified-block-{i:02} anvilzip_aes_iv_uniqueness\n")
+            .repeat(1000)
+            .into_bytes();
+        fs::write(src.join(&name), &body).unwrap();
+        expected.push((name, body));
+    }
+
+    let archive_path = dir.path().join("parallel_enc.7z");
+    let mut opts = SevenZPackOptions::default()
+        .with_solid_block_size(64 * 1024)
+        .with_compression_level(3)
+        .with_password("parallel-aes-iv-secret");
+    opts.threads = 4;
+    pack_directory(&src, &archive_path, &opts).unwrap();
+
+    assert!(matches!(
+        list_file(&archive_path),
+        Err(AnvilZipError::PasswordRequired)
+    ));
+    assert!(matches!(
+        extract_file_with_password(
+            &archive_path,
+            Some("wrong-pass"),
+            &dir.path().join("bad"),
+            ExtractionPolicy::default()
+        ),
+        Err(AnvilZipError::InvalidPassword)
+    ));
+
+    let raw = sevenz_rust2::Archive::open_with_password(
+        &archive_path,
+        &sevenz_rust2::Password::from("parallel-aes-iv-secret"),
+    )
+    .unwrap();
+    let mut aes_props = Vec::new();
+    for block in &raw.blocks {
+        for coder in &block.coders {
+            if coder.encoder_method_id() == sevenz_rust2::EncoderMethod::ID_AES256_SHA256 {
+                aes_props.push(coder.properties().to_vec());
+            }
+        }
+    }
+    assert!(
+        aes_props.len() >= 4,
+        "expected >= 4 parallel encrypted solid blocks, got {}",
+        aes_props.len()
+    );
+    let unique_props: HashSet<_> = aes_props.iter().collect();
+    assert_eq!(
+        unique_props.len(),
+        aes_props.len(),
+        "every parallel encrypted 7z solid block must have a distinct random AES IV"
+    );
+
+    let dest = dir.path().join("ok");
+    extract_file_with_password(
+        &archive_path,
+        Some("parallel-aes-iv-secret"),
+        &dest,
+        ExtractionPolicy::default(),
+    )
+    .unwrap();
+    for (name, body) in &expected {
+        assert_eq!(fs::read(dest.join(name)).unwrap(), *body);
+    }
+}

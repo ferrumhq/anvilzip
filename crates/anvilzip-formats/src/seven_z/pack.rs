@@ -1,3 +1,6 @@
+#[path = "pack_parallel.rs"]
+mod pack_parallel;
+
 use std::fs::{self, File};
 use std::io::{self, Seek, Write};
 use std::path::Path;
@@ -21,6 +24,7 @@ pub const DEFAULT_SOLID_BLOCK_SIZE: u64 = 16 * 1024 * 1024;
 const MAX_SOLID_BLOCK_SIZE: u64 = 512 * 1024 * 1024;
 const MIN_LZMA2_MT_CHUNK_SIZE: u64 = 4 * 1024 * 1024;
 const PARALLEL_CLASSIFY_MIN_FILES: usize = 32;
+const STORE_READ_BUF_CAPACITY: usize = 256 * 1024;
 
 #[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::struct_excessive_bools)]
@@ -313,7 +317,10 @@ fn write_store_files<W: Write + Seek>(
     let pw = options.password.as_deref();
     for item in store_files {
         archive.set_content_methods(build_copy_methods(pw));
-        let file = File::open(&item.entry.source_path)?;
+        let file = io::BufReader::with_capacity(
+            STORE_READ_BUF_CAPACITY,
+            File::open(&item.entry.source_path)?,
+        );
         let written = archive
             .push_archive_entry(item.archive_entry, Some(file))
             .map_err(map_7z_error)?
@@ -336,23 +343,30 @@ fn write_solid_chunks<W: Write + Seek>(
     }
 
     let pw = options.password.as_deref();
-    let mut chunk: Vec<PlannedFile<'_>> = Vec::new();
+    let mut chunks: Vec<Vec<PlannedFile<'_>>> = Vec::new();
+    let mut current: Vec<PlannedFile<'_>> = Vec::new();
     let mut chunk_bytes: u64 = 0;
 
     for item in compress_files {
-        if !chunk.is_empty() && chunk_bytes.saturating_add(item.size) > options.solid_block_size {
-            flush_solid_chunk(archive, &mut chunk, options, pw, report)?;
+        if !current.is_empty() && chunk_bytes.saturating_add(item.size) > options.solid_block_size {
+            chunks.push(std::mem::take(&mut current));
             chunk_bytes = 0;
         }
         chunk_bytes = chunk_bytes.saturating_add(item.size);
-        chunk.push(item);
+        current.push(item);
+    }
+    if !current.is_empty() {
+        chunks.push(current);
     }
 
-    if !chunk.is_empty() {
-        flush_solid_chunk(archive, &mut chunk, options, pw, report)?;
+    if chunks.len() <= 1 || options.threads <= 1 {
+        for mut chunk in chunks {
+            flush_solid_chunk(archive, &mut chunk, options, pw, report)?;
+        }
+        return Ok(());
     }
 
-    Ok(())
+    pack_parallel::write_solid_chunks_parallel(archive, chunks, options, pw, report)
 }
 
 fn flush_solid_chunk<W: Write + Seek>(
@@ -401,9 +415,17 @@ fn build_lzma2_methods(
     options: &SevenZPackOptions,
     password: Option<&str>,
 ) -> Vec<EncoderConfiguration> {
+    build_lzma2_methods_with_threads(options, options.threads, password)
+}
+
+fn build_lzma2_methods_with_threads(
+    options: &SevenZPackOptions,
+    threads: u32,
+    password: Option<&str>,
+) -> Vec<EncoderConfiguration> {
     let level = options.compression_level.min(9);
-    let lzma2 = if options.threads > 1 {
-        Lzma2Options::from_level_mt(level, options.threads, MIN_LZMA2_MT_CHUNK_SIZE)
+    let lzma2 = if threads > 1 {
+        Lzma2Options::from_level_mt(level, threads, MIN_LZMA2_MT_CHUNK_SIZE)
     } else {
         Lzma2Options::from_level(level)
     };

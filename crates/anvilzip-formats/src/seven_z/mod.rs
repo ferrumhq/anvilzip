@@ -26,6 +26,7 @@ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 const FILE_ATTRIBUTE_UNIX_EXTENSION: u32 = 0x8000;
 const UNIX_FILE_TYPE_MASK: u32 = 0o170_000;
 const UNIX_SYMLINK_TYPE: u32 = 0o120_000;
+const LAZY_READER_BUF_CAPACITY: usize = 64 * 1024;
 
 pub(super) fn map_7z_error(err: SevenZError) -> AnvilZipError {
     match err {
@@ -267,7 +268,7 @@ pub(super) fn block_packed_size(archive: &Archive, block_index: usize) -> u64 {
 /// bounding open file descriptors to 1 per solid block regardless of entry count.
 pub(super) struct LazyFileReader {
     path: PathBuf,
-    file: Option<File>,
+    file: Option<io::BufReader<File>>,
     finished: bool,
 }
 
@@ -288,7 +289,10 @@ impl Read for LazyFileReader {
         }
         let file = match self.file.as_mut() {
             Some(f) => f,
-            None => self.file.insert(File::open(&self.path)?),
+            None => self.file.insert(io::BufReader::with_capacity(
+                LAZY_READER_BUF_CAPACITY,
+                File::open(&self.path)?,
+            )),
         };
         let n = file.read(buf)?;
         if n == 0 {
