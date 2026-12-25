@@ -1,6 +1,7 @@
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, UNIX_EPOCH};
 
 use anvilzip_types::{Result, SafeRelativePath};
 use tracing::warn;
@@ -18,12 +19,43 @@ pub(crate) enum GuardedWriter {
     Sink(io::Sink),
 }
 
+pub(crate) fn apply_modified_time(file: &File, modified_unix_secs: Option<i64>) {
+    let Some(secs) = modified_unix_secs else {
+        return;
+    };
+    let ts = if secs >= 0 {
+        UNIX_EPOCH.checked_add(Duration::from_secs(secs.cast_unsigned()))
+    } else {
+        UNIX_EPOCH.checked_sub(Duration::from_secs(secs.unsigned_abs()))
+    };
+    let Some(ts) = ts else {
+        warn!(
+            modified_unix_secs = secs,
+            "entry modification timestamp outside SystemTime range"
+        );
+        return;
+    };
+    if let Err(err) = file.set_modified(ts) {
+        warn!(
+            modified_unix_secs = secs,
+            error = %err,
+            "failed to apply entry modification timestamp"
+        );
+    }
+}
+
 impl GuardedWriter {
     pub(crate) fn buffered_file(file: File, expected_size: u64) -> Self {
         let capacity = usize::try_from(expected_size)
             .unwrap_or(MAX_WRITE_BUF_BYTES)
             .clamp(MIN_WRITE_BUF_BYTES, MAX_WRITE_BUF_BYTES);
         Self::File(BufWriter::with_capacity(capacity, file))
+    }
+
+    pub(crate) fn apply_mtime(&self, secs: Option<i64>) {
+        if let Self::File(buf_writer) = self {
+            apply_modified_time(buf_writer.get_ref(), secs);
+        }
     }
 }
 
@@ -49,6 +81,7 @@ pub struct GuardedFile<'a> {
     pub(super) ctx: &'a mut GuardContext,
     pub(super) entry_path: SafeRelativePath,
     pub(super) dest_path: PathBuf,
+    pub(super) modified_unix_secs: Option<i64>,
     pub(super) writer: Option<QuotaWriter<GuardedWriter>>,
     pub(super) last_reported_bytes: u64,
     pub(super) skipped: bool,
@@ -61,8 +94,9 @@ impl GuardedFile<'_> {
         &self.dest_path
     }
 
-    /// Flushes the file, closes the handle, records bytes written against the session
-    /// quota, and propagates Mark-of-the-Web metadata if present.
+    /// Flushes the file, restores its modification timestamp on the open handle,
+    /// closes the handle, records bytes written against the session quota, and
+    /// propagates Mark-of-the-Web metadata if present.
     ///
     /// # Errors
     ///
@@ -70,27 +104,34 @@ impl GuardedFile<'_> {
     /// [`anvilzip_types::AnvilZipError::MotwPropagationFailed`], or
     /// [`anvilzip_types::AnvilZipError::Io`].
     pub fn finish(mut self) -> Result<u64> {
-        let mut writer = self.writer.take();
-        let written = if let Some(w) = writer.as_mut() {
-            w.flush().map_err(extract_anvilzip_error)?;
-            w.bytes_written()
-        } else {
-            0
+        let (written, raw_writer) = match self.writer.take() {
+            Some(mut w) => {
+                w.flush().map_err(extract_anvilzip_error)?;
+                let written = w.bytes_written();
+                (written, Some(w.into_inner()))
+            }
+            None => (0, None),
         };
 
         self.ctx.total_bytes_processed = self.ctx.total_bytes_processed.saturating_add(written);
         if self.skipped {
-            drop(writer);
+            drop(raw_writer);
             self.committed = true;
             return Ok(0);
+        }
+
+        if let Some(ref rw) = raw_writer {
+            rw.apply_mtime(self.modified_unix_secs);
         }
 
         if self.ctx.policy.propagate_motw
             && let Some(motw) = self.ctx.source_motw.clone()
         {
-            apply_motw_before_close(&self.dest_path, &motw, &self.entry_path, || drop(writer))?;
+            apply_motw_before_close(&self.dest_path, &motw, &self.entry_path, || {
+                drop(raw_writer);
+            })?;
         } else {
-            drop(writer);
+            drop(raw_writer);
         }
 
         self.ctx.total_bytes_written = self.ctx.total_bytes_written.saturating_add(written);
