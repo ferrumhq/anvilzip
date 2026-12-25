@@ -1125,3 +1125,96 @@ fn parallel_zip_rejects_corrupt_crc_and_lying_uncompressed_size_without_oom() {
     );
     assert!(!dest_liar.join("liar.bin").exists());
 }
+
+#[test]
+fn coalesced_parallel_zip_extracts_many_small_files_zstd_extra_fallback_and_restores_mtime() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use anvilzip_formats::SharedOffsetFile;
+    use anvilzip_formats::zip::extract_shared_file;
+
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    let target_secs: u64 = 1_700_000_000;
+    let target_mtime = UNIX_EPOCH + Duration::from_secs(target_secs);
+
+    let mut expected = Vec::new();
+    for i in 0..96usize {
+        let rel = format!("d{}/s{}/file_{i:03}.txt", i % 8, (i / 8) % 4);
+        let full = src.join(&rel);
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        let data = if i % 3 == 0 {
+            pseudo_random(4096 + (i % 7) * 512)
+        } else {
+            format!("coalesced-zip-entry-{i:03} anvilzip-simd-deflate\n")
+                .repeat(48 + (i % 16))
+                .into_bytes()
+        };
+        fs::write(&full, &data).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&full)
+            .unwrap()
+            .set_modified(target_mtime)
+            .unwrap();
+        expected.push((rel, data));
+    }
+
+    for (label, opts) in [
+        ("compat", ZipPackOptions::compatible()),
+        ("zstd", ZipPackOptions::with_zstd()),
+    ] {
+        let archive = dir.path().join(format!("coalesced_{label}.zip"));
+        pack_directory(&src, &archive, &opts).unwrap();
+
+        let dest = dir.path().join(format!("out_{label}"));
+        let mut guard = GuardContext::new(&dest, ExtractionPolicy::default()).unwrap();
+        let shared = SharedOffsetFile::new(fs::File::open(&archive).unwrap(), 0).unwrap();
+        let report = extract_shared_file(shared, &mut guard).unwrap();
+        assert_eq!(report.files_extracted, expected.len() as u64);
+
+        for (rel, body) in &expected {
+            let extracted = dest.join(rel);
+            assert_eq!(fs::read(&extracted).unwrap(), *body);
+            let mtime = fs::metadata(&extracted)
+                .unwrap()
+                .modified()
+                .unwrap()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            assert!(
+                mtime.abs_diff(target_secs) <= 2,
+                "mtime mismatch for {rel} ({label}): got {mtime}, expected ~{target_secs}"
+            );
+        }
+    }
+
+    // Exercise coalesced batch fallback when an entry carries a >2 KiB local extra field.
+    let extra_zip = dir.path().join("big_extra.zip");
+    {
+        let mut zw = zip::ZipWriter::new(fs::File::create(&extra_zip).unwrap());
+        let mut opts = zip::write::FullFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        let big_extra = vec![0xAAu8; 2500];
+        opts.add_extra_field(0xBEEF, &big_extra, false).unwrap();
+        zw.start_file("a/first.txt", opts.clone()).unwrap();
+        zw.write_all(b"first-with-big-extra").unwrap();
+        zw.start_file("b/second.txt", opts).unwrap();
+        zw.write_all(b"second-with-big-extra").unwrap();
+        zw.finish().unwrap();
+    }
+    let dest_extra = dir.path().join("out_extra");
+    let mut guard_extra = GuardContext::new(&dest_extra, ExtractionPolicy::default()).unwrap();
+    let shared_extra = SharedOffsetFile::new(fs::File::open(&extra_zip).unwrap(), 0).unwrap();
+    let rep_extra = extract_shared_file(shared_extra, &mut guard_extra).unwrap();
+    assert_eq!(rep_extra.files_extracted, 2);
+    assert_eq!(
+        fs::read(dest_extra.join("a/first.txt")).unwrap(),
+        b"first-with-big-extra"
+    );
+    assert_eq!(
+        fs::read(dest_extra.join("b/second.txt")).unwrap(),
+        b"second-with-big-extra"
+    );
+}

@@ -367,3 +367,95 @@ fn propagates_windows_motw_for_tar_gz_and_tar_xz() {
     tar_xz::extract_file(&xz_path, &xz_dest, ExtractionPolicy::default()).unwrap();
     assert_eq!(read_motw(&xz_dest.join("setup.exe")).unwrap(), Some(tag));
 }
+
+#[test]
+fn pipelined_tar_restores_mtime_and_preserves_conflict_policy_on_duplicate_paths() {
+    use std::time::UNIX_EPOCH;
+
+    use anvilzip_guard::ConflictPolicy;
+
+    let target_mtime: u64 = 1_700_000_120;
+    let mut tar_buf = Vec::new();
+    {
+        let mut builder = tar::Builder::new(&mut tar_buf);
+        for i in 0..24usize {
+            let name = format!("dir{}/f_{i:02}.txt", i % 6);
+            let body = format!("pipelined-tar-entry-{i:02}");
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_size(body.len() as u64);
+            header.set_mode(0o644);
+            header.set_mtime(target_mtime);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, &name, Cursor::new(body.as_bytes()))
+                .unwrap();
+        }
+        for payload in [b"first-version".as_slice(), b"second-version".as_slice()] {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o644);
+            header.set_mtime(target_mtime);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "dup/item.txt", Cursor::new(payload))
+                .unwrap();
+        }
+        builder.finish().unwrap();
+    }
+
+    let gz_bytes = encode_gz(&tar_buf).unwrap();
+    let dir = TempDir::new().unwrap();
+
+    let mut fail_guard = GuardContext::new(
+        &dir.path().join("fail"),
+        ExtractionPolicy {
+            conflict_policy: ConflictPolicy::Fail,
+            ..ExtractionPolicy::default()
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        tar_gz::extract_reader(Cursor::new(&gz_bytes), &mut fail_guard),
+        Err(AnvilZipError::FileAlreadyExists { .. })
+    ));
+
+    let skip_dir = dir.path().join("skip");
+    let mut skip_guard = GuardContext::new(
+        &skip_dir,
+        ExtractionPolicy {
+            conflict_policy: ConflictPolicy::Skip,
+            ..ExtractionPolicy::default()
+        },
+    )
+    .unwrap();
+    tar_gz::extract_reader(Cursor::new(&gz_bytes), &mut skip_guard).unwrap();
+    assert_eq!(
+        fs::read(skip_dir.join("dup/item.txt")).unwrap(),
+        b"first-version"
+    );
+
+    let overwrite_dir = dir.path().join("overwrite");
+    let mut overwrite_guard = GuardContext::new(
+        &overwrite_dir,
+        ExtractionPolicy {
+            conflict_policy: ConflictPolicy::Overwrite,
+            ..ExtractionPolicy::default()
+        },
+    )
+    .unwrap();
+    tar_gz::extract_reader(Cursor::new(&gz_bytes), &mut overwrite_guard).unwrap();
+    assert_eq!(
+        fs::read(overwrite_dir.join("dup/item.txt")).unwrap(),
+        b"second-version"
+    );
+    let mtime = fs::metadata(overwrite_dir.join("dir0/f_00.txt"))
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert_eq!(mtime, target_mtime);
+}

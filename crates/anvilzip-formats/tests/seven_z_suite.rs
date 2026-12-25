@@ -682,3 +682,63 @@ fn parallel_encrypted_solid_blocks_use_distinct_aes_ivs_and_roundtrip() {
         assert_eq!(fs::read(dest.join(name)).unwrap(), *body);
     }
 }
+
+#[test]
+fn pipelined_7z_extracts_multi_dir_tree_and_restores_mtime() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    let target_secs: u64 = 1_700_000_200;
+    let target_mtime = UNIX_EPOCH + Duration::from_secs(target_secs);
+
+    let mut expected = Vec::new();
+    for i in 0..40usize {
+        let rel = format!("d{}/sub{}/entry_{i:02}.dat", i % 8, (i / 8) % 3);
+        let full = src.join(&rel);
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        let body = if i % 5 == 0 {
+            Vec::new()
+        } else if i % 2 == 0 {
+            format!("pipelined-7z-solid-{i:02}\n")
+                .repeat(128)
+                .into_bytes()
+        } else {
+            pseudo_random(8192)
+        };
+        fs::write(&full, &body).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&full)
+            .unwrap()
+            .set_modified(target_mtime)
+            .unwrap();
+        expected.push((rel, body));
+    }
+
+    let archive = dir.path().join("pipelined.7z");
+    let opts = SevenZPackOptions::default()
+        .with_solid_block_size(64 * 1024)
+        .with_compression_level(1);
+    pack_directory(&src, &archive, &opts).unwrap();
+
+    let dest = dir.path().join("out");
+    let report = extract_file(&archive, &dest, ExtractionPolicy::default()).unwrap();
+    assert_eq!(report.files_extracted, expected.len() as u64);
+
+    for (rel, body) in &expected {
+        let extracted = dest.join(rel);
+        assert_eq!(fs::read(&extracted).unwrap(), *body);
+        let mtime = fs::metadata(&extracted)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert!(
+            mtime.abs_diff(target_secs) <= 2,
+            "mtime mismatch for {rel}: got {mtime}, expected ~{target_secs}"
+        );
+    }
+}

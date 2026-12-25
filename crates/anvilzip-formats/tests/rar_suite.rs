@@ -191,3 +191,91 @@ fn rar_propagates_windows_motw() {
             .is_some_and(|t| t.as_str().contains("ZoneId=3"))
     );
 }
+
+#[test]
+fn pipelined_rar_extracts_multi_dir_restores_mtime_and_honors_conflict_policy() {
+    use std::time::UNIX_EPOCH;
+
+    use anvilzip_guard::ConflictPolicy;
+
+    let target_mtime: u32 = 1_700_000_000;
+    let mut builder = Rar5Builder::new();
+    let mut expected = Vec::new();
+    for i in 0..32usize {
+        let name = format!("g{}/s{}/file_{i:02}.txt", i % 8, (i / 8) % 2);
+        let body = format!("pipelined-rar-payload-{i:02}\n")
+            .repeat(64)
+            .into_bytes();
+        builder.add_file_with_mtime(&name, &body, Some(target_mtime));
+        expected.push((name, body));
+    }
+    let large_body = vec![0x5Au8; 2 * 1024 * 1024 + 4096];
+    builder.add_file_with_mtime("big/over_threshold.bin", &large_body, Some(target_mtime));
+    let bytes = builder.finish();
+
+    let dir = TempDir::new().unwrap();
+    let out = dir.path().join("out");
+    let mut guard = GuardContext::new(&out, ExtractionPolicy::default()).unwrap();
+    let report = rar::extract_reader(Cursor::new(bytes), &mut guard).unwrap();
+    assert_eq!(report.files_extracted, expected.len() as u64 + 1);
+    for (name, body) in &expected {
+        let p = out.join(name);
+        assert_eq!(fs::read(&p).unwrap(), *body);
+        let mtime = fs::metadata(&p)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert_eq!(mtime, u64::from(target_mtime));
+    }
+    assert_eq!(
+        fs::read(out.join("big/over_threshold.bin")).unwrap(),
+        large_body
+    );
+
+    // Duplicate path ordering across ConflictPolicy::Fail / Skip / Overwrite via flush_barrier.
+    let mut dup = Rar5Builder::new();
+    dup.add_file("a/keep.txt", b"ok");
+    dup.add_file("dup/same.txt", b"v1");
+    dup.add_file("dup/same.txt", b"v2");
+    let dup_bytes = dup.finish();
+
+    let mut fail_guard = GuardContext::new(
+        &dir.path().join("dup_fail"),
+        ExtractionPolicy {
+            conflict_policy: ConflictPolicy::Fail,
+            ..ExtractionPolicy::default()
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        rar::extract_reader(Cursor::new(dup_bytes.clone()), &mut fail_guard),
+        Err(AnvilZipError::FileAlreadyExists { .. })
+    ));
+
+    let skip_dir = dir.path().join("dup_skip");
+    let mut skip_guard = GuardContext::new(
+        &skip_dir,
+        ExtractionPolicy {
+            conflict_policy: ConflictPolicy::Skip,
+            ..ExtractionPolicy::default()
+        },
+    )
+    .unwrap();
+    rar::extract_reader(Cursor::new(dup_bytes.clone()), &mut skip_guard).unwrap();
+    assert_eq!(fs::read(skip_dir.join("dup/same.txt")).unwrap(), b"v1");
+
+    let ow_dir = dir.path().join("dup_ow");
+    let mut ow_guard = GuardContext::new(
+        &ow_dir,
+        ExtractionPolicy {
+            conflict_policy: ConflictPolicy::Overwrite,
+            ..ExtractionPolicy::default()
+        },
+    )
+    .unwrap();
+    rar::extract_reader(Cursor::new(dup_bytes), &mut ow_guard).unwrap();
+    assert_eq!(fs::read(ow_dir.join("dup/same.txt")).unwrap(), b"v2");
+}
