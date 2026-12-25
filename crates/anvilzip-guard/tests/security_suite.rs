@@ -477,3 +477,72 @@ fn guard_context_free_space_check_initial_and_periodic() {
     drop(file);
     assert!(!path.exists());
 }
+
+#[test]
+fn verified_dir_cache_allows_nested_trees_and_blocks_child_links() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("extract");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    let mut ctx = GuardContext::new(&root, ExtractionPolicy::default()).unwrap();
+
+    let dir_entry = EntryMetadata {
+        path: SafeRelativePath::parse("a/b/c").unwrap(),
+        kind: EntryKind::Directory,
+        uncompressed_size: 0,
+        compressed_size: 0,
+        method: CompressionMethod::Store,
+        modified_unix_secs: None,
+        unix_mode: None,
+        encrypted: false,
+    };
+    ctx.create_directory(&dir_entry).unwrap();
+
+    for i in 0..5 {
+        let entry = file_entry(&format!("a/b/c/file_{i}.txt"), 12, 12).unwrap();
+        let mut f = ctx.create_file(&entry).unwrap();
+        f.write_all(b"nested-bytes").unwrap();
+        assert_eq!(f.finish().unwrap(), 12);
+    }
+
+    // Plant a symlink/junction inside the already-cached parent `a/b`.
+    let planted_link = root.join("a").join("b").join("escape");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, &planted_link).unwrap();
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("cmd.exe")
+            .args(["/C", "mklink", "/J"])
+            .arg(&planted_link)
+            .arg(&outside)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed: {status}");
+    }
+
+    let evil_file = file_entry("a/b/escape/pwn.txt", 4, 4).unwrap();
+    assert!(matches!(
+        ctx.create_file(&evil_file),
+        Err(AnvilZipError::RootEscape { .. })
+    ));
+    assert!(!outside.join("pwn.txt").exists());
+
+    let evil_dir = EntryMetadata {
+        path: SafeRelativePath::parse("a/b/escape").unwrap(),
+        kind: EntryKind::Directory,
+        uncompressed_size: 0,
+        compressed_size: 0,
+        method: CompressionMethod::Store,
+        modified_unix_secs: None,
+        unix_mode: None,
+        encrypted: false,
+    };
+    assert!(matches!(
+        ctx.create_directory(&evil_dir),
+        Err(AnvilZipError::RootEscape { .. })
+    ));
+}
