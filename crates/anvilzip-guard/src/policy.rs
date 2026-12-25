@@ -4,7 +4,9 @@ use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use anvilzip_types::{AnvilZipError, EntryKind, EntryMetadata, QuotaKind, Result};
+use anvilzip_types::{
+    AnvilZipError, EntryKind, EntryMetadata, QuotaKind, Result, SafeRelativePath,
+};
 use serde::{Deserialize, Serialize};
 
 #[cfg(windows)]
@@ -19,14 +21,14 @@ use crate::quota::{QuotaConfig, QuotaWriter};
 mod guarded_file;
 
 pub use guarded_file::GuardedFile;
-use guarded_file::GuardedWriter;
+pub(crate) use guarded_file::{GuardedWriter, PROGRESS_WRITE_STRIDE_BYTES};
 
 const GIB: u64 = 1024 * 1024 * 1024;
 const MIB: u64 = 1024 * 1024;
 const GLOBAL_RATIO_MIN_BYTES: u64 = 16 * MIB;
 const MIN_ADAPTIVE_RESERVE_BYTES: u64 = 256 * MIB;
 const MAX_ADAPTIVE_RESERVE_BYTES: u64 = 4 * GIB;
-const DISK_SPACE_CHECK_STRIDE_BYTES: u64 = 16 * MIB;
+pub(crate) const DISK_SPACE_CHECK_STRIDE_BYTES: u64 = 16 * MIB;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ProgressSnapshot {
@@ -35,14 +37,14 @@ pub struct ProgressSnapshot {
     pub bytes_written: u64,
 }
 
-type ProgressCallback = Box<dyn FnMut(ProgressSnapshot) + Send + 'static>;
+pub(crate) type ProgressCallback = Box<dyn FnMut(ProgressSnapshot) + Send + 'static>;
 type FreeSpaceProbe = Box<dyn Fn() -> io::Result<u64> + Send + 'static>;
 
-struct FreeSpaceGuard {
-    min_free_bytes: u64,
-    probe: FreeSpaceProbe,
-    checked_initial: bool,
-    bytes_since_check: u64,
+pub(crate) struct FreeSpaceGuard {
+    pub(crate) min_free_bytes: u64,
+    pub(crate) probe: FreeSpaceProbe,
+    pub(crate) checked_initial: bool,
+    pub(crate) bytes_since_check: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,19 +144,19 @@ impl ExtractionPolicy {
 /// Stateful extraction guard enforcing entry policy, root containment, streaming quotas,
 /// and Mark-of-the-Web propagation across a single extraction session.
 pub struct GuardContext {
-    canonical_root: PathBuf,
-    verified_dirs: HashSet<PathBuf>,
-    canonicalize_restricted: bool,
-    pub(super) policy: ExtractionPolicy,
-    entries_seen: u64,
-    pub(super) files_extracted: u64,
-    dirs_created: u64,
-    pub(super) total_bytes_written: u64,
-    pub(super) total_bytes_processed: u64,
-    archive_bytes: Option<u64>,
-    pub(super) source_motw: Option<MotwTag>,
-    progress_cb: Option<ProgressCallback>,
-    free_space: Option<FreeSpaceGuard>,
+    pub(crate) canonical_root: PathBuf,
+    pub(crate) verified_dirs: HashSet<PathBuf>,
+    pub(crate) canonicalize_restricted: bool,
+    pub(crate) policy: ExtractionPolicy,
+    pub(crate) entries_seen: u64,
+    pub(crate) files_extracted: u64,
+    pub(crate) dirs_created: u64,
+    pub(crate) total_bytes_written: u64,
+    pub(crate) total_bytes_processed: u64,
+    pub(crate) archive_bytes: Option<u64>,
+    pub(crate) source_motw: Option<MotwTag>,
+    pub(crate) progress_cb: Option<ProgressCallback>,
+    pub(crate) free_space: Option<FreeSpaceGuard>,
 }
 
 impl fmt::Debug for GuardContext {
@@ -419,6 +421,58 @@ impl GuardContext {
 }
 
 impl GuardContext {
+    /// Pre-creates and verifies all unique parent directories required by `paths`
+    /// from shallowest to deepest, populating the verified directory cache so a
+    /// subsequent parallel extraction can validate parents lock-free.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AnvilZipError::RootEscape`] if any directory component is a symlink or
+    /// reparse point, or [`AnvilZipError::Io`] on filesystem errors.
+    pub fn precreate_parent_dirs<'a>(
+        &mut self,
+        paths: impl IntoIterator<Item = &'a SafeRelativePath>,
+    ) -> Result<()> {
+        let mut unique_parents: HashSet<&str> = HashSet::new();
+        for path in paths {
+            if let Some((parent, _)) = path.as_str().rsplit_once('/') {
+                unique_parents.insert(parent);
+            }
+        }
+        let mut sorted: Vec<&str> = unique_parents.into_iter().collect();
+        sorted.sort_unstable_by(|a, b| {
+            let depth_a = a.bytes().filter(|&c| c == b'/').count();
+            let depth_b = b.bytes().filter(|&c| c == b'/').count();
+            depth_a.cmp(&depth_b).then_with(|| a.cmp(b))
+        });
+
+        let mut current = PathBuf::new();
+        for parent in sorted {
+            current.clear();
+            current.push(&self.canonical_root);
+            for component in parent.split('/') {
+                current.push(component);
+                if self.verified_dirs.contains(&current) {
+                    continue;
+                }
+                match fs::create_dir(&current) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(err) => return Err(AnvilZipError::Io(err)),
+                }
+                let is_dir = ensure_contained_and_no_link(
+                    &current,
+                    &self.canonical_root,
+                    &mut self.canonicalize_restricted,
+                )?;
+                if is_dir {
+                    self.verified_dirs.insert(current.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Validates and creates a directory entry within the extraction root.
     ///
     /// # Errors

@@ -6,20 +6,20 @@ use anvilzip_types::{Result, SafeRelativePath};
 use tracing::warn;
 
 use super::GuardContext;
-use crate::motw::propagate_motw;
+use crate::motw::apply_motw_before_close;
 use crate::quota::{QuotaWriter, extract_anvilzip_error};
 
-const PROGRESS_WRITE_STRIDE_BYTES: u64 = 256 * 1024;
+pub(crate) const PROGRESS_WRITE_STRIDE_BYTES: u64 = 256 * 1024;
 const MIN_WRITE_BUF_BYTES: usize = 4 * 1024;
 const MAX_WRITE_BUF_BYTES: usize = 256 * 1024;
 
-pub(super) enum GuardedWriter {
+pub(crate) enum GuardedWriter {
     File(BufWriter<File>),
     Sink(io::Sink),
 }
 
 impl GuardedWriter {
-    pub(super) fn buffered_file(file: File, expected_size: u64) -> Self {
+    pub(crate) fn buffered_file(file: File, expected_size: u64) -> Self {
         let capacity = usize::try_from(expected_size)
             .unwrap_or(MAX_WRITE_BUF_BYTES)
             .clamp(MIN_WRITE_BUF_BYTES, MAX_WRITE_BUF_BYTES);
@@ -70,17 +70,17 @@ impl GuardedFile<'_> {
     /// [`anvilzip_types::AnvilZipError::MotwPropagationFailed`], or
     /// [`anvilzip_types::AnvilZipError::Io`].
     pub fn finish(mut self) -> Result<u64> {
-        let written = if let Some(mut writer) = self.writer.take() {
-            writer.flush().map_err(extract_anvilzip_error)?;
-            let bytes = writer.bytes_written();
-            drop(writer);
-            bytes
+        let mut writer = self.writer.take();
+        let written = if let Some(w) = writer.as_mut() {
+            w.flush().map_err(extract_anvilzip_error)?;
+            w.bytes_written()
         } else {
             0
         };
 
         self.ctx.total_bytes_processed = self.ctx.total_bytes_processed.saturating_add(written);
         if self.skipped {
+            drop(writer);
             self.committed = true;
             return Ok(0);
         }
@@ -88,7 +88,9 @@ impl GuardedFile<'_> {
         if self.ctx.policy.propagate_motw
             && let Some(motw) = self.ctx.source_motw.clone()
         {
-            propagate_motw(&self.dest_path, &motw, &self.entry_path)?;
+            apply_motw_before_close(&self.dest_path, &motw, &self.entry_path, || drop(writer))?;
+        } else {
+            drop(writer);
         }
 
         self.ctx.total_bytes_written = self.ctx.total_bytes_written.saturating_add(written);

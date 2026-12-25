@@ -1,9 +1,20 @@
+#[cfg(windows)]
+use std::fs::OpenOptions;
+#[cfg(windows)]
+use std::io::Write;
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
 
 #[cfg(windows)]
 use anvilzip_types::AnvilZipError;
 use anvilzip_types::{Result, SafeRelativePath};
 use tracing::warn;
+
+#[cfg(windows)]
+const FILE_WRITE_DATA: u32 = 0x0000_0002;
+#[cfg(windows)]
+const FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
 
 const DANGEROUS_EXTENSIONS: &[&str] = &[
     "7z", "bat", "cab", "chm", "cmd", "com", "cpl", "dll", "exe", "gz", "hta", "img", "inf", "iso",
@@ -98,7 +109,9 @@ pub fn read_motw(_path: &Path) -> Result<Option<MotwTag>> {
     Ok(None)
 }
 
-/// Writes `tag` into the target file's Windows `Zone.Identifier` Alternate Data Stream.
+/// Writes `tag` into the target file's Windows `Zone.Identifier` Alternate Data Stream
+/// using minimal `FILE_WRITE_DATA` access with full sharing so it can execute while the
+/// primary file handle is still open.
 ///
 /// # Errors
 ///
@@ -106,12 +119,22 @@ pub fn read_motw(_path: &Path) -> Result<Option<MotwTag>> {
 #[cfg(windows)]
 pub fn write_motw(target: &Path, tag: &MotwTag) -> Result<()> {
     let ads_path = zone_identifier_path(target);
-    std::fs::write(&ads_path, tag.as_str().as_bytes()).map_err(|source| {
-        AnvilZipError::MotwPropagationFailed {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .access_mode(FILE_WRITE_DATA)
+        .share_mode(FILE_SHARE_ALL)
+        .open(&ads_path)
+        .map_err(|source| AnvilZipError::MotwPropagationFailed {
             path: target.to_path_buf(),
             source,
-        }
-    })
+        })?;
+    file.write_all(tag.as_str().as_bytes())
+        .map_err(|source| AnvilZipError::MotwPropagationFailed {
+            path: target.to_path_buf(),
+            source,
+        })
 }
 
 /// No-op on non-Windows platforms.
@@ -134,43 +157,66 @@ pub fn write_motw(_target: &Path, _tag: &MotwTag) -> Result<()> {
 /// Returns [`AnvilZipError::MotwPropagationFailed`] if the stream cannot be written on an
 /// ADS-capable filesystem or for any dangerous extension on an unsupported filesystem.
 pub fn propagate_motw(target: &Path, tag: &MotwTag, entry_path: &SafeRelativePath) -> Result<()> {
-    propagate_motw_with(target, tag, entry_path, write_motw)
+    apply_motw_before_close_with(target, tag, entry_path, write_motw, || {})
 }
 
-fn propagate_motw_with<F>(
+/// Writes `Zone.Identifier` while the primary file handle is still open so Windows
+/// receives a single final cleanup event with MoTW already present. Always invokes
+/// `close_primary` before removing `target` on failure to avoid `ERROR_SHARING_VIOLATION`.
+pub(crate) fn apply_motw_before_close<F>(
     target: &Path,
     tag: &MotwTag,
     entry_path: &SafeRelativePath,
-    writer: F,
+    close_primary: F,
 ) -> Result<()>
 where
-    F: FnOnce(&Path, &MotwTag) -> Result<()>,
+    F: FnOnce(),
 {
-    if let Err(err) = writer(target, tag) {
-        let dangerous = is_dangerous_extension(entry_path);
-        let unsupported_fs = matches!(
-            &err,
-            anvilzip_types::AnvilZipError::MotwPropagationFailed { source, .. }
-                if is_unsupported_ads_fs_error(source)
-        );
-        if !dangerous && unsupported_fs {
-            warn!(
-                path = %target.display(),
-                error = %err,
-                "target filesystem does not support Zone.Identifier ADS for non-executable file"
-            );
-            return Ok(());
+    apply_motw_before_close_with(target, tag, entry_path, write_motw, close_primary)
+}
+
+fn apply_motw_before_close_with<W, F>(
+    target: &Path,
+    tag: &MotwTag,
+    entry_path: &SafeRelativePath,
+    writer: W,
+    close_primary: F,
+) -> Result<()>
+where
+    W: FnOnce(&Path, &MotwTag) -> Result<()>,
+    F: FnOnce(),
+{
+    match writer(target, tag) {
+        Ok(()) => {
+            close_primary();
+            Ok(())
         }
-        if dangerous && let Err(remove_err) = std::fs::remove_file(target) {
-            warn!(
-                path = %target.display(),
-                error = %remove_err,
-                "failed to remove file after MoTW propagation failure"
+        Err(err) => {
+            let dangerous = is_dangerous_extension(entry_path);
+            let unsupported_fs = matches!(
+                &err,
+                anvilzip_types::AnvilZipError::MotwPropagationFailed { source, .. }
+                    if is_unsupported_ads_fs_error(source)
             );
+            close_primary();
+            if !dangerous && unsupported_fs {
+                warn!(
+                    path = %target.display(),
+                    error = %err,
+                    "target filesystem does not support Zone.Identifier ADS for non-executable file"
+                );
+                return Ok(());
+            }
+            if dangerous && let Err(remove_err) = std::fs::remove_file(target) {
+                warn!(
+                    path = %target.display(),
+                    error = %remove_err,
+                    "failed to remove file after MoTW propagation failure"
+                );
+            }
+            Err(err)
         }
-        return Err(err);
     }
-    Ok(())
 }
 
 #[cfg(all(test, windows))]
@@ -185,28 +231,89 @@ mod tests {
         let safe_file = dir.path().join("readme.txt");
         std::fs::write(&safe_file, b"hello").expect("write safe");
         let safe_rel = SafeRelativePath::parse("readme.txt").expect("rel");
-        let res = propagate_motw_with(&safe_file, &tag, &safe_rel, |p, _| {
-            Err(AnvilZipError::MotwPropagationFailed {
-                path: p.to_path_buf(),
-                source: std::io::Error::from_raw_os_error(50),
-            })
-        });
+        let res = apply_motw_before_close_with(
+            &safe_file,
+            &tag,
+            &safe_rel,
+            |p, _| {
+                Err(AnvilZipError::MotwPropagationFailed {
+                    path: p.to_path_buf(),
+                    source: std::io::Error::from_raw_os_error(50),
+                })
+            },
+            || {},
+        );
         assert!(res.is_ok(), "non-executable on FAT32/exFAT should succeed");
         assert!(safe_file.exists());
 
         let exe_file = dir.path().join("setup.exe");
         std::fs::write(&exe_file, b"MZ").expect("write exe");
         let exe_rel = SafeRelativePath::parse("setup.exe").expect("rel");
-        let err = propagate_motw_with(&exe_file, &tag, &exe_rel, |p, _| {
-            Err(AnvilZipError::MotwPropagationFailed {
-                path: p.to_path_buf(),
-                source: std::io::Error::from_raw_os_error(50),
-            })
-        });
+        let err = apply_motw_before_close_with(
+            &exe_file,
+            &tag,
+            &exe_rel,
+            |p, _| {
+                Err(AnvilZipError::MotwPropagationFailed {
+                    path: p.to_path_buf(),
+                    source: std::io::Error::from_raw_os_error(50),
+                })
+            },
+            || {},
+        );
         assert!(matches!(
             err,
             Err(AnvilZipError::MotwPropagationFailed { .. })
         ));
         assert!(!exe_file.exists(), "dangerous file must be removed");
+    }
+
+    #[test]
+    fn apply_motw_before_close_succeeds_while_primary_open_and_closes_before_remove_on_error() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let tag = MotwTag::internet();
+
+        let ok_path = dir.path().join("ok.exe");
+        let mut ok_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&ok_path)
+            .expect("open ok");
+        ok_file.write_all(b"MZ\x90\x00").expect("write ok");
+        ok_file.flush().expect("flush ok");
+        let ok_rel = SafeRelativePath::parse("ok.exe").expect("rel");
+        apply_motw_before_close(&ok_path, &tag, &ok_rel, || drop(ok_file))
+            .expect("write_motw while primary handle is open");
+        assert_eq!(read_motw(&ok_path).expect("read motw"), Some(tag.clone()));
+
+        let fail_path = dir.path().join("blocked.exe");
+        let mut fail_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&fail_path)
+            .expect("open fail");
+        fail_file.write_all(b"MZ\x90\x00").expect("write fail");
+        fail_file.flush().expect("flush fail");
+        let fail_rel = SafeRelativePath::parse("blocked.exe").expect("rel");
+        let err = apply_motw_before_close_with(
+            &fail_path,
+            &tag,
+            &fail_rel,
+            |p, _| {
+                Err(AnvilZipError::MotwPropagationFailed {
+                    path: p.to_path_buf(),
+                    source: std::io::Error::from_raw_os_error(5),
+                })
+            },
+            || drop(fail_file),
+        );
+        assert!(matches!(
+            err,
+            Err(AnvilZipError::MotwPropagationFailed { .. })
+        ));
+        assert!(
+            !fail_path.exists(),
+            "primary handle must be closed before removing dangerous file"
+        );
     }
 }
