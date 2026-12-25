@@ -1,20 +1,18 @@
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "rar")]
 use anvilzip_formats::rar;
-use anvilzip_formats::{seven_z, tar_gz, tar_xz, tar_zst, zip};
+use anvilzip_formats::{OffsetReader, detect, pe, seven_z, tar_gz, tar_xz, tar_zst, zip};
 use anvilzip_guard::{ExtractionPolicy, GuardContext, MotwTag};
-#[cfg(not(feature = "rar"))]
-use anvilzip_types::AnvilZipError;
-use anvilzip_types::{ArchiveFormat, EntryMetadata, Result, SafeRelativePath};
+use anvilzip_types::{AnvilZipError, ArchiveFormat, EntryMetadata, Result, SafeRelativePath};
 
 use crate::ipc::{
     ExtractSummary, ExtractionPolicyDto, SandboxSelfTestReport, SandboxStatus, WorkerEnvelope,
-    WorkerRequest, WorkerResponse, read_frame, write_entries_chunks, write_frame,
+    WorkerRequest, WorkerResponse, read_frame, write_entries_chunks_with_format, write_frame,
 };
 use crate::platform::{apply_worker_sandbox, query_volume_space};
 
@@ -70,7 +68,9 @@ fn dispatch_request(
             );
             let mut writer = io::stdout().lock();
             match res {
-                Ok(entries) => write_entries_chunks(&mut writer, &entries),
+                Ok((resolved_format, entries)) => {
+                    write_entries_chunks_with_format(&mut writer, Some(resolved_format), &entries)
+                }
                 Err(err) => write_frame(&mut writer, &WorkerResponse::from_error(&err)),
             }
         }
@@ -127,34 +127,60 @@ fn open_archive_file(archive_path: &Path, inherited_handles: &[(PathBuf, u64)]) 
     Ok(File::open(archive_path)?)
 }
 
+fn resolve_container(
+    file: &mut File,
+    format_hint: Option<ArchiveFormat>,
+) -> Result<detect::DetectedContainer> {
+    match format_hint {
+        None => detect::probe_reader(file),
+        Some(hint) => match detect::probe_reader(file) {
+            Ok(detected) if detected.format == hint => Ok(detected),
+            Ok(_) | Err(AnvilZipError::UnsupportedFormat(_)) => {
+                file.seek(SeekFrom::Start(0))?;
+                Ok(detect::DetectedContainer {
+                    format: hint,
+                    offset: 0,
+                })
+            }
+            Err(err) => Err(err),
+        },
+    }
+}
+
 fn handle_list(
     archive_path: &Path,
     inherited_handles: &[(PathBuf, u64)],
-    format: ArchiveFormat,
+    format: Option<ArchiveFormat>,
     password: Option<&str>,
-) -> Result<Vec<EntryMetadata>> {
-    let file = open_archive_file(archive_path, inherited_handles)?;
-    let reader = io::BufReader::with_capacity(LIST_BUF_CAPACITY, file);
-    match format {
-        ArchiveFormat::Zip => zip::list_reader(reader),
-        ArchiveFormat::SevenZ => seven_z::list_reader_with_password(reader, password),
-        ArchiveFormat::TarZst => tar_zst::list_reader(reader),
-        ArchiveFormat::TarGz => tar_gz::list_reader(reader),
-        ArchiveFormat::TarXz => tar_xz::list_reader(reader),
+) -> Result<(ArchiveFormat, Vec<EntryMetadata>)> {
+    let mut file = open_archive_file(archive_path, inherited_handles)?;
+    let detected = resolve_container(&mut file, format)?;
+    let offset_reader = OffsetReader::new(file, detected.offset)?;
+    let reader = io::BufReader::with_capacity(LIST_BUF_CAPACITY, offset_reader);
+    let entries = match detected.format {
+        ArchiveFormat::Zip => zip::list_reader(reader)?,
+        ArchiveFormat::SevenZ => seven_z::list_reader_with_password(reader, password)?,
+        ArchiveFormat::TarZst => tar_zst::list_reader(reader)?,
+        ArchiveFormat::TarGz => tar_gz::list_reader(reader)?,
+        ArchiveFormat::TarXz => tar_xz::list_reader(reader)?,
+        ArchiveFormat::Pe => pe::list_reader(reader)?,
         #[cfg(feature = "rar")]
-        ArchiveFormat::Rar => rar::list_reader_with_password(reader, password),
+        ArchiveFormat::Rar => rar::list_reader_with_password(reader, password)?,
         #[cfg(not(feature = "rar"))]
-        ArchiveFormat::Rar => Err(AnvilZipError::UnsupportedFormat(
-            "RAR reader support requires the `rar` Cargo feature".to_owned(),
-        )),
-    }
+        ArchiveFormat::Rar => {
+            return Err(AnvilZipError::UnsupportedFormat(
+                "RAR reader support requires the `rar` Cargo feature".to_owned(),
+            ));
+        }
+    };
+    Ok((detected.format, entries))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn handle_extract(
     archive_path: &Path,
     inherited_handles: &[(PathBuf, u64)],
-    format: ArchiveFormat,
+    format: Option<ArchiveFormat>,
     dest_root: &Path,
     policy_dto: ExtractionPolicyDto,
     password: Option<&str>,
@@ -165,8 +191,10 @@ fn handle_extract(
 ) -> Result<ExtractSummary> {
     let policy = ExtractionPolicy::from(policy_dto);
     let motw = source_motw_raw.and_then(MotwTag::from_raw);
-    let file = open_archive_file(archive_path, inherited_handles)?;
-    let archive_bytes = file.metadata()?.len();
+    let mut file = open_archive_file(archive_path, inherited_handles)?;
+    let detected = resolve_container(&mut file, format)?;
+    let stream = OffsetReader::new(file, detected.offset)?;
+    let archive_bytes = stream.logical_len();
     let mut guard = GuardContext::new(dest_root, policy)?
         .with_motw(motw)
         .with_archive_size(Some(archive_bytes));
@@ -199,16 +227,17 @@ fn handle_extract(
     }
 
     let report = if targets.is_empty() {
-        match format {
-            ArchiveFormat::Zip => zip::extract_reader_with_password(file, password, &mut guard)?,
+        match detected.format {
+            ArchiveFormat::Zip => zip::extract_reader_with_password(stream, password, &mut guard)?,
             ArchiveFormat::SevenZ => {
-                seven_z::extract_reader_with_password(file, password, &mut guard)?
+                seven_z::extract_reader_with_password(stream, password, &mut guard)?
             }
-            ArchiveFormat::TarZst => tar_zst::extract_reader(file, &mut guard)?,
-            ArchiveFormat::TarGz => tar_gz::extract_reader(file, &mut guard)?,
-            ArchiveFormat::TarXz => tar_xz::extract_reader(file, &mut guard)?,
+            ArchiveFormat::TarZst => tar_zst::extract_reader(stream, &mut guard)?,
+            ArchiveFormat::TarGz => tar_gz::extract_reader(stream, &mut guard)?,
+            ArchiveFormat::TarXz => tar_xz::extract_reader(stream, &mut guard)?,
+            ArchiveFormat::Pe => pe::extract_reader(stream, &mut guard)?,
             #[cfg(feature = "rar")]
-            ArchiveFormat::Rar => rar::extract_reader_with_password(file, password, &mut guard)?,
+            ArchiveFormat::Rar => rar::extract_reader_with_password(stream, password, &mut guard)?,
             #[cfg(not(feature = "rar"))]
             ArchiveFormat::Rar => {
                 return Err(AnvilZipError::UnsupportedFormat(
@@ -217,19 +246,22 @@ fn handle_extract(
             }
         }
     } else {
-        match format {
+        match detected.format {
             ArchiveFormat::Zip => {
-                zip::extract_many_from_reader_with_password(file, password, targets, &mut guard)?
+                zip::extract_many_from_reader_with_password(stream, password, targets, &mut guard)?
             }
             ArchiveFormat::SevenZ => seven_z::extract_many_from_reader_with_password(
-                file, password, targets, &mut guard,
+                stream, password, targets, &mut guard,
             )?,
-            ArchiveFormat::TarZst => tar_zst::extract_many_from_reader(file, targets, &mut guard)?,
-            ArchiveFormat::TarGz => tar_gz::extract_many_from_reader(file, targets, &mut guard)?,
-            ArchiveFormat::TarXz => tar_xz::extract_many_from_reader(file, targets, &mut guard)?,
+            ArchiveFormat::TarZst => {
+                tar_zst::extract_many_from_reader(stream, targets, &mut guard)?
+            }
+            ArchiveFormat::TarGz => tar_gz::extract_many_from_reader(stream, targets, &mut guard)?,
+            ArchiveFormat::TarXz => tar_xz::extract_many_from_reader(stream, targets, &mut guard)?,
+            ArchiveFormat::Pe => pe::extract_many_reader(stream, targets, &mut guard)?,
             #[cfg(feature = "rar")]
             ArchiveFormat::Rar => {
-                rar::extract_many_from_reader_with_password(file, password, targets, &mut guard)?
+                rar::extract_many_from_reader_with_password(stream, password, targets, &mut guard)?
             }
             #[cfg(not(feature = "rar"))]
             ArchiveFormat::Rar => {

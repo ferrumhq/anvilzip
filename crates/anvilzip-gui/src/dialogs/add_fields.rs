@@ -268,14 +268,7 @@ pub(super) fn swap_archive_extension(raw: &str, next: ArchiveFormat) -> String {
 }
 
 const fn format_extension(format: ArchiveFormat) -> &'static str {
-    match format {
-        ArchiveFormat::Zip => "zip",
-        ArchiveFormat::SevenZ => "7z",
-        ArchiveFormat::TarZst => "tar.zst",
-        ArchiveFormat::TarGz => "tar.gz",
-        ArchiveFormat::TarXz => "tar.xz",
-        ArchiveFormat::Rar => "rar",
-    }
+    format.extension()
 }
 
 #[cfg(test)]

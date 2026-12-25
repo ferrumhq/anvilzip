@@ -1,6 +1,6 @@
 use std::io;
 
-use anvilzip_types::{AnvilZipError, EntryMetadata, Result};
+use anvilzip_types::{AnvilZipError, ArchiveFormat, EntryMetadata, Result};
 use tracing::warn;
 
 use crate::cancel::cancelled_error;
@@ -19,14 +19,28 @@ pub(crate) enum WorkerOutcome<T> {
 pub(crate) fn read_list_stream<R: io::Read>(
     mut reader: R,
     max_entries: usize,
-) -> Result<WorkerOutcome<Vec<EntryMetadata>>> {
+) -> Result<WorkerOutcome<(Option<ArchiveFormat>, Vec<EntryMetadata>)>> {
+    let mut resolved_format: Option<ArchiveFormat> = None;
     let mut entries = Vec::new();
     loop {
         match read_frame::<_, WorkerResponse>(&mut reader)? {
             WorkerResponse::EntriesChunk {
+                format,
                 entries: chunk,
                 done,
             } => {
+                if let Some(fmt) = format {
+                    if let Some(prev) = resolved_format
+                        && prev != fmt
+                    {
+                        return Ok(WorkerOutcome::ProtocolError(
+                            AnvilZipError::CorruptArchive {
+                                context: "sandbox worker reported conflicting archive formats across list chunks".to_owned(),
+                            },
+                        ));
+                    }
+                    resolved_format = Some(fmt);
+                }
                 if chunk.is_empty() && !done {
                     return Ok(WorkerOutcome::ProtocolError(
                         AnvilZipError::CorruptArchive {
@@ -46,7 +60,7 @@ pub(crate) fn read_list_stream<R: io::Read>(
                 }
                 entries.extend(chunk);
                 if done {
-                    return Ok(WorkerOutcome::Ok(entries));
+                    return Ok(WorkerOutcome::Ok((resolved_format, entries)));
                 }
             }
             WorkerResponse::Error { kind, message } => {
@@ -163,7 +177,8 @@ mod tests {
 
     use super::*;
     use crate::ipc::{
-        MAX_LIST_CHUNK_ENTRIES, write_entries_chunks, write_entries_chunks_with_limits, write_frame,
+        MAX_LIST_CHUNK_ENTRIES, write_entries_chunks, write_entries_chunks_with_format,
+        write_entries_chunks_with_limits, write_frame,
     };
 
     fn make_zip_entries(names: &[String]) -> Vec<EntryMetadata> {
@@ -180,25 +195,28 @@ mod tests {
         zip::list_reader(cursor).expect("list in-memory zip")
     }
 
-    fn decode_all_chunks(buf: &[u8]) -> Vec<(usize, bool, usize)> {
+    fn decode_all_chunks(buf: &[u8]) -> Vec<(Option<ArchiveFormat>, usize, bool, usize)> {
         let mut cursor = Cursor::new(buf);
         let mut stats = Vec::new();
         while usize::try_from(cursor.position()).expect("pos") < buf.len() {
             let start = usize::try_from(cursor.position()).expect("pos");
-            let WorkerResponse::EntriesChunk { entries, done } =
-                read_frame::<_, WorkerResponse>(&mut cursor).expect("decode chunk")
+            let WorkerResponse::EntriesChunk {
+                format,
+                entries,
+                done,
+            } = read_frame::<_, WorkerResponse>(&mut cursor).expect("decode chunk")
             else {
                 panic!("expected EntriesChunk");
             };
             let end = usize::try_from(cursor.position()).expect("pos");
-            stats.push((entries.len(), done, end - start - 4));
+            stats.push((format, entries.len(), done, end - start - 4));
         }
         stats
     }
 
-    fn read_ok(buf: &[u8], max_entries: usize) -> Vec<EntryMetadata> {
+    fn read_ok(buf: &[u8], max_entries: usize) -> (Option<ArchiveFormat>, Vec<EntryMetadata>) {
         match read_list_stream(Cursor::new(buf), max_entries).expect("read list stream") {
-            WorkerOutcome::Ok(entries) => entries,
+            WorkerOutcome::Ok(result) => result,
             _ => panic!("expected WorkerOutcome::Ok"),
         }
     }
@@ -209,22 +227,30 @@ mod tests {
         write_entries_chunks(&mut empty_buf, &[]).expect("write empty");
         let empty_stats = decode_all_chunks(&empty_buf);
         assert_eq!(empty_stats.len(), 1);
-        assert!(empty_stats[0].1);
-        assert_eq!(read_ok(&empty_buf, 10).len(), 0);
+        assert!(empty_stats[0].2);
+        let (empty_fmt, empty_entries) = read_ok(&empty_buf, 10);
+        assert_eq!(empty_fmt, None);
+        assert_eq!(empty_entries.len(), 0);
 
         let names: Vec<String> = (0..2_500).map(|i| format!("entry_{i:04}.txt")).collect();
         let mut large_buf = Vec::new();
-        write_entries_chunks(&mut large_buf, &make_zip_entries(&names)).expect("write large");
+        write_entries_chunks_with_format(
+            &mut large_buf,
+            Some(ArchiveFormat::Zip),
+            &make_zip_entries(&names),
+        )
+        .expect("write large");
         let stats = decode_all_chunks(&large_buf);
         assert_eq!(
-            stats.iter().map(|&(n, d, _)| (n, d)).collect::<Vec<_>>(),
+            stats.iter().map(|&(_, n, d, _)| (n, d)).collect::<Vec<_>>(),
             vec![
                 (MAX_LIST_CHUNK_ENTRIES, false),
                 (MAX_LIST_CHUNK_ENTRIES, false),
                 (2_500 - 2 * MAX_LIST_CHUNK_ENTRIES, true),
             ]
         );
-        let decoded = read_ok(&large_buf, 2_500);
+        let (decoded_fmt, decoded) = read_ok(&large_buf, 2_500);
+        assert_eq!(decoded_fmt, Some(ArchiveFormat::Zip));
         assert_eq!(decoded.len(), 2_500);
         assert_eq!(decoded[0].path.as_str(), "entry_0000.txt");
         assert_eq!(decoded[2_499].path.as_str(), "entry_2499.txt");
@@ -237,6 +263,7 @@ mod tests {
         let mut long_buf = Vec::new();
         write_entries_chunks_with_limits(
             &mut long_buf,
+            Some(ArchiveFormat::Pe),
             &make_zip_entries(&long_names),
             MAX_LIST_CHUNK_ENTRIES,
             target_bytes,
@@ -244,16 +271,18 @@ mod tests {
         .expect("write long paths");
         let long_stats = decode_all_chunks(&long_buf);
         assert!(long_stats.len() > 1);
-        assert!(long_stats.iter().all(|(_, _, b)| *b <= target_bytes));
-        assert!(long_stats.last().is_some_and(|(_, done, _)| *done));
-        assert_eq!(read_ok(&long_buf, 64).len(), 64);
+        assert!(long_stats.iter().all(|(_, _, _, b)| *b <= target_bytes));
+        assert!(long_stats.last().is_some_and(|(_, _, done, _)| *done));
+        let (long_fmt, long_entries) = read_ok(&long_buf, 64);
+        assert_eq!(long_fmt, Some(ArchiveFormat::Pe));
+        assert_eq!(long_entries.len(), 64);
     }
 
     #[test]
     fn broker_stream_rejects_excess_entries_empty_chunk_and_unsolicited_progress() {
         let names: Vec<String> = (0..12).map(|i| format!("f_{i:02}.txt")).collect();
         let mut buf = Vec::new();
-        write_entries_chunks_with_limits(&mut buf, &make_zip_entries(&names), 5, 64 * 1024)
+        write_entries_chunks_with_limits(&mut buf, None, &make_zip_entries(&names), 5, 64 * 1024)
             .expect("write chunks");
         assert!(matches!(
             read_list_stream(Cursor::new(buf), 8).expect("read stream"),
@@ -264,6 +293,7 @@ mod tests {
         write_frame(
             &mut bad_buf,
             &WorkerResponse::EntriesChunk {
+                format: None,
                 entries: Vec::new(),
                 done: false,
             },
@@ -271,6 +301,31 @@ mod tests {
         .expect("write bad chunk");
         assert!(matches!(
             read_list_stream(Cursor::new(bad_buf), 100).expect("read bad stream"),
+            WorkerOutcome::ProtocolError(AnvilZipError::CorruptArchive { .. })
+        ));
+
+        let mut conflict_buf = Vec::new();
+        let sample = make_zip_entries(&["a.txt".to_owned()]);
+        write_frame(
+            &mut conflict_buf,
+            &WorkerResponse::EntriesChunk {
+                format: Some(ArchiveFormat::Zip),
+                entries: sample.clone(),
+                done: false,
+            },
+        )
+        .expect("write first chunk");
+        write_frame(
+            &mut conflict_buf,
+            &WorkerResponse::EntriesChunk {
+                format: Some(ArchiveFormat::Pe),
+                entries: sample,
+                done: true,
+            },
+        )
+        .expect("write conflicting chunk");
+        assert!(matches!(
+            read_list_stream(Cursor::new(conflict_buf), 100).expect("read conflicting stream"),
             WorkerOutcome::ProtocolError(AnvilZipError::CorruptArchive { .. })
         ));
 
