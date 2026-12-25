@@ -1,4 +1,5 @@
 mod extract;
+mod extract_parallel;
 mod pack;
 
 use std::fs::File;
@@ -17,6 +18,10 @@ pub use extract::{
     extract_one_from_file_with_password, extract_one_from_reader,
     extract_one_from_reader_with_password, extract_reader, extract_reader_with_password, list_file,
     list_file_with_password, list_reader, list_reader_with_password,
+};
+pub use extract_parallel::{
+    extract_many_from_shared_file, extract_many_from_shared_file_with_password,
+    extract_shared_file, extract_shared_file_with_password,
 };
 pub use pack::{
     DEFAULT_SOLID_BLOCK_SIZE, SevenZPackOptions, pack_directory, pack_entries_to_writer,
@@ -106,17 +111,19 @@ pub(super) fn map_encrypted_decode_error(
                 && (matches!(
                     io_err.kind(),
                     io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
-                ) || io_err
-                    .get_ref()
-                    .and_then(|e| e.downcast_ref::<SevenZError>())
-                    .is_some_and(|e| {
-                        matches!(
-                            e,
-                            SevenZError::ChecksumVerificationFailed
-                                | SevenZError::MaybeBadPassword(_)
-                                | SevenZError::PasswordRequired
-                        )
-                    })) =>
+                ) || (io_err.kind() == io::ErrorKind::InvalidInput
+                    && io_err.raw_os_error().is_none())
+                    || io_err
+                        .get_ref()
+                        .and_then(|e| e.downcast_ref::<SevenZError>())
+                        .is_some_and(|e| {
+                            matches!(
+                                e,
+                                SevenZError::ChecksumVerificationFailed
+                                    | SevenZError::MaybeBadPassword(_)
+                                    | SevenZError::PasswordRequired
+                            )
+                        })) =>
         {
             AnvilZipError::InvalidPassword
         }
