@@ -17,6 +17,57 @@ pub use format::{
     sort_rows, type_label_for,
 };
 
+#[cfg_attr(not(windows), allow(dead_code))]
+const WINDOWS_SHORT_PATH_LIMIT: usize = 248;
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn strip_windows_verbatim_str(raw: &str, max_utf16_len: Option<usize>) -> Option<String> {
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        let cleaned = format!(r"\\{unc}");
+        if max_utf16_len.is_none_or(|limit| cleaned.encode_utf16().count() < limit) {
+            return Some(cleaned);
+        }
+        return None;
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && max_utf16_len.is_none_or(|limit| rest.encode_utf16().count() < limit)
+        {
+            return Some(rest.to_owned());
+        }
+    }
+    None
+}
+
+/// Strips the Windows `\\?\` / `\\?\UNC\` verbatim prefix when the resulting path stays
+/// safely below `MAX_PATH` (`< 248` UTF-16 code units), preserving long-path support.
+#[must_use]
+pub fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(raw) = path.to_str()
+            && let Some(clean) = strip_windows_verbatim_str(raw, Some(WINDOWS_SHORT_PATH_LIMIT))
+        {
+            return PathBuf::from(clean);
+        }
+    }
+    path
+}
+
+/// Formats `path` for user display, stripping any Windows `\\?\` or `\\?\UNC\` prefix.
+#[must_use]
+pub fn display_clean_path(path: &Path) -> String {
+    let rendered = path.display().to_string();
+    #[cfg(windows)]
+    if let Some(clean) = strip_windows_verbatim_str(&rendered, None) {
+        return clean;
+    }
+    rendered
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Location {
     LocalDir(PathBuf),
@@ -36,21 +87,18 @@ impl Location {
     #[must_use]
     pub fn display_path(&self) -> String {
         match self {
-            Self::LocalDir(path) => path.display().to_string(),
+            Self::LocalDir(path) => display_clean_path(path),
             Self::Archive {
                 archive_path,
                 inner_dir,
                 ..
             } => {
+                let base = display_clean_path(archive_path);
                 if inner_dir.is_empty() {
-                    archive_path.display().to_string()
+                    base
                 } else {
                     let sep = std::path::MAIN_SEPARATOR;
-                    format!(
-                        "{}{sep}{}",
-                        archive_path.display(),
-                        inner_dir.join(&sep.to_string())
-                    )
+                    format!("{base}{sep}{}", inner_dir.join(&sep.to_string()))
                 }
             }
         }

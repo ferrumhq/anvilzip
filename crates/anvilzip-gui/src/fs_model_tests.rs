@@ -383,3 +383,59 @@ fn type_label_formats_pe_executable_distinctly() {
         "ZIP archive"
     );
 }
+
+#[test]
+fn verbatim_prefix_stripping_handles_drive_unc_and_long_paths() {
+    assert_eq!(
+        strip_windows_verbatim_str(r"\\?\C:\Users\Alice\bundle.zip", Some(248)).as_deref(),
+        Some(r"C:\Users\Alice\bundle.zip")
+    );
+    assert_eq!(
+        strip_windows_verbatim_str(r"\\?\UNC\fileserver\share\archive.7z", Some(248)).as_deref(),
+        Some(r"\\fileserver\share\archive.7z")
+    );
+    assert_eq!(
+        strip_windows_verbatim_str(r"\\?\Volume{1234}\file.bin", Some(248)),
+        None
+    );
+
+    let long_tail = "a".repeat(250);
+    let long_verbatim = format!(r"\\?\C:\{long_tail}");
+    assert_eq!(
+        strip_windows_verbatim_str(&long_verbatim, Some(248)),
+        None,
+        "paths >= 248 UTF-16 units must preserve verbatim prefix for Win32 long-path APIs"
+    );
+    assert_eq!(
+        strip_windows_verbatim_str(&long_verbatim, None).as_deref(),
+        Some(format!(r"C:\{long_tail}").as_str()),
+        "display helper always removes verbatim prefix"
+    );
+
+    #[cfg(windows)]
+    {
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\C:\Users\Alice\bundle.zip")),
+            PathBuf::from(r"C:\Users\Alice\bundle.zip")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\UNC\srv\share\doc.zip")),
+            PathBuf::from(r"\\srv\share\doc.zip")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(&long_verbatim)),
+            PathBuf::from(&long_verbatim)
+        );
+        assert_eq!(
+            display_clean_path(Path::new(&long_verbatim)),
+            format!(r"C:\{long_tail}")
+        );
+
+        let loc = Location::Archive {
+            archive_path: PathBuf::from(r"\\?\C:\Users\Alice\bundle.zip"),
+            format: ArchiveFormat::Zip,
+            inner_dir: vec!["src".to_owned(), "lib.rs".to_owned()],
+        };
+        assert_eq!(loc.display_path(), r"C:\Users\Alice\bundle.zip\src\lib.rs");
+    }
+}
