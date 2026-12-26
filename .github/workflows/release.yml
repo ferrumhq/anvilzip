@@ -70,23 +70,24 @@ jobs:
     name: Build Windows
     needs: verify
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     permissions:
+      actions: read
       contents: read
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build release binaries
-        run: cargo build --locked --release -p anvilzip-gui -p anvilzip-cli --features rar
-      - name: Smoke-test binaries and package Windows artifacts
+        shell: pwsh
+        run: |
+          $features = if ("${{ vars.ENABLE_RAR_FEATURE }}" -eq "false") { @() } else { @("--features", "rar") }
+          cargo build --locked --release -p anvilzip-gui -p anvilzip-cli @features
+      - name: Smoke-test Windows release binaries
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $version = "${{ github.ref_name }}".TrimStart("v")
-          $distDir = Join-Path "${{ github.workspace }}" "dist"
           $releaseDir = Join-Path "${{ github.workspace }}" "target\release"
-          New-Item -ItemType Directory -Force -Path $distDir | Out-Null
 
           $guiVersion = (& (Join-Path $releaseDir "anvilzip.exe") --version | Out-String).Trim()
           if ($LASTEXITCODE -ne 0 -or -not $guiVersion) { throw "anvilzip.exe --version failed (exit=$LASTEXITCODE)" }
@@ -101,6 +102,49 @@ jobs:
           if (-not $secReport.passed) {
             throw "Security self-test did not pass: $secJson"
           }
+      - name: Upload unsigned Windows binaries for SignPath
+        if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        id: upload-unsigned-binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-binaries-unsigned
+          retention-days: 1
+          path: |
+            target/release/anvilzip.exe
+            target/release/anvilzip-cli.exe
+      - name: Sign Windows binaries via SignPath
+        if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'anvilzip' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: binaries
+          github-artifact-id: ${{ steps.upload-unsigned-binaries.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-binaries
+      - name: Install signed Windows binaries
+        if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          foreach ($bin in @("anvilzip.exe", "anvilzip-cli.exe")) {
+            $signedPath = Join-Path "${{ github.workspace }}\signed-binaries" $bin
+            $sig = Get-AuthenticodeSignature -FilePath $signedPath
+            if ($sig.Status -ne "Valid") {
+              throw "Authenticode signature invalid for ${bin}: $($sig.Status) ($($sig.StatusMessage))"
+            }
+            Copy-Item -Force $signedPath (Join-Path "${{ github.workspace }}\target\release" $bin)
+          }
+      - name: Package Windows installer and portable binary
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = "${{ github.ref_name }}".TrimStart("v")
+          $distDir = Join-Path "${{ github.workspace }}" "dist"
+          $releaseDir = Join-Path "${{ github.workspace }}" "target\release"
+          New-Item -ItemType Directory -Force -Path $distDir | Out-Null
 
           $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
           if (-not $iscc) {
@@ -130,6 +174,41 @@ jobs:
               throw "Release artifact is empty: $artifact"
             }
           }
+      - name: Upload unsigned Windows installer for SignPath
+        if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        id: upload-unsigned-installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer-unsigned
+          retention-days: 1
+          path: dist/AnvilZip-Setup-x64.exe
+      - name: Sign Windows installer via SignPath
+        if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'anvilzip' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: installer
+          github-artifact-id: ${{ steps.upload-unsigned-installer.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-installer
+      - name: Install and verify signed Windows release artifacts
+        if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Copy-Item -Force "${{ github.workspace }}\signed-installer\AnvilZip-Setup-x64.exe" "${{ github.workspace }}\dist\AnvilZip-Setup-x64.exe"
+          foreach ($artifact in @(
+            "${{ github.workspace }}\dist\AnvilZip-Setup-x64.exe",
+            "${{ github.workspace }}\dist\AnvilZip-Portable-x64.exe"
+          )) {
+            $sig = Get-AuthenticodeSignature -FilePath $artifact
+            if ($sig.Status -ne "Valid") {
+              throw "Authenticode signature invalid for ${artifact}: $($sig.Status) ($($sig.StatusMessage))"
+            }
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: release-windows
@@ -155,7 +234,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build release binaries
-        run: cargo build --locked --release -p anvilzip-gui -p anvilzip-cli --features rar
+        run: |
+          features=(--features rar)
+          if [ "${{ vars.ENABLE_RAR_FEATURE }}" = "false" ]; then
+            features=()
+          fi
+          cargo build --locked --release -p anvilzip-gui -p anvilzip-cli "${features[@]}"
       - name: Smoke-test binaries and build Linux packages
         run: |
           version="${GITHUB_REF_NAME#v}"
@@ -182,6 +266,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: release-*
           path: dist
           merge-multiple: true
       - name: Generate SHA256SUMS.txt
