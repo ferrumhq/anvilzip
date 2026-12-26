@@ -24,6 +24,7 @@ pub enum GuiLaunchAction {
     ExtractToSubdir(Vec<PathBuf>),
     ExtractTo(PathBuf),
     AddInputs(Vec<PathBuf>),
+    QuickZip(Vec<PathBuf>),
     TestArchives(Vec<PathBuf>),
 }
 
@@ -86,6 +87,7 @@ fn parse_shell_flag(
         }
         "--extract-to" => parse_single_path_arg(flag, rest).map(GuiLaunchAction::ExtractTo),
         "--add" => parse_multi_path_args(flag, rest).map(GuiLaunchAction::AddInputs),
+        "--quick-zip" => parse_multi_path_args(flag, rest).map(GuiLaunchAction::QuickZip),
         "--test" => parse_multi_path_args(flag, rest).map(GuiLaunchAction::TestArchives),
         _ => return None,
     };
@@ -316,6 +318,13 @@ mod tests {
             ))))
         );
         assert_eq!(
+            parse_startup_mode(&os_args(&["anvilzip", "--quick-zip", "a.txt", "dir"])),
+            Ok(StartupMode::Gui(GuiLaunchAction::QuickZip(vec![
+                PathBuf::from("a.txt"),
+                PathBuf::from("dir"),
+            ])))
+        );
+        assert_eq!(
             parse_startup_mode(&os_args(&["anvilzip", "--test", "one.zip", "two.7z"])),
             Ok(StartupMode::Gui(GuiLaunchAction::TestArchives(vec![
                 PathBuf::from("one.zip"),
@@ -354,6 +363,7 @@ mod tests {
             os_args(&["anvilzip", "--extract-to"]),
             os_args(&["anvilzip", "--extract-to", "a.zip", "b.zip"]),
             os_args(&["anvilzip", "--add"]),
+            os_args(&["anvilzip", "--quick-zip"]),
             os_args(&["anvilzip", "--test"]),
             os_args(&["anvilzip", "--args-file"]),
             os_args(&["anvilzip", "--args-file", "one.bin", "two.bin"]),

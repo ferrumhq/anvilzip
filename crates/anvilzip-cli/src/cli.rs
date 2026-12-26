@@ -17,6 +17,7 @@ GUI & shell actions (unified `anvilzip` binary):
   anvilzip --extract-each <ARCHIVE>...      Alias for --extract-to-subdir
   anvilzip --extract-to <ARCHIVE>           Open the Extract dialog for a container
   anvilzip --add <PATH>...                  Open the Create Archive dialog for paths
+  anvilzip --quick-zip <PATH>...            Immediately create a .zip archive next to input paths
   anvilzip --test <ARCHIVE>...              Test archive integrity inside the OS sandbox
   anvilzip --args-file <FILE>               Load a shell action from a NUL-delimited args file";
 
