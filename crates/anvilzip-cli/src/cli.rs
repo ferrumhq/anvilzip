@@ -21,6 +21,7 @@ GUI & shell actions (unified `anvilzip` binary):
   anvilzip --test <ARCHIVE>...              Test archive integrity inside the OS sandbox
   anvilzip --args-file <FILE>               Load a shell action from a NUL-delimited args file
   anvilzip --setup-integration              Open Settings -> Integration to configure Explorer & shortcuts
+  anvilzip --apply-integration [OPTIONS]    Apply per-user Windows integration headlessly (--defaults or explicit flags)
   anvilzip --remove-integration             Remove per-user Windows associations, shortcuts, and PATH entry";
 
 #[derive(Debug, Parser)]

@@ -55,6 +55,7 @@ fn version_and_help_succeed_headless() {
         "--test",
         "--args-file",
         "--setup-integration",
+        "--apply-integration",
         "--remove-integration",
     ] {
         assert!(
@@ -193,6 +194,58 @@ fn unknown_and_malformed_flags_fail_without_launching_gui() {
     assert!(!disallowed_out.status.success());
     assert!(
         !disallowed.exists(),
+        "consumed args file with valid magic header should be unlinked"
+    );
+}
+
+#[test]
+fn apply_integration_validates_flags_without_touching_registry() {
+    for (args, expected_snippet) in [
+        (&["--apply-integration"][..], "--apply-integration"),
+        (
+            &["--apply-integration", "--defaults", "--desktop-shortcut"][..],
+            "--defaults",
+        ),
+        (
+            &["--apply-integration", "--formats", "unknown_fmt"][..],
+            "unknown_fmt",
+        ),
+        (
+            &["--apply-integration", "--context-menu", "bad_item"][..],
+            "bad_item",
+        ),
+        (&["--apply-integration", "--formats"][..], "--formats"),
+        (
+            &["--apply-integration", "--unknown-opt"][..],
+            "--unknown-opt",
+        ),
+    ] {
+        let out = anvilzip(args);
+        assert!(
+            !out.status.success(),
+            "expected `{args:?}` to fail without touching registry"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(expected_snippet),
+            "expected `{expected_snippet}` in stderr for `{args:?}`, got: {stderr}"
+        );
+    }
+
+    let dir = TempDir::new().unwrap();
+    let args_file = dir.path().join("disallowed_apply.args");
+    let mut payload = b"ANVILZIP-ARGS-V1\0".to_vec();
+    payload.extend_from_slice(b"--apply-integration\0--defaults\0");
+    fs::write(&args_file, payload).unwrap();
+    let out = anvilzip(&["--args-file", args_file.to_str().unwrap()]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("disallowed action"),
+        "expected disallowed action for --apply-integration in args-file, got: {stderr}"
+    );
+    assert!(
+        !args_file.exists(),
         "consumed args file with valid magic header should be unlinked"
     );
 }
