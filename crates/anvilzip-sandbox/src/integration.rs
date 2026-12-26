@@ -1,0 +1,549 @@
+use std::collections::BTreeSet;
+use std::io;
+use std::path::Path;
+
+use anvilzip_types::{AnvilZipError, Result};
+
+#[cfg(windows)]
+mod windows;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FormatAssocGroup {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub prog_id: &'static str,
+    pub description: &'static str,
+    pub extensions: &'static [&'static str],
+    pub default_selected: bool,
+}
+
+pub const FORMAT_ASSOC_GROUPS: &[FormatAssocGroup] = &[
+    FormatAssocGroup {
+        id: "zip",
+        label: ".zip",
+        prog_id: "AnvilZip.zip",
+        description: "AnvilZip ZIP Archive",
+        extensions: &[".zip", ".zipx"],
+        default_selected: true,
+    },
+    FormatAssocGroup {
+        id: "7z",
+        label: ".7z",
+        prog_id: "AnvilZip.7z",
+        description: "AnvilZip 7Z Archive",
+        extensions: &[".7z"],
+        default_selected: true,
+    },
+    FormatAssocGroup {
+        id: "rar",
+        label: ".rar",
+        prog_id: "AnvilZip.rar",
+        description: "AnvilZip RAR Archive",
+        extensions: &[".rar"],
+        default_selected: true,
+    },
+    FormatAssocGroup {
+        id: "tar_zst",
+        label: ".tar.zst / .tzst / .zst",
+        prog_id: "AnvilZip.tarzst",
+        description: "AnvilZip Zstandard Archive",
+        extensions: &[".tzst", ".zst"],
+        default_selected: true,
+    },
+    FormatAssocGroup {
+        id: "tar_gz",
+        label: ".tar.gz / .tgz / .gz",
+        prog_id: "AnvilZip.targz",
+        description: "AnvilZip Gzip Archive",
+        extensions: &[".tgz", ".gz"],
+        default_selected: true,
+    },
+    FormatAssocGroup {
+        id: "tar_xz",
+        label: ".tar.xz / .txz / .xz",
+        prog_id: "AnvilZip.tarxz",
+        description: "AnvilZip XZ Archive",
+        extensions: &[".txz", ".xz"],
+        default_selected: true,
+    },
+    FormatAssocGroup {
+        id: "tar_bz2",
+        label: ".tar.bz2 / .tbz2 / .bz2",
+        prog_id: "AnvilZip.tarbz2",
+        description: "AnvilZip BZip2 Archive",
+        extensions: &[".tbz2", ".tbz", ".bz2", ".tz2"],
+        default_selected: true,
+    },
+    FormatAssocGroup {
+        id: "tar",
+        label: ".tar",
+        prog_id: "AnvilZip.tar",
+        description: "AnvilZip TAR Archive",
+        extensions: &[".tar"],
+        default_selected: true,
+    },
+    FormatAssocGroup {
+        id: "containers",
+        label: ".jar / .apk / .whl / .cbz / ...",
+        prog_id: "AnvilZip.container",
+        description: "AnvilZip Container Archive",
+        extensions: &[
+            ".jar", ".war", ".ear", ".apk", ".aab", ".ipa", ".xpi", ".crx", ".whl", ".nupkg",
+            ".vsix", ".cbz", ".cb7", ".cbr", ".pk3", ".pk4", ".love",
+        ],
+        default_selected: false,
+    },
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextMenuItemSpec {
+    pub id: &'static str,
+    pub subkey: &'static str,
+    pub label: &'static str,
+    pub flag: &'static str,
+    pub for_files: bool,
+    pub for_dirs: bool,
+    pub default_enabled: bool,
+}
+
+pub const CONTEXT_MENU_ITEMS: &[ContextMenuItemSpec] = &[
+    ContextMenuItemSpec {
+        id: "open",
+        subkey: "01open",
+        label: "Open in AnvilZip",
+        flag: "--open",
+        for_files: true,
+        for_dirs: true,
+        default_enabled: true,
+    },
+    ContextMenuItemSpec {
+        id: "extract_here",
+        subkey: "02extracthere",
+        label: "Extract Here",
+        flag: "--extract-here",
+        for_files: true,
+        for_dirs: false,
+        default_enabled: true,
+    },
+    ContextMenuItemSpec {
+        id: "extract_to_subdir",
+        subkey: "03extractsubdir",
+        label: "Extract to subfolder",
+        flag: "--extract-to-subdir",
+        for_files: true,
+        for_dirs: false,
+        default_enabled: true,
+    },
+    ContextMenuItemSpec {
+        id: "extract_to",
+        subkey: "04extractto",
+        label: "Extract to...",
+        flag: "--extract-to",
+        for_files: true,
+        for_dirs: false,
+        default_enabled: true,
+    },
+    ContextMenuItemSpec {
+        id: "add",
+        subkey: "05add",
+        label: "Add to archive...",
+        flag: "--add",
+        for_files: true,
+        for_dirs: true,
+        default_enabled: true,
+    },
+    ContextMenuItemSpec {
+        id: "quick_zip",
+        subkey: "06quickzip",
+        label: "Quick ZIP archive",
+        flag: "--quick-zip",
+        for_files: true,
+        for_dirs: true,
+        default_enabled: true,
+    },
+    ContextMenuItemSpec {
+        id: "test",
+        subkey: "07test",
+        label: "Test archive",
+        flag: "--test",
+        for_files: true,
+        for_dirs: false,
+        default_enabled: false,
+    },
+];
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct IntegrationConfig {
+    pub associated_formats: BTreeSet<String>,
+    pub desktop_shortcut: bool,
+    pub start_menu_shortcut: bool,
+    pub add_to_path: bool,
+    pub context_menu_enabled: bool,
+    pub context_menu_items: BTreeSet<String>,
+}
+
+impl IntegrationConfig {
+    #[must_use]
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn recommended_defaults() -> Self {
+        Self {
+            associated_formats: FORMAT_ASSOC_GROUPS
+                .iter()
+                .filter(|g| g.default_selected)
+                .map(|g| g.id.to_owned())
+                .collect(),
+            desktop_shortcut: false,
+            start_menu_shortcut: true,
+            add_to_path: false,
+            context_menu_enabled: true,
+            context_menu_items: CONTEXT_MENU_ITEMS
+                .iter()
+                .filter(|item| item.default_enabled)
+                .map(|item| item.id.to_owned())
+                .collect(),
+        }
+    }
+
+    pub fn select_all_formats(&mut self) {
+        self.associated_formats = FORMAT_ASSOC_GROUPS
+            .iter()
+            .map(|g| g.id.to_owned())
+            .collect();
+    }
+
+    pub fn clear_all_formats(&mut self) {
+        self.associated_formats.clear();
+    }
+
+    #[must_use]
+    pub fn is_any_enabled(&self) -> bool {
+        !self.associated_formats.is_empty()
+            || self.desktop_shortcut
+            || self.start_menu_shortcut
+            || self.add_to_path
+            || (self.context_menu_enabled && !self.context_menu_items.is_empty())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IntegrationApplyReport {
+    pub associated_count: usize,
+    pub context_menu_count: usize,
+    pub path_changed: bool,
+}
+
+#[must_use]
+pub const fn integration_supported() -> bool {
+    cfg!(windows)
+}
+
+/// Queries the current per-user OS integration state for `exe_path`.
+///
+/// # Errors
+///
+/// Returns an error if `exe_path` is invalid or reading OS integration state fails.
+#[cfg_attr(not(windows), allow(unused_variables))]
+pub fn query_integration_state(exe_path: &Path) -> Result<IntegrationConfig> {
+    #[cfg(windows)]
+    {
+        windows::query_integration_state(exe_path)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(IntegrationConfig::empty())
+    }
+}
+
+/// Applies the desired per-user OS integration state for `exe_path`.
+///
+/// # Errors
+///
+/// Returns an error if `exe_path` fails validation, OS integration is unsupported on this platform,
+/// or updating registry keys / shortcuts / `PATH` fails.
+#[cfg_attr(not(windows), allow(unused_variables))]
+pub fn apply_integration(
+    exe_path: &Path,
+    config: &IntegrationConfig,
+) -> Result<IntegrationApplyReport> {
+    #[cfg(windows)]
+    {
+        windows::apply_integration(exe_path, config)
+    }
+    #[cfg(not(windows))]
+    {
+        Err(AnvilZipError::Io(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "per-user HKCU Windows integration is only supported on Windows",
+        )))
+    }
+}
+
+/// Removes all per-user AnvilZip file associations, shortcuts, context menu items, and `PATH` entries.
+///
+/// # Errors
+///
+/// Returns an error if `exe_path` fails validation, OS integration is unsupported on this platform,
+/// or cleanup fails.
+#[cfg_attr(not(windows), allow(unused_variables))]
+pub fn remove_all_integration(exe_path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        windows::remove_all_integration(exe_path)
+    }
+    #[cfg(not(windows))]
+    {
+        Err(AnvilZipError::Io(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "per-user HKCU Windows integration is only supported on Windows",
+        )))
+    }
+}
+
+/// Validates and normalizes `exe_path` before embedding it in Windows registry commands.
+///
+/// Strips `\\?\` / `\\?\UNC\` verbatim prefixes and rejects empty paths or command-injection
+/// characters (`"`, `\0`, `\r`, `\n`).
+///
+/// # Errors
+///
+/// Returns `AnvilZipError::Io(InvalidInput)` if the path is non-UTF-8, empty, or contains forbidden characters.
+pub fn validate_exe_path_for_registry(exe_path: &Path) -> Result<String> {
+    let raw = exe_path.to_str().ok_or_else(|| {
+        AnvilZipError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "executable path must be valid UTF-8",
+        ))
+    })?;
+    let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw.to_owned()
+    };
+    if stripped.trim().is_empty() {
+        return Err(AnvilZipError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "executable path must not be empty",
+        )));
+    }
+    if stripped
+        .bytes()
+        .any(|b| matches!(b, b'"' | 0 | b'\r' | b'\n'))
+    {
+        return Err(AnvilZipError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "executable path contains forbidden registry command characters",
+        )));
+    }
+    Ok(stripped)
+}
+
+#[must_use]
+pub fn normalize_path_segment(segment: &str) -> &str {
+    let mut s = segment.trim();
+    while s.len() > 1 && (s.ends_with('\\') || s.ends_with('/')) {
+        if s.len() == 3 && s.as_bytes()[1] == b':' && s.as_bytes()[0].is_ascii_alphabetic() {
+            break;
+        }
+        s = &s[..s.len() - 1];
+    }
+    s
+}
+
+#[must_use]
+pub fn path_contains_dir(path_value: &str, dir: &str) -> bool {
+    let norm = normalize_path_segment(dir);
+    if norm.is_empty() {
+        return false;
+    }
+    path_value
+        .split(';')
+        .any(|seg| normalize_path_segment(seg).eq_ignore_ascii_case(norm))
+}
+
+#[must_use]
+pub fn add_dir_to_path_value(path_value: &str, dir: &str) -> (String, bool) {
+    let norm = normalize_path_segment(dir);
+    if norm.is_empty() || path_contains_dir(path_value, norm) {
+        return (path_value.to_owned(), false);
+    }
+    if path_value.is_empty() {
+        (norm.to_owned(), true)
+    } else if path_value.ends_with(';') {
+        (format!("{path_value}{norm};"), true)
+    } else {
+        (format!("{path_value};{norm}"), true)
+    }
+}
+
+#[must_use]
+pub fn remove_dir_from_path_value(path_value: &str, dir: &str) -> (String, bool) {
+    let norm = normalize_path_segment(dir);
+    if norm.is_empty() {
+        return (path_value.to_owned(), false);
+    }
+    let has_trailing_sep = path_value.ends_with(';');
+    let body = path_value.strip_suffix(';').unwrap_or(path_value);
+    if body.is_empty() {
+        return (path_value.to_owned(), false);
+    }
+    let mut kept = Vec::new();
+    let mut changed = false;
+    for seg in body.split(';') {
+        if normalize_path_segment(seg).eq_ignore_ascii_case(norm) {
+            changed = true;
+        } else {
+            kept.push(seg);
+        }
+    }
+    if !changed {
+        return (path_value.to_owned(), false);
+    }
+    let mut updated = kept.join(";");
+    if has_trailing_sep && !updated.is_empty() {
+        updated.push(';');
+    }
+    (updated, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn static_tables_have_unique_ids_and_valid_defaults() {
+        let mut group_ids = HashSet::new();
+        let mut prog_ids = HashSet::new();
+        let mut exts = HashSet::new();
+        for g in FORMAT_ASSOC_GROUPS {
+            assert!(group_ids.insert(g.id), "duplicate group id {}", g.id);
+            assert!(
+                prog_ids.insert(g.prog_id),
+                "duplicate prog_id {}",
+                g.prog_id
+            );
+            assert!(!g.extensions.is_empty(), "empty extensions for {}", g.id);
+            for ext in g.extensions {
+                assert!(ext.starts_with('.'), "extension must start with dot: {ext}");
+                assert!(exts.insert(*ext), "duplicate extension {ext}");
+            }
+        }
+        assert_eq!(FORMAT_ASSOC_GROUPS.len(), 9);
+
+        let mut menu_ids = HashSet::new();
+        let mut subkeys = HashSet::new();
+        for item in CONTEXT_MENU_ITEMS {
+            assert!(menu_ids.insert(item.id), "duplicate menu id {}", item.id);
+            assert!(
+                subkeys.insert(item.subkey),
+                "duplicate subkey {}",
+                item.subkey
+            );
+            assert!(item.flag.starts_with("--"));
+            assert!(item.for_files || item.for_dirs);
+        }
+        assert_eq!(CONTEXT_MENU_ITEMS.len(), 7);
+    }
+
+    #[test]
+    fn config_helpers_work_as_expected() {
+        let empty = IntegrationConfig::empty();
+        assert!(!empty.is_any_enabled());
+
+        let mut cfg = IntegrationConfig::recommended_defaults();
+        assert!(cfg.is_any_enabled());
+        assert!(cfg.associated_formats.contains("zip"));
+        assert!(!cfg.associated_formats.contains("containers"));
+        assert!(cfg.context_menu_enabled);
+        assert!(cfg.context_menu_items.contains("open"));
+        assert!(!cfg.context_menu_items.contains("test"));
+
+        cfg.select_all_formats();
+        assert_eq!(cfg.associated_formats.len(), FORMAT_ASSOC_GROUPS.len());
+        cfg.clear_all_formats();
+        assert!(cfg.associated_formats.is_empty());
+    }
+
+    #[test]
+    fn validate_exe_path_strips_verbatim_and_rejects_injection_chars() {
+        assert_eq!(
+            validate_exe_path_for_registry(Path::new(
+                r"\\?\C:\Program Files\AnvilZip\anvilzip.exe"
+            ))
+            .expect("valid verbatim path"),
+            r"C:\Program Files\AnvilZip\anvilzip.exe"
+        );
+        assert_eq!(
+            validate_exe_path_for_registry(Path::new(r"\\?\UNC\server\share\anvilzip.exe"))
+                .expect("valid UNC verbatim path"),
+            r"\\server\share\anvilzip.exe"
+        );
+        for bad in [
+            "",
+            "   ",
+            r#"C:\evil" --flag\anvilzip.exe"#,
+            "C:\\bad\npath\\anvilzip.exe",
+            "C:\\bad\rpath\\anvilzip.exe",
+            "C:\\bad\0path\\anvilzip.exe",
+        ] {
+            assert!(
+                validate_exe_path_for_registry(Path::new(bad)).is_err(),
+                "expected `{bad:?}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn path_helpers_handle_case_trailing_semicolons_duplicates_and_last_segment() {
+        assert_eq!(normalize_path_segment(r" C:\AnvilZip\ "), r"C:\AnvilZip");
+        assert_eq!(normalize_path_segment(r"C:\"), r"C:\");
+        assert_eq!(normalize_path_segment(r"C:\\\"), r"C:\");
+
+        assert!(path_contains_dir(
+            r"C:\Windows;C:\AnvilZip\",
+            r"c:\anvilzip"
+        ));
+        assert!(!path_contains_dir(
+            r"C:\Windows;C:\AnvilZipExtra",
+            r"C:\AnvilZip"
+        ));
+        assert!(!path_contains_dir("", r"C:\AnvilZip"));
+
+        assert_eq!(
+            add_dir_to_path_value("", r"C:\AnvilZip\"),
+            (r"C:\AnvilZip".to_owned(), true)
+        );
+        assert_eq!(
+            add_dir_to_path_value(r"C:\Tools;", r"C:\AnvilZip"),
+            (r"C:\Tools;C:\AnvilZip;".to_owned(), true)
+        );
+        assert_eq!(
+            add_dir_to_path_value(r"C:\Tools;c:\anvilzip\", r"C:\AnvilZip"),
+            (r"C:\Tools;c:\anvilzip\".to_owned(), false)
+        );
+
+        assert_eq!(
+            remove_dir_from_path_value(r"C:\Tools;C:\AnvilZip;c:\anvilzip\;", r"C:\AnvilZip"),
+            (r"C:\Tools;".to_owned(), true)
+        );
+        assert_eq!(
+            remove_dir_from_path_value(r"C:\AnvilZip;", r"C:\AnvilZip"),
+            (String::new(), true)
+        );
+        assert_eq!(
+            remove_dir_from_path_value(r"C:\AnvilZip", r"C:\AnvilZip"),
+            (String::new(), true)
+        );
+        assert_eq!(
+            remove_dir_from_path_value(r"C:\Tools;C:\Other", r"C:\AnvilZip"),
+            (r"C:\Tools;C:\Other".to_owned(), false)
+        );
+    }
+}
