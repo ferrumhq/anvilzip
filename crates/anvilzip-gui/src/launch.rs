@@ -16,6 +16,7 @@ pub enum GuiLaunchAction {
     Default,
     OpenPath(PathBuf),
     ExtractHere(PathBuf),
+    ExtractToSubdir(PathBuf),
     ExtractTo(PathBuf),
     AddInputs(Vec<PathBuf>),
 }
@@ -46,6 +47,10 @@ pub fn parse_startup_mode(args: &[OsString]) -> std::result::Result<StartupMode,
             "--extract-here" => {
                 let path = parse_single_path_arg(flag, &args[2..])?;
                 return Ok(StartupMode::Gui(GuiLaunchAction::ExtractHere(path)));
+            }
+            "--extract-to-subdir" => {
+                let path = parse_single_path_arg(flag, &args[2..])?;
+                return Ok(StartupMode::Gui(GuiLaunchAction::ExtractToSubdir(path)));
             }
             "--extract-to" => {
                 let path = parse_single_path_arg(flag, &args[2..])?;
@@ -178,6 +183,12 @@ mod tests {
             )))
         );
         assert_eq!(
+            parse_startup_mode(&os_args(&["anvilzip", "--extract-to-subdir", "bundle.zip"])),
+            Ok(StartupMode::Gui(GuiLaunchAction::ExtractToSubdir(
+                PathBuf::from("bundle.zip")
+            )))
+        );
+        assert_eq!(
             parse_startup_mode(&os_args(&["anvilzip", "--extract-to", "bundle.tar.zst"])),
             Ok(StartupMode::Gui(GuiLaunchAction::ExtractTo(PathBuf::from(
                 "bundle.tar.zst"
@@ -211,6 +222,8 @@ mod tests {
             os_args(&["anvilzip", "--open", "a.zip", "b.zip"]),
             os_args(&["anvilzip", "--extract-here"]),
             os_args(&["anvilzip", "--extract-here", "a.zip", "b.zip"]),
+            os_args(&["anvilzip", "--extract-to-subdir"]),
+            os_args(&["anvilzip", "--extract-to-subdir", "a.zip", "b.zip"]),
             os_args(&["anvilzip", "--extract-to"]),
             os_args(&["anvilzip", "--extract-to", "a.zip", "b.zip"]),
             os_args(&["anvilzip", "--add"]),
