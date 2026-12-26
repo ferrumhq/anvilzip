@@ -287,9 +287,15 @@ pub enum WorkerResponse {
 impl WorkerResponse {
     #[must_use]
     pub fn from_error(err: &AnvilZipError) -> Self {
+        let message = match err {
+            AnvilZipError::UnsupportedFormat(reason) => reason.clone(),
+            AnvilZipError::CorruptArchive { context } => context.clone(),
+            AnvilZipError::Io(source) => source.to_string(),
+            _ => err.to_string(),
+        };
         Self::Error {
             kind: WorkerErrorKind::from_anvilzip_error(err),
-            message: err.to_string(),
+            message,
         }
     }
 
@@ -462,6 +468,55 @@ mod tests {
                 WorkerResponse::into_anvilzip_error(kind, message)
             }
             other => panic!("expected WorkerResponse::Error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn roundtrip_preserves_display_without_double_prefixes() {
+        let cases = [
+            AnvilZipError::InvalidPath(PathValidationError::ParentTraversal),
+            AnvilZipError::SymlinkBlocked {
+                path: "link".to_owned(),
+                target: "../outside".to_owned(),
+            },
+            AnvilZipError::HardlinkBlocked {
+                path: "hard".to_owned(),
+                target: "other".to_owned(),
+            },
+            AnvilZipError::QuotaExceeded {
+                kind: anvilzip_types::QuotaKind::TotalBytes,
+                limit: 1024,
+                observed: 2048,
+            },
+            AnvilZipError::RootEscape {
+                root: PathBuf::from("out"),
+                path: PathBuf::from("out/../evil"),
+            },
+            AnvilZipError::FileAlreadyExists {
+                path: PathBuf::from("report.txt"),
+            },
+            AnvilZipError::MotwPropagationFailed {
+                path: PathBuf::from("payload.exe"),
+                source: io::Error::new(io::ErrorKind::PermissionDenied, "ADS denied"),
+            },
+            AnvilZipError::UnsupportedFormat("unrecognized archive format for file.png".to_owned()),
+            AnvilZipError::CorruptArchive {
+                context: "unexpected EOF in central directory".to_owned(),
+            },
+            AnvilZipError::PasswordRequired,
+            AnvilZipError::InvalidPassword,
+            AnvilZipError::SandboxUnavailable {
+                reason: "AppContainer unavailable".to_owned(),
+            },
+            AnvilZipError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                "archive file not found",
+            )),
+        ];
+
+        for err in &cases {
+            let decoded = roundtrip_error(err);
+            assert_eq!(decoded.to_string(), err.to_string());
         }
     }
 
