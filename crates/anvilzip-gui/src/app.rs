@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
-use anvilzip_sandbox::SecureTempDir;
+use anvilzip_sandbox::{SecureTempDir, SystemVolume, list_system_volumes};
 use anvilzip_types::ArchiveFormat;
 use egui::Context;
 use zeroize::Zeroizing;
@@ -27,6 +27,7 @@ use crate::launch::GuiLaunchAction;
 use crate::settings::GuiSettings;
 use crate::system_icons::SystemIconCache;
 use crate::theme::{SystemThemeObserver, Theme};
+use crate::ui::places::{QuickPlace, collect_quick_places};
 use crate::ui::table::InlineRenameState;
 use crate::ui::table_marquee::TableMarqueeState;
 
@@ -46,6 +47,8 @@ pub struct AnvilZipApp {
     history: Vec<Location>,
     history_index: usize,
     local_rows: Vec<BrowserRow>,
+    quick_places: Vec<QuickPlace>,
+    system_volumes: Vec<SystemVolume>,
     folder_size_engine: FolderSizeEngine,
     folder_size_cache: FolderSizeCache,
     folder_size_jobs: HashMap<PathBuf, FolderSizeHandle>,
@@ -101,6 +104,8 @@ impl AnvilZipApp {
             history: vec![Location::LocalDir(fallback_dir.clone())],
             history_index: 0,
             local_rows: Vec::new(),
+            quick_places: collect_quick_places(),
+            system_volumes: list_system_volumes(),
             folder_size_engine: FolderSizeEngine::new(cc.egui_ctx.clone()),
             folder_size_cache: FolderSizeCache::default(),
             folder_size_jobs: HashMap::new(),
@@ -276,12 +281,18 @@ impl AnvilZipApp {
         resolved
     }
 
+    pub(super) fn refresh_places_and_volumes(&mut self) {
+        self.quick_places = collect_quick_places();
+        self.system_volumes = list_system_volumes();
+    }
+
     pub(super) fn load_local_dir(
         &mut self,
         dir: &Path,
         select_child_name: Option<&str>,
         ctx: &Context,
     ) {
+        self.refresh_places_and_volumes();
         self.cancel_pending_list();
         self.cancel_folder_size_jobs();
         self.inline_rename = None;

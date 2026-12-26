@@ -4,6 +4,7 @@ use std::time::Duration;
 use egui::{Pos2, Response, Sense, Shape, Stroke, Ui, Vec2, vec2};
 
 pub mod address;
+pub mod places;
 pub mod status;
 pub mod table;
 mod table_header;
