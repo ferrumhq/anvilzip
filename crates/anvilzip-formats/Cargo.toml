@@ -1,6 +1,6 @@
 [package]
 name = "anvilzip-formats"
-description = "Archive format engines (.zip, seekable .tar.zst, .7z, .tar.gz, .tar.xz, and optional read-only .rar) integrated with anvilzip-guard and anvilzip-entropy"
+description = "Archive format engines (.zip, seekable .tar.zst, .7z, .tar, .tar.gz, .tar.xz, .tar.bz2, single streams, and optional read-only .rar) integrated with anvilzip-guard and anvilzip-entropy"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,6 +16,7 @@ rar = ["dep:unrar-rs"]
 anvilzip-entropy.workspace = true
 anvilzip-guard.workspace = true
 anvilzip-types.workspace = true
+bzip2.workspace = true
 flate2.workspace = true
 lzma-rust2.workspace = true
 sevenz-rust2.workspace = true

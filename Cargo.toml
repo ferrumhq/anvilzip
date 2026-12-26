@@ -19,6 +19,7 @@ repository = "https://github.com/ferrumhq/anvilzip"
 authors = ["FerrumHQ Contributors"]
 
 [workspace.dependencies]
+bzip2 = "0.6.1"
 clap = { version = "4.5", features = ["derive"] }
 ctrlc = "3.4"
 anvilzip-cli = { path = "crates/anvilzip-cli" }
@@ -33,7 +34,7 @@ libc = "0.2.192"
 lzma-rust2 = { version = "0.27.0", default-features = false, features = ["std", "optimization", "xz"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-sevenz-rust2 = { version = "0.30.0", default-features = false, features = ["aes256", "compress", "deflate", "ppmd"] }
+sevenz-rust2 = { version = "0.30.0", default-features = false, features = ["aes256", "bzip2", "compress", "deflate", "ppmd"] }
 tar = { version = "0.4.47", default-features = false }
 tempfile = "3.27.0"
 thiserror = "2.0.23"
@@ -42,7 +43,7 @@ tracing = "0.1.45"
 unrar-rs = { version = "0.16.14", default-features = false, features = ["crypto-rust"] }
 windows-sys = "0.101.0"
 zeroize = "1.9.2"
-zip = { version = "9.10.1", default-features = false, features = ["aes-crypto", "deflate-flate2-zlib-rs", "zstd"] }
+zip = { version = "9.10.1", default-features = false, features = ["aes-crypto", "bzip2", "deflate-flate2-zlib-rs", "zstd"] }
 zstd = "0.14.6"
 
 [workspace.lints.clippy]
