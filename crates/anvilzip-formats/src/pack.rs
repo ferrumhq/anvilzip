@@ -412,7 +412,7 @@ pub fn pack_inputs_to_file<F: FnMut(PackProgress)>(
         total_files: collected.total_files,
     });
 
-    let report = {
+    let report_res = {
         let buffered = io::BufWriter::with_capacity(ARCHIVE_WRITE_BUF_CAPACITY, temp.as_file_mut());
         let mut writer = CancelProgressWriter::new(
             buffered,
@@ -421,14 +421,14 @@ pub fn pack_inputs_to_file<F: FnMut(PackProgress)>(
             collected.total_files,
             &mut on_progress,
         );
-        let report = pack_entries_to_writer(&mut writer, &collected.entries, opts)?;
-        writer.flush()?;
-        report
+        pack_entries_to_writer(&mut writer, &collected.entries, opts)
+            .and_then(|report| writer.flush().map(|()| report).map_err(AnvilZipError::Io))
     };
 
     if cancel_flag.load(Ordering::SeqCst) {
         return Err(cancelled_error());
     }
+    let report = report_res?;
 
     temp.persist(output_path)
         .map_err(|err| AnvilZipError::Io(err.error))?;
@@ -474,10 +474,7 @@ impl<'a, W, F: FnMut(PackProgress)> CancelProgressWriter<'a, W, F> {
 
     fn check_cancelled(&self) -> io::Result<()> {
         if self.cancel_flag.load(Ordering::SeqCst) {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "operation cancelled",
-            ));
+            return Err(io::Error::other("operation cancelled"));
         }
         Ok(())
     }

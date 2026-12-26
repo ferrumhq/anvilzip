@@ -128,6 +128,10 @@ pub fn pack_entries_to_writer<W: Write>(
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(u64),
 ) -> Result<PackReport> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err(cancelled_error());
+    }
+
     let progress_writer = TarProgressWriter {
         inner: writer,
         cancel,
@@ -141,18 +145,33 @@ pub fn pack_entries_to_writer<W: Write>(
         if cancel.load(Ordering::SeqCst) {
             return Err(cancelled_error());
         }
-        if entry.is_dir {
-            append_dir_entry(&mut builder, entry, &mut report)?;
+        let step = if entry.is_dir {
+            append_dir_entry(&mut builder, entry, &mut report)
         } else {
-            append_file_entry(&mut builder, entry, &mut report)?;
+            append_file_entry(&mut builder, entry, &mut report)
+        };
+        if let Err(err) = step {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(cancelled_error());
+            }
+            return Err(err);
         }
     }
 
     if cancel.load(Ordering::SeqCst) {
         return Err(cancelled_error());
     }
-    let mut out = builder.into_inner()?;
-    out.flush()?;
+    let mut out = match builder.into_inner() {
+        Ok(inner) => inner,
+        Err(_) if cancel.load(Ordering::SeqCst) => return Err(cancelled_error()),
+        Err(err) => return Err(AnvilZipError::Io(err)),
+    };
+    if let Err(err) = out.flush() {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(cancelled_error());
+        }
+        return Err(AnvilZipError::Io(err));
+    }
     Ok(report)
 }
 
@@ -274,10 +293,9 @@ struct TarProgressWriter<'a, W> {
 impl<W: Write> Write for TarProgressWriter<'_, W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if self.cancel.load(Ordering::SeqCst) {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "operation cancelled",
-            ));
+            // Avoid `ErrorKind::Interrupted` inside `Write::write` because `Write::write_all`
+            // retries `Interrupted` indefinitely.
+            return Err(io::Error::other("operation cancelled"));
         }
         let n = self.inner.write(buf)?;
         self.bytes_written = self.bytes_written.saturating_add(n as u64);
@@ -287,10 +305,7 @@ impl<W: Write> Write for TarProgressWriter<'_, W> {
 
     fn flush(&mut self) -> io::Result<()> {
         if self.cancel.load(Ordering::SeqCst) {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "operation cancelled",
-            ));
+            return Err(io::Error::other("operation cancelled"));
         }
         self.inner.flush()
     }

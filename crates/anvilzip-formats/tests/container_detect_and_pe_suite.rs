@@ -10,6 +10,12 @@ use anvilzip_formats::seven_z::{self, SevenZPackOptions};
 use anvilzip_formats::zip::{self as az_zip, ZipPackOptions};
 use anvilzip_guard::{ExtractionPolicy, GuardContext};
 use anvilzip_types::{AnvilZipError, ArchiveFormat, QuotaKind, SafeRelativePath};
+use bzip2::Compression as BzCompression;
+use bzip2::write::BzEncoder;
+use flate2::Compression as GzCompression;
+use flate2::write::GzEncoder;
+use lzma_rust2::{XzOptions, XzWriter};
+use std::io::Write;
 use tempfile::TempDir;
 
 struct SyntheticPeOptions<'a> {
@@ -281,10 +287,11 @@ fn probe_reader_detects_offset_zero_magic_and_prefixed_zip() {
         (b"7z\xBC\xAF\x27\x1C\x00\x04rest", ArchiveFormat::SevenZ),
         (b"Rar!\x1A\x07\x00rest", ArchiveFormat::Rar),
         (b"Rar!\x1A\x07\x01\x00rest", ArchiveFormat::Rar),
-        (b"\x28\xB5\x2F\xFDrest", ArchiveFormat::TarZst),
-        (&0x184D_2A55u32.to_le_bytes(), ArchiveFormat::TarZst),
-        (b"\x1F\x8B\x08rest", ArchiveFormat::TarGz),
-        (b"\xFD7zXZ\x00rest", ArchiveFormat::TarXz),
+        (b"\x28\xB5\x2F\xFDrest", ArchiveFormat::Zst),
+        (&0x184D_2A55u32.to_le_bytes(), ArchiveFormat::Zst),
+        (b"\x1F\x8B\x08rest", ArchiveFormat::Gz),
+        (b"BZh9rest", ArchiveFormat::Bz2),
+        (b"\xFD7zXZ\x00rest", ArchiveFormat::Xz),
         (b"PK\x03\x04rest", ArchiveFormat::Zip),
         (b"PK\x05\x06rest", ArchiveFormat::Zip),
     ];
@@ -624,4 +631,114 @@ fn detects_and_lists_real_current_pe_executable_and_propagates_motw() {
         tag.as_ref()
             .is_some_and(|t| t.as_str().contains("ZoneId=3"))
     );
+}
+
+fn build_minimal_tar(name: &str, data: &[u8]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    {
+        let mut builder = tar::Builder::new(&mut buf);
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, name, Cursor::new(data))
+            .unwrap();
+        builder.finish().unwrap();
+    }
+    buf
+}
+
+#[test]
+fn probe_reader_distinguishes_raw_tar_inner_tar_streams_and_single_streams() {
+    let raw_tar = build_minimal_tar("docs/hello.txt", b"hello inner tar");
+    let plain_payload = b"SELECT * FROM accounts;\n".repeat(64);
+
+    // Raw uncompressed .tar is detected; plain 1024 zero bytes are NOT misclassified as Tar.
+    let mut tar_cur = Cursor::new(raw_tar.clone());
+    assert_eq!(
+        probe_reader(&mut tar_cur).unwrap(),
+        DetectedContainer {
+            format: ArchiveFormat::Tar,
+            offset: 0,
+        }
+    );
+    assert_eq!(tar_cur.position(), 0);
+
+    let mut raw_zeros = Cursor::new(vec![0u8; 2048]);
+    assert!(matches!(
+        probe_reader(&mut raw_zeros),
+        Err(AnvilZipError::UnsupportedFormat(_))
+    ));
+
+    // Compressed tar streams vs single compressed streams across Gz / Bz2 / Xz / Zst.
+    let gz_tar = {
+        let mut e = GzEncoder::new(Vec::new(), GzCompression::default());
+        e.write_all(&raw_tar).unwrap();
+        e.finish().unwrap()
+    };
+    let gz_single = {
+        let mut e = GzEncoder::new(Vec::new(), GzCompression::default());
+        e.write_all(&plain_payload).unwrap();
+        e.finish().unwrap()
+    };
+    let bz2_tar = {
+        let mut e = BzEncoder::new(Vec::new(), BzCompression::default());
+        e.write_all(&raw_tar).unwrap();
+        e.finish().unwrap()
+    };
+    let bz2_single = {
+        let mut e = BzEncoder::new(Vec::new(), BzCompression::default());
+        e.write_all(&plain_payload).unwrap();
+        e.finish().unwrap()
+    };
+    let xz_tar = {
+        let mut e = XzWriter::new(Vec::new(), XzOptions::with_preset(3)).unwrap();
+        e.write_all(&raw_tar).unwrap();
+        e.finish().unwrap()
+    };
+    let xz_single = {
+        let mut e = XzWriter::new(Vec::new(), XzOptions::with_preset(3)).unwrap();
+        e.write_all(&plain_payload).unwrap();
+        e.finish().unwrap()
+    };
+    let zst_tar = zstd::encode_all(Cursor::new(&raw_tar), 3).unwrap();
+    let zst_single = zstd::encode_all(Cursor::new(&plain_payload), 3).unwrap();
+
+    // Empty tar (1024 zero bytes) inside gzip -> TarGz; 4 MiB zero bomb -> Gz (bounded peek).
+    let gz_empty_tar = {
+        let mut e = GzEncoder::new(Vec::new(), GzCompression::default());
+        e.write_all(&[0u8; 1024]).unwrap();
+        e.finish().unwrap()
+    };
+    let gz_zero_bomb = {
+        let mut e = GzEncoder::new(Vec::new(), GzCompression::default());
+        e.write_all(&vec![0u8; 4 * 1024 * 1024]).unwrap();
+        e.finish().unwrap()
+    };
+
+    for (bytes, expected, label) in [
+        (&gz_tar, ArchiveFormat::TarGz, "gz_tar"),
+        (&gz_single, ArchiveFormat::Gz, "gz_single"),
+        (&bz2_tar, ArchiveFormat::TarBz2, "bz2_tar"),
+        (&bz2_single, ArchiveFormat::Bz2, "bz2_single"),
+        (&xz_tar, ArchiveFormat::TarXz, "xz_tar"),
+        (&xz_single, ArchiveFormat::Xz, "xz_single"),
+        (&zst_tar, ArchiveFormat::TarZst, "zst_tar"),
+        (&zst_single, ArchiveFormat::Zst, "zst_single"),
+        (&gz_empty_tar, ArchiveFormat::TarGz, "gz_empty_tar"),
+        (&gz_zero_bomb, ArchiveFormat::Gz, "gz_zero_bomb"),
+    ] {
+        let mut cur = Cursor::new(bytes.as_slice());
+        assert_eq!(
+            probe_reader(&mut cur).unwrap(),
+            DetectedContainer {
+                format: expected,
+                offset: 0,
+            },
+            "failed detection for {label}"
+        );
+        assert_eq!(cur.position(), 0, "cursor not rewound for {label}");
+    }
 }

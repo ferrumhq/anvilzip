@@ -1,10 +1,14 @@
 use std::io::{self, Read, Seek, SeekFrom};
 
 use anvilzip_types::{AnvilZipError, ArchiveFormat, Result};
+use bzip2::read::MultiBzDecoder;
+use flate2::read::MultiGzDecoder;
+use lzma_rust2::XzReader;
 
 use crate::common::read_prefix;
 use crate::offset_reader::OffsetReader;
 use crate::pe::{self, PeBounds};
+use crate::tar_xz::DEFAULT_XZ_MEM_LIMIT_KB;
 
 const SEVEN_Z_MAGIC: [u8; 6] = [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C];
 const RAR4_MAGIC: [u8; 7] = [0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x00];
@@ -16,6 +20,7 @@ const ZIP_LOCAL_MAGIC: [u8; 4] = [0x50, 0x4B, 0x03, 0x04];
 const ZIP_EOCD_MAGIC: [u8; 4] = [0x50, 0x4B, 0x05, 0x06];
 const ZSTD_SKIPPABLE_MIN: u32 = 0x184D_2A50;
 const ZSTD_SKIPPABLE_MAX: u32 = 0x184D_2A5F;
+const TAR_BLOCK_LEN: usize = 512;
 
 const SFX_SCAN_LIMIT_BYTES: u64 = 16 * 1024 * 1024;
 const SFX_SCAN_CHUNK_BYTES: usize = 64 * 1024;
@@ -47,8 +52,15 @@ pub fn probe_reader<R: Read + Seek>(reader: &mut R) -> Result<DetectedContainer>
     let n = read_prefix(reader, &mut head)?;
     let prefix = &head[..n];
 
-    if let Some(format) = detect_offset_zero_magic(prefix) {
+    if let Some(format) = detect_container_magic(prefix) {
         reader.seek(SeekFrom::Start(0))?;
+        return Ok(DetectedContainer { format, offset: 0 });
+    }
+
+    if let Some(compressed) = detect_compressed_stream_magic(prefix) {
+        let is_tar = peek_compressed_is_tar(reader, compressed)?;
+        reader.seek(SeekFrom::Start(0))?;
+        let format = compressed.into_archive_format(is_tar);
         return Ok(DetectedContainer { format, offset: 0 });
     }
 
@@ -75,12 +87,21 @@ pub fn probe_reader<R: Read + Seek>(reader: &mut R) -> Result<DetectedContainer>
                 offset: 0,
             });
         }
-    } else if is_valid_zip_stream(reader)? {
-        reader.seek(SeekFrom::Start(0))?;
-        return Ok(DetectedContainer {
-            format: ArchiveFormat::Zip,
-            offset: 0,
-        });
+    } else {
+        if file_len >= TAR_BLOCK_LEN as u64 && is_raw_tar_at_zero(reader)? {
+            reader.seek(SeekFrom::Start(0))?;
+            return Ok(DetectedContainer {
+                format: ArchiveFormat::Tar,
+                offset: 0,
+            });
+        }
+        if is_valid_zip_stream(reader)? {
+            reader.seek(SeekFrom::Start(0))?;
+            return Ok(DetectedContainer {
+                format: ArchiveFormat::Zip,
+                offset: 0,
+            });
+        }
     }
 
     reader.seek(SeekFrom::Start(0))?;
@@ -103,32 +124,166 @@ pub fn open_detected<R: Read + Seek>(
     Ok((detected, stream))
 }
 
-fn detect_offset_zero_magic(prefix: &[u8]) -> Option<ArchiveFormat> {
+#[derive(Clone, Copy)]
+enum CompressedMagic {
+    Gz,
+    Bz2,
+    Xz,
+    Zst,
+}
+
+impl CompressedMagic {
+    const fn into_archive_format(self, is_tar: bool) -> ArchiveFormat {
+        match (self, is_tar) {
+            (Self::Gz, true) => ArchiveFormat::TarGz,
+            (Self::Gz, false) => ArchiveFormat::Gz,
+            (Self::Bz2, true) => ArchiveFormat::TarBz2,
+            (Self::Bz2, false) => ArchiveFormat::Bz2,
+            (Self::Xz, true) => ArchiveFormat::TarXz,
+            (Self::Xz, false) => ArchiveFormat::Xz,
+            (Self::Zst, true) => ArchiveFormat::TarZst,
+            (Self::Zst, false) => ArchiveFormat::Zst,
+        }
+    }
+}
+
+fn detect_container_magic(prefix: &[u8]) -> Option<ArchiveFormat> {
     if prefix.starts_with(&SEVEN_Z_MAGIC) {
         return Some(ArchiveFormat::SevenZ);
     }
     if prefix.starts_with(&RAR5_MAGIC) || prefix.starts_with(&RAR4_MAGIC) {
         return Some(ArchiveFormat::Rar);
     }
-    if prefix.len() >= 4 {
-        if prefix.starts_with(&ZSTD_MAGIC) {
-            return Some(ArchiveFormat::TarZst);
-        }
-        let magic_le = u32::from_le_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]);
-        if (ZSTD_SKIPPABLE_MIN..=ZSTD_SKIPPABLE_MAX).contains(&magic_le) {
-            return Some(ArchiveFormat::TarZst);
-        }
-    }
-    if prefix.starts_with(&GZIP_MAGIC) {
-        return Some(ArchiveFormat::TarGz);
-    }
-    if prefix.starts_with(&XZ_MAGIC) {
-        return Some(ArchiveFormat::TarXz);
-    }
     if prefix.starts_with(&ZIP_LOCAL_MAGIC) || prefix.starts_with(&ZIP_EOCD_MAGIC) {
         return Some(ArchiveFormat::Zip);
     }
     None
+}
+
+fn detect_compressed_stream_magic(prefix: &[u8]) -> Option<CompressedMagic> {
+    if prefix.starts_with(&GZIP_MAGIC) {
+        return Some(CompressedMagic::Gz);
+    }
+    if prefix.len() >= 4 && &prefix[..3] == b"BZh" && (b'1'..=b'9').contains(&prefix[3]) {
+        return Some(CompressedMagic::Bz2);
+    }
+    if prefix.starts_with(&XZ_MAGIC) {
+        return Some(CompressedMagic::Xz);
+    }
+    if prefix.len() >= 4 {
+        if prefix.starts_with(&ZSTD_MAGIC) {
+            return Some(CompressedMagic::Zst);
+        }
+        let magic_le = u32::from_le_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]);
+        if (ZSTD_SKIPPABLE_MIN..=ZSTD_SKIPPABLE_MAX).contains(&magic_le) {
+            return Some(CompressedMagic::Zst);
+        }
+    }
+    None
+}
+
+fn peek_compressed_is_tar<R: Read + Seek>(reader: &mut R, magic: CompressedMagic) -> Result<bool> {
+    reader.seek(SeekFrom::Start(0))?;
+    let is_tar = match magic {
+        CompressedMagic::Gz => peek_decoder_is_tar(&mut MultiGzDecoder::new(&mut *reader)),
+        CompressedMagic::Bz2 => peek_decoder_is_tar(&mut MultiBzDecoder::new(&mut *reader)),
+        CompressedMagic::Xz => {
+            let mut dec = XzReader::new_mem_limit(&mut *reader, true, DEFAULT_XZ_MEM_LIMIT_KB);
+            peek_decoder_is_tar(&mut dec)
+        }
+        CompressedMagic::Zst => match zstd::Decoder::new(&mut *reader) {
+            Ok(mut dec) => peek_decoder_is_tar(&mut dec),
+            Err(_) => false,
+        },
+    };
+    Ok(is_tar)
+}
+
+fn peek_decoder_is_tar<R: Read>(decoder: &mut R) -> bool {
+    let mut first = [0u8; TAR_BLOCK_LEN];
+    let Ok(n) = read_prefix(decoder, &mut first) else {
+        return false;
+    };
+    if n < TAR_BLOCK_LEN {
+        return false;
+    }
+    if is_tar_header_block(&first) {
+        return true;
+    }
+    if first.iter().all(|&b| b == 0) {
+        let mut rest = [0u8; TAR_BLOCK_LEN + 1];
+        if let Ok(n2) = read_prefix(decoder, &mut rest) {
+            return n2 == TAR_BLOCK_LEN && rest[..TAR_BLOCK_LEN].iter().all(|&b| b == 0);
+        }
+    }
+    false
+}
+
+fn is_raw_tar_at_zero<R: Read + Seek>(reader: &mut R) -> Result<bool> {
+    reader.seek(SeekFrom::Start(0))?;
+    let mut block = [0u8; TAR_BLOCK_LEN];
+    let n = read_prefix(reader, &mut block)?;
+    Ok(n == TAR_BLOCK_LEN && is_tar_header_block(&block))
+}
+
+fn is_tar_header_block(block: &[u8; TAR_BLOCK_LEN]) -> bool {
+    if block[0] == 0 {
+        return false;
+    }
+    let Some(expected) = parse_tar_octal(&block[148..156]) else {
+        return false;
+    };
+    let mut unsigned_sum = 0u64;
+    let mut signed_sum = 0i64;
+    for (idx, &byte) in block.iter().enumerate() {
+        let b = if (148..156).contains(&idx) {
+            b' '
+        } else {
+            byte
+        };
+        unsigned_sum += u64::from(b);
+        signed_sum += i64::from(i8::from_ne_bytes([b]));
+    }
+    let checksum_ok =
+        expected == unsigned_sum || (signed_sum >= 0 && expected == signed_sum.cast_unsigned());
+    if !checksum_ok {
+        return false;
+    }
+    if &block[257..263] == b"ustar\0" || &block[257..265] == b"ustar  \0" {
+        return true;
+    }
+    // Legacy V7 tar without ustar magic: require valid name, typeflag, and size field.
+    let name_end = block[..100].iter().position(|&b| b == 0).unwrap_or(100);
+    let name_bytes = &block[..name_end];
+    if name_bytes.is_empty()
+        || name_bytes.iter().any(|&b| b < 0x20 || b == 0x7F)
+        || std::str::from_utf8(name_bytes).is_err()
+    {
+        return false;
+    }
+    let valid_type = matches!(block[156], 0 | b'0'..=b'7');
+    let valid_size = (block[124] & 0x80) != 0 || parse_tar_octal(&block[124..136]).is_some();
+    valid_type && valid_size
+}
+
+fn parse_tar_octal(field: &[u8]) -> Option<u64> {
+    let start = field.iter().position(|&b| b != b' ')?;
+    let mut end = field.len();
+    while end > start && matches!(field[end - 1], 0 | b' ') {
+        end -= 1;
+    }
+    let digits = &field[start..end];
+    if digits.is_empty() {
+        return None;
+    }
+    let mut value = 0u64;
+    for &b in digits {
+        if !(b'0'..=b'7').contains(&b) {
+            return None;
+        }
+        value = value.checked_mul(8)?.checked_add(u64::from(b - b'0'))?;
+    }
+    Some(value)
 }
 
 fn is_valid_zip_stream<R: Read + Seek>(reader: &mut R) -> Result<bool> {
