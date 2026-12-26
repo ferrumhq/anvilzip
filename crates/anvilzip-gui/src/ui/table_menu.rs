@@ -43,10 +43,22 @@ pub(super) fn render_row_context_menu(
     action: &mut Option<TableAction>,
 ) {
     configure_menu_ui(ui);
+    let multi = view.selected.len() > 1 && view.selected.contains(&item.key);
+    if view.flags.is_computer {
+        if let Some(command) = render_computer_row_context_menu(ui, theme, multi) {
+            *action = Some(TableAction::ContextCommand {
+                key: item.key.clone(),
+                data_idx,
+                command,
+            });
+            ui.close();
+        }
+        return;
+    }
+
     let mut chosen = None;
     let in_archive = view.flags.in_archive;
     let can_mutate = in_archive && view.flags.can_mutate_archive;
-    let multi = view.selected.len() > 1 && view.selected.contains(&item.key);
     let can_open = !multi
         && (matches!(item.kind, RowKind::Folder | RowKind::File)
             || (!in_archive && matches!(item.kind, RowKind::Archive(_))));
@@ -134,6 +146,31 @@ pub(super) fn render_row_context_menu(
     }
 }
 
+fn render_computer_row_context_menu(
+    ui: &mut Ui,
+    theme: &Theme,
+    multi: bool,
+) -> Option<RowContextCommand> {
+    let mut chosen = None;
+    if !multi && menu_row(ui, theme, "Open", "Enter", true) {
+        chosen = Some(RowContextCommand::Open);
+    }
+    if !multi {
+        ui.separator();
+    }
+    if menu_row(ui, theme, "Copy path", "Ctrl+Shift+C", true) {
+        chosen = Some(RowContextCommand::CopyPaths);
+    }
+    ui.separator();
+    if menu_row(ui, theme, "Select all", "Ctrl+A", true) {
+        chosen = Some(RowContextCommand::SelectAll);
+    }
+    if menu_row(ui, theme, "Properties...", "Alt+I", true) {
+        chosen = Some(RowContextCommand::Info);
+    }
+    chosen
+}
+
 pub(super) fn render_empty_context_menu(
     ui: &mut Ui,
     theme: &Theme,
@@ -142,7 +179,11 @@ pub(super) fn render_empty_context_menu(
 ) {
     configure_menu_ui(ui);
     let mut chosen = None;
-    if view.flags.in_archive {
+    if view.flags.is_computer {
+        if menu_row(ui, theme, "Refresh", "F5", !view.busy) {
+            chosen = Some(RowContextCommand::Refresh);
+        }
+    } else if view.flags.in_archive {
         if view.flags.can_mutate_archive {
             if menu_row(ui, theme, "Add files...", "Alt+A", !view.busy) {
                 chosen = Some(RowContextCommand::AddArchive);

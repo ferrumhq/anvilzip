@@ -45,6 +45,9 @@ pub enum InfoTarget {
         in_archive: bool,
         motw: Option<MotwSummary>,
     },
+    ComputerRoot {
+        volume_count: usize,
+    },
 }
 
 pub enum LocalFolderSizeState {
@@ -169,6 +172,7 @@ fn present_motw_zone(target: &InfoTarget) -> Option<&str> {
         InfoTarget::OpenArchive { motw, .. } | InfoTarget::LocalItem { motw, .. } => Some(motw),
         InfoTarget::ArchiveEntry { archive_motw, .. } => Some(archive_motw),
         InfoTarget::SelectionSummary { motw, .. } => motw.as_ref(),
+        InfoTarget::ComputerRoot { .. } => None,
     };
     match motw {
         Some(MotwSummary::Present { zone_label }) => Some(zone_label.as_str()),

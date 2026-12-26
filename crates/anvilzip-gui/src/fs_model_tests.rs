@@ -442,3 +442,100 @@ fn verbatim_prefix_stripping_handles_drive_unc_and_long_paths() {
         assert_eq!(loc.display_path(), r"C:\Users\Alice\bundle.zip\src\lib.rs");
     }
 }
+
+#[test]
+fn computer_location_parent_and_rows_work() {
+    assert!(Location::Computer.is_computer());
+    assert!(!Location::Computer.is_in_archive());
+    assert_eq!(Location::Computer.parent(), None);
+    assert_eq!(
+        Location::Computer.display_path(),
+        Location::computer_label()
+    );
+
+    #[cfg(windows)]
+    {
+        let root = Location::LocalDir(PathBuf::from(r"C:\"));
+        assert_eq!(root.parent(), Some((Location::Computer, r"C:\".to_owned())));
+    }
+    #[cfg(not(windows))]
+    {
+        let root = Location::LocalDir(PathBuf::from("/"));
+        assert_eq!(root.parent(), Some((Location::Computer, "/".to_owned())));
+    }
+
+    let volumes = vec![
+        SystemVolume {
+            label: "C:".to_owned(),
+            path: PathBuf::from(r"C:\"),
+            kind: VolumeKind::Fixed,
+        },
+        SystemVolume {
+            label: "E:".to_owned(),
+            path: PathBuf::from(r"E:\"),
+            kind: VolumeKind::Removable,
+        },
+        SystemVolume {
+            label: "Z:".to_owned(),
+            path: PathBuf::from(r"Z:\"),
+            kind: VolumeKind::Network,
+        },
+        SystemVolume {
+            label: "D:".to_owned(),
+            path: PathBuf::from(r"D:\"),
+            kind: VolumeKind::Optical,
+        },
+        SystemVolume {
+            label: "R:".to_owned(),
+            path: PathBuf::from(r"R:\"),
+            kind: VolumeKind::RamDisk,
+        },
+        SystemVolume {
+            label: "/".to_owned(),
+            path: PathBuf::from("/"),
+            kind: VolumeKind::Root,
+        },
+        SystemVolume {
+            label: "Backup".to_owned(),
+            path: PathBuf::from("/mnt/Backup"),
+            kind: VolumeKind::Mount,
+        },
+    ];
+    let rows = build_computer_rows(&volumes);
+    assert_eq!(rows.len(), volumes.len());
+    assert_eq!(rows[0].name, "Local Disk (C:)");
+    assert_eq!(rows[0].type_text, "Local Disk");
+    assert_eq!(rows[0].kind, RowKind::Folder);
+    assert!(rows[0].has_custom_icon);
+    assert!(!rows[0].size_known);
+    assert_eq!(rows[0].icon_key, IconKey::LocalPath(PathBuf::from(r"C:\")));
+    assert_eq!(rows[1].name, "Removable Drive (E:)");
+    assert_eq!(rows[2].name, "Network Drive (Z:)");
+    assert_eq!(rows[3].name, "Optical Drive (D:)");
+    assert_eq!(rows[4].name, "RAM Disk (R:)");
+    assert_eq!(rows[5].name, "/ (Root)");
+    assert_eq!(rows[5].type_text, "Root Filesystem");
+    assert_eq!(rows[6].name, "Backup (/mnt/Backup)");
+    assert_eq!(rows[6].type_text, "Mounted Volume");
+}
+
+#[test]
+fn resolve_address_input_handles_computer_and_bare_windows_drives() {
+    assert_eq!(
+        resolve_address_input("This PC"),
+        Some(ResolvedAddress::Computer)
+    );
+    assert_eq!(
+        resolve_address_input("  computer  "),
+        Some(ResolvedAddress::Computer)
+    );
+    assert_eq!(normalize_bare_windows_drive("C:").as_deref(), Some(r"C:\"));
+    assert_eq!(normalize_bare_windows_drive("C:\\"), None);
+    assert_eq!(normalize_bare_windows_drive("/"), None);
+
+    #[cfg(windows)]
+    assert_eq!(
+        resolve_address_input("C:"),
+        Some(ResolvedAddress::LocalDir(PathBuf::from(r"C:\")))
+    );
+}
