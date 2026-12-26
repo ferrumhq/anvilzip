@@ -43,6 +43,7 @@ impl AddDialogState {
         let compression_level = match format {
             ArchiveFormat::Zip => 6,
             ArchiveFormat::SevenZ => 5,
+            ArchiveFormat::Tar => 0,
             _ => 3,
         };
         let threads = if settings.default_threads == 0 {
@@ -82,6 +83,7 @@ impl AddDialogState {
                 ZipMode::Zstd => 3,
             },
             ArchiveFormat::SevenZ => 5,
+            ArchiveFormat::Tar => 0,
             _ => 3,
         };
         if next != ArchiveFormat::SevenZ {
@@ -194,6 +196,7 @@ fn render_add_body(
             (ArchiveFormat::Zip, ".zip"),
             (ArchiveFormat::SevenZ, ".7z"),
             (ArchiveFormat::TarZst, ".tar.zst"),
+            (ArchiveFormat::Tar, ".tar"),
         ] {
             if choice_button(ui, theme, label, state.format == fmt) {
                 state.set_format(fmt);

@@ -27,6 +27,13 @@ pub(super) fn render_format_options(ui: &mut Ui, theme: &Theme, state: &mut AddD
                     .color(theme.text_2),
             );
         }
+        ArchiveFormat::Tar => {
+            ui.label(
+                RichText::new("Uncompressed POSIX/GNU tar container.")
+                    .size(12.0)
+                    .color(theme.text_2),
+            );
+        }
         _ => {}
     }
 }
@@ -246,19 +253,11 @@ pub(super) fn swap_archive_extension(raw: &str, next: ArchiveFormat) -> String {
     let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
         return format!("{trimmed}.{ext}");
     };
-    let lower = file_name.to_ascii_lowercase();
-    let stripped = [
-        ".tar.zst", ".tar.gz", ".tar.xz", ".tzst", ".tgz", ".txz", ".zip", ".7z", ".rar",
-    ]
-    .iter()
-    .find_map(|suffix| {
-        if lower.ends_with(suffix) && file_name.len() > suffix.len() {
-            Some(&file_name[..file_name.len() - suffix.len()])
-        } else {
-            None
-        }
-    })
-    .unwrap_or(file_name);
+    let stripped = if ArchiveFormat::from_path(Path::new(file_name)).is_some() {
+        anvilzip_types::strip_archive_suffix(file_name)
+    } else {
+        file_name
+    };
 
     let new_name = format!("{stripped}.{ext}");
     match path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -300,6 +299,18 @@ mod tests {
         assert_eq!(
             swap_archive_extension("BACKUP.TAR.ZST", ArchiveFormat::Zip),
             "BACKUP.zip"
+        );
+        assert_eq!(
+            swap_archive_extension("bundle.tar", ArchiveFormat::TarZst),
+            "bundle.tar.zst"
+        );
+        assert_eq!(
+            swap_archive_extension("bundle.tar.bz2", ArchiveFormat::Tar),
+            "bundle.tar"
+        );
+        assert_eq!(
+            swap_archive_extension("release-v1.2.3", ArchiveFormat::Tar),
+            "release-v1.2.3.tar"
         );
     }
 
