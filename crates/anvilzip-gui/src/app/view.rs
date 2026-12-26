@@ -8,6 +8,7 @@ use crate::icons::Icon;
 use crate::theme::{Theme, size};
 use crate::ui::NavCaps;
 use crate::ui::address::{AddressAction, AddressState, show_address_bar};
+use crate::ui::places::show_places_bar;
 use crate::ui::status::{StatusAction, StatusView, show_status_bar};
 use crate::ui::table::{RowContextCommand, TableAction, TableFlags, TableView, show_file_table};
 use crate::ui::toolbar::{
@@ -287,7 +288,10 @@ impl AnvilZipApp {
             RowContextCommand::Delete => self.request_delete_selected(false, ctx),
             RowContextCommand::NewFolder => self.open_new_folder_dialog(),
             RowContextCommand::SelectAll => self.select_all_visible(),
-            RowContextCommand::Refresh => self.refresh_current_dir(ctx),
+            RowContextCommand::Refresh => {
+                self.refresh_places_and_volumes();
+                self.refresh_current_dir(ctx);
+            }
             RowContextCommand::Info => self.open_info_dialog(ctx),
         }
     }
@@ -379,6 +383,20 @@ impl AnvilZipApp {
                     }
                 },
             }
+        }
+
+        let current_local_dir = match &self.location {
+            Location::LocalDir(dir) => Some(dir.as_path()),
+            Location::Archive { .. } => None,
+        };
+        if let Some(target_dir) = show_places_bar(
+            ui,
+            theme,
+            current_local_dir,
+            &self.quick_places,
+            &self.system_volumes,
+        ) {
+            self.navigate_to(Location::LocalDir(target_dir), None, true, ctx);
         }
     }
 }
