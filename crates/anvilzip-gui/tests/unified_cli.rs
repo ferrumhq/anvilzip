@@ -54,6 +54,8 @@ fn version_and_help_succeed_headless() {
         "--quick-zip",
         "--test",
         "--args-file",
+        "--setup-integration",
+        "--remove-integration",
     ] {
         assert!(
             help_stdout.contains(expected),
@@ -152,6 +154,36 @@ fn unknown_and_malformed_flags_fail_without_launching_gui() {
         "file without ANVILZIP-ARGS-V1 header must not be deleted"
     );
     assert_eq!(fs::read(&precious).unwrap(), b"important user payload");
+
+    for flag in ["--setup-integration", "--remove-integration"] {
+        let out = anvilzip(&[flag, "extra"]);
+        assert!(!out.status.success(), "expected `{flag} extra` to fail");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(flag),
+            "expected `{flag}` in stderr, got: {stderr}"
+        );
+
+        let disallowed = dir.path().join("disallowed_integration.args");
+        let mut payload = b"ANVILZIP-ARGS-V1\0".to_vec();
+        payload.extend_from_slice(flag.as_bytes());
+        payload.push(0);
+        fs::write(&disallowed, payload).unwrap();
+        let disallowed_out = anvilzip(&["--args-file", disallowed.to_str().unwrap()]);
+        assert!(
+            !disallowed_out.status.success(),
+            "expected `{flag}` inside --args-file to fail"
+        );
+        let disallowed_err = String::from_utf8_lossy(&disallowed_out.stderr);
+        assert!(
+            disallowed_err.contains("disallowed action"),
+            "expected disallowed action error for `{flag}`, got: {disallowed_err}"
+        );
+        assert!(
+            !disallowed.exists(),
+            "consumed args file with valid magic header should be unlinked"
+        );
+    }
 
     let disallowed = dir.path().join("disallowed.args");
     let mut payload = b"ANVILZIP-ARGS-V1\0".to_vec();
