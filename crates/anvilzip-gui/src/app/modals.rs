@@ -130,8 +130,8 @@ impl AnvilZipApp {
     fn show_file_action_dialogs(&mut self, ctx: &Context, theme: &Theme) {
         if let Some(mut dialog) = self.new_folder_dialog.take() {
             match show_new_folder_dialog(ctx, theme, &mut dialog) {
-                Some(NewFolderAction::Create { parent_dir, name }) => {
-                    if let Err(err) = self.create_new_folder(&parent_dir, &name, ctx) {
+                Some(NewFolderAction::Create { target, name }) => {
+                    if let Err(err) = self.create_new_folder(&target, &name, ctx) {
                         dialog.error = Some(err);
                         self.new_folder_dialog = Some(dialog);
                     }
@@ -146,7 +146,7 @@ impl AnvilZipApp {
         if let Some(dialog) = self.delete_confirm.take() {
             match show_delete_confirm_dialog(ctx, theme, &dialog) {
                 Some(DeleteConfirmAction::Confirm) => {
-                    self.execute_delete(&dialog.paths, dialog.permanent, ctx);
+                    self.execute_delete_target(dialog.target, ctx);
                 }
                 Some(DeleteConfirmAction::Cancel) => {}
                 None => {

@@ -14,6 +14,10 @@ use crate::fs_model::{detect_openable_archive, format_size};
 use crate::jobs::{
     ActiveJob, ExtractJobSpec, JobSpec, JobSuccess, TestJobSpec, Toast, file_name_string,
 };
+use crate::mutate::{
+    ArchiveMutationJobSpec, ArchiveMutationOp, ArchiveMutationOutcome, check_archive_mutable,
+};
+use crate::pack::{SevenZMode, ZipMode, default_pack_threads};
 use crate::theme::Theme;
 use crate::viewer::ViewOutcome;
 
@@ -134,36 +138,116 @@ impl AnvilZipApp {
         })
     }
 
-    pub(super) fn open_add_dialog(&mut self) {
-        if self.active_job.is_some() || self.location.is_in_archive() {
+    pub(super) fn open_archive_mutability(&self) -> Option<std::result::Result<(), &'static str>> {
+        if !self.location.is_in_archive() {
+            return None;
+        }
+        let oa = self.open_archive.as_ref()?;
+        let is_encrypted = oa.password.is_some() || oa.tree.stats().encrypted_entries > 0;
+        Some(check_archive_mutable(
+            &oa.archive_path,
+            oa.format,
+            is_encrypted,
+        ))
+    }
+
+    pub(super) fn can_mutate_open_archive(&self) -> bool {
+        matches!(self.open_archive_mutability(), Some(Ok(())))
+    }
+
+    pub(super) fn start_archive_mutation(&mut self, op: ArchiveMutationOp, ctx: &Context) {
+        if self.is_busy() {
             return;
         }
-        let default_dir = match &self.location {
-            Location::LocalDir(dir) => dir.clone(),
-            Location::Archive { .. } => return,
+        let Some(oa) = &self.open_archive else {
+            return;
         };
-        let selected_paths: Vec<PathBuf> = self
-            .visible_rows
-            .iter()
-            .filter(|r| self.selected.contains(&r.key))
-            .filter_map(|r| r.local_path.clone())
-            .collect();
-        if !selected_paths.is_empty() {
-            self.add_dialog = Some(AddDialogState::new(
-                selected_paths,
-                &default_dir,
-                &self.settings,
-            ));
+        let is_encrypted = oa.password.is_some() || oa.tree.stats().encrypted_entries > 0;
+        if let Err(reason) = check_archive_mutable(&oa.archive_path, oa.format, is_encrypted) {
+            self.toast = Some(Toast::info(reason));
             return;
         }
-        let mut picker = rfd::FileDialog::new().set_title("Select files to archive");
-        if default_dir.is_dir() {
-            picker = picker.set_directory(&default_dir);
+        let threads = if self.settings.default_threads == 0 {
+            default_pack_threads()
+        } else {
+            self.settings.default_threads
+        };
+        let compression_level = match oa.format {
+            ArchiveFormat::Zip => 6,
+            ArchiveFormat::SevenZ => 5,
+            ArchiveFormat::TarZst => 3,
+            _ => 0,
+        };
+        let spec = ArchiveMutationJobSpec {
+            archive_path: oa.archive_path.clone(),
+            format: oa.format,
+            is_encrypted,
+            op,
+            policy: self.extraction_policy_from_settings(),
+            allow_degraded_sandbox: self.settings.allow_degraded_sandbox,
+            password: oa.password.clone(),
+            threads,
+            zip_mode: ZipMode::Deflate,
+            seven_z_mode: SevenZMode::Lzma2,
+            compression_level,
+            solid_block_mib: 16,
+        };
+        self.start_job(JobSpec::Mutate(Box::new(spec)), ctx);
+    }
+
+    pub(super) fn open_add_dialog(&mut self, ctx: &Context) {
+        if self.is_busy() {
+            return;
         }
-        if let Some(picked) = picker.pick_files()
-            && !picked.is_empty()
-        {
-            self.open_add_dialog_with_inputs(picked);
+        match &self.location {
+            Location::Archive { inner_dir, .. } => match self.open_archive_mutability() {
+                Some(Ok(())) => {
+                    let target_dir = inner_dir.clone();
+                    if let Some(picked) = rfd::FileDialog::new()
+                        .set_title("Select files to add to archive")
+                        .pick_files()
+                        && !picked.is_empty()
+                    {
+                        self.start_archive_mutation(
+                            ArchiveMutationOp::AddInputs {
+                                target_dir,
+                                sources: picked,
+                            },
+                            ctx,
+                        );
+                    }
+                }
+                Some(Err(reason)) => {
+                    self.toast = Some(Toast::info(reason));
+                }
+                None => {}
+            },
+            Location::LocalDir(dir) => {
+                let default_dir = dir.clone();
+                let selected_paths: Vec<PathBuf> = self
+                    .visible_rows
+                    .iter()
+                    .filter(|r| self.selected.contains(&r.key))
+                    .filter_map(|r| r.local_path.clone())
+                    .collect();
+                if !selected_paths.is_empty() {
+                    self.add_dialog = Some(AddDialogState::new(
+                        selected_paths,
+                        &default_dir,
+                        &self.settings,
+                    ));
+                    return;
+                }
+                let mut picker = rfd::FileDialog::new().set_title("Select files to archive");
+                if default_dir.is_dir() {
+                    picker = picker.set_directory(&default_dir);
+                }
+                if let Some(picked) = picker.pick_files()
+                    && !picked.is_empty()
+                {
+                    self.open_add_dialog_with_inputs(picked);
+                }
+            }
         }
     }
 
@@ -372,6 +456,7 @@ impl AnvilZipApp {
                 )));
                 self.refresh_local_dir_if_related(&outcome.output_path, ctx);
             }
+            JobSuccess::Mutated(outcome) => self.handle_mutation_success(outcome, ctx),
             JobSuccess::Viewed(ViewOutcome::Preview(data)) => {
                 self.viewer = Some(ViewerState::new(*data));
             }
@@ -386,6 +471,36 @@ impl AnvilZipApp {
                 };
                 self.toast = Some(Toast::info(msg));
             }
+        }
+    }
+
+    fn handle_mutation_success(&mut self, outcome: ArchiveMutationOutcome, ctx: &Context) {
+        self.archive_list_cache
+            .invalidate_path(&outcome.archive_path);
+        self.toast = Some(Toast::info(outcome.summary));
+        if let Some(focus) = outcome.focus_name.as_deref() {
+            tracing::debug!(
+                archive = %outcome.archive_path.display(),
+                focus,
+                "archive mutation completed"
+            );
+        }
+        if let Location::Archive {
+            archive_path,
+            format,
+            inner_dir,
+        } = self.location.clone()
+            && archive_path == outcome.archive_path
+        {
+            let password = self
+                .open_archive
+                .as_ref()
+                .filter(|oa| oa.archive_path == archive_path && oa.format == format)
+                .and_then(|oa| oa.password.clone());
+            let next_dir = outcome.next_inner_dir.unwrap_or(inner_dir);
+            self.start_archive_list(archive_path, outcome.format, next_dir, password, false, ctx);
+        } else {
+            self.refresh_local_dir_if_related(&outcome.archive_path, ctx);
         }
     }
 
@@ -415,11 +530,30 @@ impl AnvilZipApp {
             (!i.raw.hovered_files.is_empty(), paths)
         });
 
+        let editable_archive_dir = match &self.location {
+            Location::Archive {
+                archive_path,
+                inner_dir,
+                ..
+            } if self.can_mutate_open_archive() => {
+                let archive_name = file_name_string(archive_path);
+                let label = if inner_dir.is_empty() {
+                    archive_name
+                } else {
+                    format!("{archive_name}/{}", inner_dir.join("/"))
+                };
+                Some((inner_dir.clone(), label))
+            }
+            _ => None,
+        };
+
         if hovering {
-            let prompt = if self.location.is_in_archive() {
-                "Drop an archive or folder to open"
+            let prompt = if let Some((_, label)) = &editable_archive_dir {
+                format!("Drop files or folders to add to {label}")
+            } else if self.location.is_in_archive() {
+                "Drop an archive or folder to open".to_owned()
             } else {
-                "Drop archive, folder, or files"
+                "Drop archive, folder, or files".to_owned()
             };
             Area::new(Id::unique("anvilzip_drop_overlay"))
                 .order(Order::Foreground)
@@ -436,6 +570,21 @@ impl AnvilZipApp {
                 });
         }
 
+        if dropped.is_empty() {
+            return;
+        }
+
+        if let Some((target_dir, _)) = editable_archive_dir {
+            self.start_archive_mutation(
+                ArchiveMutationOp::AddInputs {
+                    target_dir,
+                    sources: dropped,
+                },
+                ctx,
+            );
+            return;
+        }
+
         if dropped.len() == 1 {
             let first = &dropped[0];
             if first.is_dir() {
@@ -449,14 +598,14 @@ impl AnvilZipApp {
                 return;
             }
         }
-        if !dropped.is_empty() {
-            if self.location.is_in_archive() {
-                self.toast = Some(Toast::info(
-                    "Adding files directly into an open archive is not supported yet",
-                ));
-            } else {
-                self.open_add_dialog_with_inputs(dropped);
-            }
+        if self.location.is_in_archive() {
+            let reason = match self.open_archive_mutability() {
+                Some(Err(msg)) => msg,
+                _ => "This archive is read-only",
+            };
+            self.toast = Some(Toast::info(reason));
+        } else {
+            self.open_add_dialog_with_inputs(dropped);
         }
     }
 }

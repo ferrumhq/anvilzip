@@ -38,8 +38,10 @@ impl InlineRenameState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct TableFlags {
     pub in_archive: bool,
+    pub can_mutate_archive: bool,
     pub searching: bool,
     pub has_up_row: bool,
 }
