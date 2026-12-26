@@ -9,13 +9,16 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 const MIB: u64 = 1024 * 1024;
 const AFTER_HELP: &str = "\
 GUI & shell actions (unified `anvilzip` binary):
-  anvilzip                           Launch the desktop archive manager
-  anvilzip [PATH]                    Open a folder, archive, or container in the GUI
-  anvilzip --open <PATH>             Open a folder, archive, or container in the GUI
-  anvilzip --extract-here <ARCHIVE>       Extract a container next to itself in the GUI
-  anvilzip --extract-to-subdir <ARCHIVE>  Smart-extract a container into its own subfolder in the GUI
-  anvilzip --extract-to <ARCHIVE>         Open the Extract dialog for a container
-  anvilzip --add <PATH>...                Open the Create Archive dialog for paths";
+  anvilzip                                  Launch the desktop archive manager
+  anvilzip [PATH]                           Open a folder, archive, or container in the GUI
+  anvilzip --open <PATH>                    Open a folder, archive, or container in the GUI
+  anvilzip --extract-here <ARCHIVE>...      Extract container(s) next to themselves in the GUI
+  anvilzip --extract-to-subdir <ARCHIVE>... Smart-extract container(s) into subfolder(s) in the GUI
+  anvilzip --extract-each <ARCHIVE>...      Alias for --extract-to-subdir
+  anvilzip --extract-to <ARCHIVE>           Open the Extract dialog for a container
+  anvilzip --add <PATH>...                  Open the Create Archive dialog for paths
+  anvilzip --test <ARCHIVE>...              Test archive integrity inside the OS sandbox
+  anvilzip --args-file <FILE>               Load a shell action from a NUL-delimited args file";
 
 #[derive(Debug, Parser)]
 #[command(
