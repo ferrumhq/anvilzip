@@ -80,6 +80,7 @@ const fn method_label(method: CompressionMethod) -> &'static str {
     match method {
         CompressionMethod::Store => "Store",
         CompressionMethod::Deflate => "Deflate",
+        CompressionMethod::Bzip2 => "BZip2",
         CompressionMethod::Zstd => "Zstd",
         CompressionMethod::Lzma2 => "LZMA2",
         CompressionMethod::Other => "Other",

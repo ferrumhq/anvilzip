@@ -147,6 +147,8 @@ pub(super) fn map_block_method(block: &Block) -> (CompressionMethod, bool) {
             method = CompressionMethod::Store;
         } else if id == EncoderMethod::ID_DEFLATE {
             method = CompressionMethod::Deflate;
+        } else if id == EncoderMethod::ID_BZIP2 {
+            method = CompressionMethod::Bzip2;
         } else if id == EncoderMethod::ID_ZSTD {
             method = CompressionMethod::Zstd;
         }
