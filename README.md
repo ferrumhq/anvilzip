@@ -1,6 +1,6 @@
 # AnvilZip
 
-AnvilZip is an open-source, security-first archive manager written in Rust for Windows and Linux, supporting standards-compatible `.zip`, `.7z`, seekable `.tar.zst`, `.tar.gz`/`.tar.xz`, opt-in read-only `.rar`, and sandboxed content auto-detection for ZIP-based packages, SFX executables, and PE images.
+AnvilZip is an open-source, security-first archive manager written in Rust for Windows and Linux, supporting standards-compatible `.zip`, `.7z`, seekable `.tar.zst`, `.tar`, `.tar.gz`/`.tar.xz`/`.tar.bz2`, single-file `.gz`/`.bz2`/`.xz`/`.zst` streams, opt-in read-only `.rar`, and sandboxed content auto-detection for ZIP-based packages, SFX executables, and PE images.
 
 ## Architecture Principles
 
@@ -74,6 +74,15 @@ cargo clippy -p anvilzip-formats -p anvilzip-sandbox -p anvilzip-cli -p anvilzip
 cargo test --workspace
 cargo test -p anvilzip-formats -p anvilzip-sandbox -p anvilzip-cli -p anvilzip-gui --features rar
 ```
+
+## Code Signing Policy
+
+Free code signing on Windows provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
+- **Team roles:**
+  - **Authors, Committers, Reviewers, and Approvers:** [@SpolzerMod](https://github.com/SpolzerMod) ([FerrumHQ](https://github.com/ferrumhq))
+- **Build provenance:** Official Windows release artifacts (`anvilzip.exe`, `anvilzip-cli.exe`, `AnvilZip-Portable-x64.exe`, and `AnvilZip-Setup-x64.exe`) are built deterministically from tagged commits in [`ferrumhq/anvilzip`](https://github.com/ferrumhq/anvilzip) exclusively on GitHub-hosted runners via [`.github/workflows/release.yml`](.github/workflows/release.yml). Locally compiled binaries are never submitted for signing.
+- **Privacy policy:** This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. See [PRIVACY.md](PRIVACY.md) for details.
 
 ## License
 
