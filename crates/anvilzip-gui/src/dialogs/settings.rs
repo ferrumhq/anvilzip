@@ -7,6 +7,7 @@ use egui::{
 use tracing::warn;
 
 use super::misc::{modal_footer_right, modal_frame};
+use super::settings_integration::{IntegrationTabState, render_integration_tab};
 use super::settings_tabs::{
     render_archiving_tab, render_behavior_tab, render_interface_tab, render_security_tab,
 };
@@ -21,6 +22,7 @@ enum SettingsTab {
     Behavior,
     Archiving,
     Security,
+    Integration,
 }
 
 pub(super) enum SecurityCheckState {
@@ -34,6 +36,7 @@ pub struct SettingsDialogState {
     pub open: bool,
     tab: SettingsTab,
     security: SecurityCheckState,
+    integration: IntegrationTabState,
 }
 
 impl Default for SettingsDialogState {
@@ -42,11 +45,22 @@ impl Default for SettingsDialogState {
             open: false,
             tab: SettingsTab::Interface,
             security: SecurityCheckState::Idle,
+            integration: IntegrationTabState::default(),
         }
     }
 }
 
 impl SettingsDialogState {
+    pub fn open_integration_setup(&mut self) {
+        self.open = true;
+        self.tab = SettingsTab::Integration;
+        self.integration.open_setup_mode();
+    }
+
+    pub fn poll_integration(&mut self) {
+        self.integration.poll();
+    }
+
     pub(super) const fn security(&self) -> &SecurityCheckState {
         &self.security
     }
@@ -101,6 +115,7 @@ pub fn show_settings_dialog(
         return false;
     }
     state.poll_security();
+    state.poll_integration();
 
     let mut changed = false;
     let modal = Modal::new(Id::unique("settings_dialog"))
@@ -108,7 +123,7 @@ pub fn show_settings_dialog(
         .frame(modal_frame(theme));
 
     let resp = modal.show(ctx, |ui| {
-        ui.set_width(590.0);
+        ui.set_width(640.0);
         ui.label(RichText::new("Settings").size(18.0).strong());
         ui.add_space(10.0);
 
@@ -117,8 +132,8 @@ pub fn show_settings_dialog(
             ui.add_space(12.0);
             let content_rect = ui
                 .vertical(|ui| {
-                    ui.set_width(420.0);
-                    ui.set_min_height(310.0);
+                    ui.set_width(470.0);
+                    ui.set_min_height(330.0);
                     match state.tab {
                         SettingsTab::Interface => {
                             changed |= render_interface_tab(ui, theme, settings, system_accent);
@@ -131,6 +146,9 @@ pub fn show_settings_dialog(
                         }
                         SettingsTab::Security => {
                             changed |= render_security_tab(ui, ctx, theme, settings, state);
+                        }
+                        SettingsTab::Integration => {
+                            render_integration_tab(ui, ctx, theme, &mut state.integration);
                         }
                     }
                 })
@@ -148,12 +166,14 @@ pub fn show_settings_dialog(
         modal_footer_right(ui, |ui| {
             if ui.button("Done").clicked() {
                 state.open = false;
+                state.integration.on_dialog_closed();
             }
         });
     });
 
     if resp.should_close() {
         state.open = false;
+        state.integration.on_dialog_closed();
     }
     changed
 }
@@ -166,6 +186,7 @@ fn render_sidebar(ui: &mut Ui, theme: &Theme, active: &mut SettingsTab) -> egui:
             (SettingsTab::Behavior, "Files & Behavior"),
             (SettingsTab::Archiving, "Archiving"),
             (SettingsTab::Security, "Security & Sandbox"),
+            (SettingsTab::Integration, "Integration"),
         ] {
             let selected = *active == tab;
             let fill = if selected {

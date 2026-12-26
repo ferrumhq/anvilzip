@@ -1,0 +1,452 @@
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread;
+
+use anvilzip_sandbox::{
+    CONTEXT_MENU_ITEMS, FORMAT_ASSOC_GROUPS, FormatAssocGroup, IntegrationConfig,
+    apply_integration, integration_supported, query_integration_state, remove_all_integration,
+};
+use egui::{
+    Align, Button, Context, CornerRadius, Frame, Grid, Layout, Margin, RichText, Stroke, Ui,
+};
+use tracing::warn;
+
+use crate::icons::Icon;
+use crate::theme::Theme;
+use crate::ui::throttled_spinner;
+
+struct IntegrationApplyOutcome {
+    applied_config: IntegrationConfig,
+    message: String,
+}
+
+enum IntegrationOpState {
+    Idle,
+    Applying(Receiver<std::result::Result<IntegrationApplyOutcome, String>>),
+    Applied(String),
+    Failed(String),
+}
+
+pub(super) struct IntegrationTabState {
+    loaded: bool,
+    setup_mode: bool,
+    live: IntegrationConfig,
+    draft: IntegrationConfig,
+    op: IntegrationOpState,
+    load_error: Option<String>,
+}
+
+impl Default for IntegrationTabState {
+    fn default() -> Self {
+        Self {
+            loaded: false,
+            setup_mode: false,
+            live: IntegrationConfig::empty(),
+            draft: IntegrationConfig::empty(),
+            op: IntegrationOpState::Idle,
+            load_error: None,
+        }
+    }
+}
+
+impl IntegrationTabState {
+    pub(super) fn open_setup_mode(&mut self) {
+        self.setup_mode = true;
+        self.loaded = false;
+        self.op = IntegrationOpState::Idle;
+        self.ensure_loaded();
+        if self.load_error.is_none() && !self.live.is_any_enabled() {
+            self.draft = IntegrationConfig::recommended_defaults();
+        }
+    }
+
+    pub(super) fn on_dialog_closed(&mut self) {
+        self.setup_mode = false;
+        if !matches!(self.op, IntegrationOpState::Applying(_)) {
+            self.loaded = false;
+            self.op = IntegrationOpState::Idle;
+        }
+    }
+
+    pub(super) fn ensure_loaded(&mut self) {
+        if self.loaded {
+            return;
+        }
+        self.loaded = true;
+        self.load_error = None;
+        if !integration_supported() {
+            return;
+        }
+        match std::env::current_exe().and_then(|exe| {
+            query_integration_state(&exe).map_err(|err| std::io::Error::other(err.to_string()))
+        }) {
+            Ok(config) => {
+                self.live = config.clone();
+                self.draft = config;
+            }
+            Err(err) => {
+                warn!(error = %err, "failed to query Windows integration state");
+                self.load_error = Some(format!("Could not read current integration state: {err}"));
+            }
+        }
+    }
+
+    pub(super) fn poll(&mut self) {
+        let outcome = match &self.op {
+            IntegrationOpState::Applying(rx) => match rx.try_recv() {
+                Ok(res) => Some(res),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => {
+                    self.op = IntegrationOpState::Failed(
+                        "integration worker thread disconnected unexpectedly".to_owned(),
+                    );
+                    None
+                }
+            },
+            _ => None,
+        };
+        if let Some(result) = outcome {
+            match result {
+                Ok(done) => {
+                    self.live = done.applied_config.clone();
+                    self.draft = done.applied_config;
+                    self.setup_mode = false;
+                    self.load_error = None;
+                    self.op = IntegrationOpState::Applied(done.message);
+                }
+                Err(err) => {
+                    self.op = IntegrationOpState::Failed(err);
+                }
+            }
+        }
+    }
+
+    fn start_apply(&mut self, ctx: &Context, config: IntegrationConfig, remove_all: bool) {
+        if matches!(self.op, IntegrationOpState::Applying(_)) {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let repaint = ctx.clone();
+        thread::spawn(move || {
+            let result = std::env::current_exe()
+                .map_err(|err| format!("failed to resolve executable path: {err}"))
+                .and_then(|exe| {
+                    if remove_all {
+                        remove_all_integration(&exe)
+                            .map_err(|err| err.to_string())
+                            .map(|()| IntegrationApplyOutcome {
+                                applied_config: IntegrationConfig::empty(),
+                                message: "Removed Windows integration".to_owned(),
+                            })
+                    } else {
+                        apply_integration(&exe, &config)
+                            .map_err(|err| err.to_string())
+                            .map(|_report| {
+                                let mut normalized = config;
+                                if normalized.context_menu_items.is_empty() {
+                                    normalized.context_menu_enabled = false;
+                                }
+                                IntegrationApplyOutcome {
+                                    applied_config: normalized,
+                                    message: "Applied to Windows Explorer".to_owned(),
+                                }
+                            })
+                    }
+                });
+            if tx.send(result).is_err() {
+                warn!("dropped integration apply result because Settings dialog closed");
+            }
+            repaint.request_repaint();
+        });
+        self.op = IntegrationOpState::Applying(rx);
+    }
+}
+
+pub(super) fn render_integration_tab(
+    ui: &mut Ui,
+    ctx: &Context,
+    theme: &Theme,
+    state: &mut IntegrationTabState,
+) {
+    if !integration_supported() {
+        render_linux_notice(ui, theme);
+        return;
+    }
+
+    state.ensure_loaded();
+    let applying = matches!(state.op, IntegrationOpState::Applying(_));
+
+    if state.setup_mode {
+        ui.label(
+            RichText::new(
+                "Choose file associations, shortcuts, and Explorer context menu items, then click Apply.",
+            )
+            .size(12.5)
+            .color(theme.text_2),
+        );
+        ui.add_space(8.0);
+    }
+
+    if let Some(err) = &state.load_error {
+        ui.horizontal(|ui| {
+            ui.add(Icon::Warning.image(14.0, theme.danger));
+            ui.label(RichText::new(err).size(12.0).color(theme.danger));
+        });
+        ui.add_space(6.0);
+    }
+
+    ui.columns(2, |cols| {
+        render_formats_column(&mut cols[0], theme, &mut state.draft, applying);
+        render_shell_column(&mut cols[1], theme, &mut state.draft, applying);
+    });
+
+    ui.add_space(10.0);
+    let rect = ui.available_rect_before_wrap();
+    ui.painter()
+        .hline(rect.x_range(), rect.top(), Stroke::new(1.0, theme.line));
+    ui.add_space(8.0);
+
+    render_action_bar(ui, ctx, theme, state, applying);
+}
+
+fn render_linux_notice(ui: &mut Ui, theme: &Theme) {
+    ui.label(
+        RichText::new("Desktop & Shell Integration")
+            .strong()
+            .color(theme.text),
+    );
+    ui.add_space(8.0);
+    Frame::NONE
+        .fill(theme.panel)
+        .stroke(Stroke::new(1.0, theme.line))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_top(|ui| {
+                ui.add(Icon::Info.image(16.0, theme.accent));
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new(
+                            "Interactive HKCU file associations and Windows Explorer context menu settings are available on Windows.",
+                        )
+                        .color(theme.text),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(
+                            "On Linux, desktop entries and MIME associations are managed by the system package (.deb / AppImage and anvilzip.desktop).",
+                        )
+                        .size(12.0)
+                        .color(theme.text_2),
+                    );
+                });
+            });
+        });
+}
+
+fn render_formats_column(
+    ui: &mut Ui,
+    theme: &Theme,
+    draft: &mut IntegrationConfig,
+    applying: bool,
+) {
+    ui.label(
+        RichText::new("Associate AnvilZip with")
+            .strong()
+            .color(theme.text),
+    );
+    ui.add_space(6.0);
+
+    ui.horizontal(|ui| {
+        let select_all = neutral_button("Select All", theme);
+        if ui.add_enabled(!applying, select_all).clicked() {
+            draft.select_all_formats();
+        }
+        let clear_all = neutral_button("Clear All", theme);
+        if ui.add_enabled(!applying, clear_all).clicked() {
+            draft.clear_all_formats();
+        }
+    });
+    ui.add_space(6.0);
+
+    let (pairs, tail) = FORMAT_ASSOC_GROUPS.as_chunks::<2>();
+    Grid::new("integration_format_grid")
+        .num_columns(2)
+        .spacing([8.0, 4.0])
+        .show(ui, |ui| {
+            for [left, right] in pairs {
+                render_format_checkbox(ui, draft, left, true, applying);
+                render_format_checkbox(ui, draft, right, true, applying);
+                ui.end_row();
+            }
+        });
+
+    if !tail.is_empty() {
+        ui.add_space(4.0);
+        for group in tail {
+            render_format_checkbox(ui, draft, group, false, applying);
+        }
+    }
+
+    ui.add_space(8.0);
+    ui.label(
+        RichText::new("Applies per-user in HKCU without admin rights.")
+            .size(11.5)
+            .color(theme.text_2),
+    );
+}
+
+fn render_format_checkbox(
+    ui: &mut Ui,
+    draft: &mut IntegrationConfig,
+    group: &FormatAssocGroup,
+    compact: bool,
+    applying: bool,
+) {
+    let mut checked = draft.associated_formats.contains(group.id);
+    let label = if compact {
+        group.label.split(" / ").next().unwrap_or(group.label)
+    } else {
+        group.label
+    };
+    let tooltip = format!("{} ({})", group.description, group.extensions.join(", "));
+    let resp = ui
+        .add_enabled(!applying, egui::Checkbox::new(&mut checked, label))
+        .on_hover_text(tooltip);
+    if resp.changed() {
+        if checked {
+            draft.associated_formats.insert(group.id.to_owned());
+        } else {
+            draft.associated_formats.remove(group.id);
+        }
+    }
+}
+
+fn render_shell_column(ui: &mut Ui, theme: &Theme, draft: &mut IntegrationConfig, applying: bool) {
+    ui.label(RichText::new("Shortcuts & CLI").strong().color(theme.text));
+    ui.add_space(6.0);
+    ui.add_enabled(
+        !applying,
+        egui::Checkbox::new(&mut draft.start_menu_shortcut, "Start Menu shortcut"),
+    );
+    ui.add_enabled(
+        !applying,
+        egui::Checkbox::new(&mut draft.desktop_shortcut, "Desktop shortcut"),
+    );
+    ui.add_enabled(
+        !applying,
+        egui::Checkbox::new(&mut draft.add_to_path, "Add AnvilZip to user PATH"),
+    );
+
+    ui.add_space(10.0);
+    ui.label(
+        RichText::new("Explorer context menu")
+            .strong()
+            .color(theme.text),
+    );
+    ui.add_space(4.0);
+    ui.add_enabled(
+        !applying,
+        egui::Checkbox::new(
+            &mut draft.context_menu_enabled,
+            "Integrate AnvilZip into context menu",
+        ),
+    );
+    ui.add_space(2.0);
+    ui.indent("integration_context_menu_items", |ui| {
+        let items_enabled = !applying && draft.context_menu_enabled;
+        for item in CONTEXT_MENU_ITEMS {
+            let mut checked = draft.context_menu_items.contains(item.id);
+            if ui
+                .add_enabled(items_enabled, egui::Checkbox::new(&mut checked, item.label))
+                .changed()
+            {
+                if checked {
+                    draft.context_menu_items.insert(item.id.to_owned());
+                } else {
+                    draft.context_menu_items.remove(item.id);
+                }
+            }
+        }
+    });
+}
+
+fn render_action_bar(
+    ui: &mut Ui,
+    ctx: &Context,
+    theme: &Theme,
+    state: &mut IntegrationTabState,
+    applying: bool,
+) {
+    let dirty = state.draft != state.live;
+    ui.horizontal(|ui| {
+        match &state.op {
+            IntegrationOpState::Applying(_) => {
+                throttled_spinner(ui);
+                ui.label(RichText::new("Applying...").size(12.0).color(theme.text_2));
+            }
+            IntegrationOpState::Applied(msg) if !dirty => {
+                ui.add(Icon::Check.image(14.0, theme.ok));
+                ui.label(RichText::new(msg).size(12.0).color(theme.ok));
+            }
+            IntegrationOpState::Failed(err) => {
+                ui.add(Icon::Warning.image(14.0, theme.danger));
+                ui.label(RichText::new(err).size(12.0).color(theme.danger));
+            }
+            _ if dirty => {
+                ui.label(
+                    RichText::new("Unsaved changes")
+                        .size(12.0)
+                        .color(theme.text_2),
+                );
+            }
+            _ => {}
+        }
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let can_apply = !applying && (dirty || state.setup_mode);
+            let apply_fill = if can_apply {
+                theme.accent
+            } else {
+                theme.control
+            };
+            let apply_fg = if can_apply {
+                theme.on_accent
+            } else {
+                theme.text_off
+            };
+            let apply_btn = Button::new(RichText::new("Apply").color(apply_fg))
+                .fill(apply_fill)
+                .stroke(Stroke::NONE)
+                .corner_radius(CornerRadius::same(4));
+            if ui.add_enabled(can_apply, apply_btn).clicked() {
+                let config = state.draft.clone();
+                state.start_apply(ctx, config, false);
+            }
+
+            if state.live.is_any_enabled() {
+                let remove_btn = neutral_button("Remove all", theme);
+                if ui.add_enabled(!applying, remove_btn).clicked() {
+                    state.start_apply(ctx, IntegrationConfig::empty(), true);
+                }
+            }
+
+            if dirty {
+                let revert_btn = neutral_button("Revert", theme);
+                if ui.add_enabled(!applying, revert_btn).clicked() {
+                    state.draft = state.live.clone();
+                    if matches!(state.op, IntegrationOpState::Failed(_)) {
+                        state.op = IntegrationOpState::Idle;
+                    }
+                }
+            }
+        });
+    });
+}
+
+fn neutral_button(label: &str, theme: &Theme) -> Button<'static> {
+    Button::new(RichText::new(label.to_owned()).color(theme.text))
+        .fill(theme.control)
+        .stroke(Stroke::new(1.0, theme.line_strong))
+        .corner_radius(CornerRadius::same(4))
+}

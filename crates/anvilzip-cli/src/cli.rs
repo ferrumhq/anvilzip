@@ -19,7 +19,9 @@ GUI & shell actions (unified `anvilzip` binary):
   anvilzip --add <PATH>...                  Open the Create Archive dialog for paths
   anvilzip --quick-zip <PATH>...            Immediately create a .zip archive next to input paths
   anvilzip --test <ARCHIVE>...              Test archive integrity inside the OS sandbox
-  anvilzip --args-file <FILE>               Load a shell action from a NUL-delimited args file";
+  anvilzip --args-file <FILE>               Load a shell action from a NUL-delimited args file
+  anvilzip --setup-integration              Open Settings -> Integration to configure Explorer & shortcuts
+  anvilzip --remove-integration             Remove per-user Windows associations, shortcuts, and PATH entry";
 
 #[derive(Debug, Parser)]
 #[command(

@@ -159,6 +159,10 @@ impl AnvilZipApp {
     fn apply_launch_action(&mut self, action: GuiLaunchAction, fallback_dir: &Path, ctx: &Context) {
         match action {
             GuiLaunchAction::Default => self.load_local_dir(fallback_dir, None, ctx),
+            GuiLaunchAction::SetupIntegration => {
+                self.load_local_dir(fallback_dir, None, ctx);
+                self.settings_dialog.open_integration_setup();
+            }
             GuiLaunchAction::OpenPath(target) => self.open_initial_path(&target, ctx),
             GuiLaunchAction::ExtractHere(archives) => {
                 self.launch_batch_extract_action(archives, false, fallback_dir, ctx);

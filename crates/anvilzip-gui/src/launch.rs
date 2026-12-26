@@ -12,6 +12,7 @@ const MAX_ARGS_FILE_BYTES: u64 = 8 * 1024 * 1024;
 pub enum StartupMode {
     SandboxWorker,
     ViewerWatch,
+    RemoveIntegration,
     Cli,
     Gui(GuiLaunchAction),
 }
@@ -19,6 +20,7 @@ pub enum StartupMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GuiLaunchAction {
     Default,
+    SetupIntegration,
     OpenPath(PathBuf),
     ExtractHere(Vec<PathBuf>),
     ExtractToSubdir(Vec<PathBuf>),
@@ -46,6 +48,13 @@ pub fn parse_startup_mode(args: &[OsString]) -> std::result::Result<StartupMode,
     }
 
     if let Some(flag) = first.to_str() {
+        if flag == "--remove-integration" {
+            return parse_no_args(flag, &args[2..]).map(|()| StartupMode::RemoveIntegration);
+        }
+        if flag == "--setup-integration" {
+            return parse_no_args(flag, &args[2..])
+                .map(|()| StartupMode::Gui(GuiLaunchAction::SetupIntegration));
+        }
         if flag == "--args-file" {
             let path = parse_single_path_arg(flag, &args[2..])?;
             return parse_args_file(&path).map(StartupMode::Gui);
@@ -166,6 +175,14 @@ pub fn parse_args_file(path: &Path) -> std::result::Result<GuiLaunchAction, Stri
     match parse_shell_flag(flag, &rest) {
         Some(result) => result,
         None => Err(format!("disallowed action `{flag}` in args file")),
+    }
+}
+
+fn parse_no_args(flag: &str, rest: &[OsString]) -> std::result::Result<(), String> {
+    if rest.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("`{flag}` does not accept any arguments"))
     }
 }
 
@@ -347,6 +364,14 @@ mod tests {
                 PathBuf::from("dir"),
             ])))
         );
+        assert_eq!(
+            parse_startup_mode(&os_args(&["anvilzip", "--setup-integration"])),
+            Ok(StartupMode::Gui(GuiLaunchAction::SetupIntegration))
+        );
+        assert_eq!(
+            parse_startup_mode(&os_args(&["anvilzip", "--remove-integration"])),
+            Ok(StartupMode::RemoveIntegration)
+        );
     }
 
     #[test]
@@ -355,6 +380,8 @@ mod tests {
         assert!(unknown.contains("--help") && unknown.contains("--open"));
 
         for invalid in [
+            os_args(&["anvilzip", "--setup-integration", "extra"]),
+            os_args(&["anvilzip", "--remove-integration", "extra"]),
             os_args(&["anvilzip", "--open"]),
             os_args(&["anvilzip", "--open", "a.zip", "b.zip"]),
             os_args(&["anvilzip", "--extract-here"]),
@@ -421,6 +448,8 @@ mod tests {
         for payload in [
             format!("{}\0", anvilzip_sandbox::WORKER_FLAG),
             format!("{VIEWER_WATCH_FLAG}\0"),
+            "--setup-integration\0".to_owned(),
+            "--remove-integration\0".to_owned(),
             "--args-file\0nested.args\0".to_owned(),
             "pack\0out.zip\0in.txt\0".to_owned(),
             "plain_path.zip\0".to_owned(),
