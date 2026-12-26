@@ -5,7 +5,7 @@ use egui::{
     Button, CollapsingHeader, CornerRadius, DragValue, RichText, Slider, Stroke, TextEdit, Ui, Vec2,
 };
 
-use super::add::AddDialogState;
+use super::add::{AddDialogState, CompressionPreset};
 use crate::icons::Icon;
 use crate::pack::{MAX_7Z_SOLID_BLOCK_MIB, SevenZMode, ZipMode, max_pack_threads};
 use crate::theme::Theme;
@@ -15,6 +15,8 @@ pub(super) fn render_format_options(ui: &mut Ui, theme: &Theme, state: &mut AddD
         ArchiveFormat::Zip => render_zip_options(ui, theme, state),
         ArchiveFormat::SevenZ => render_seven_z_options(ui, theme, state),
         ArchiveFormat::TarZst => {
+            render_preset_row(ui, theme, state);
+            ui.add_space(6.0);
             state.compression_level = state.compression_level.clamp(1, 22);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Zstd level").color(theme.text_2));
@@ -28,6 +30,8 @@ pub(super) fn render_format_options(ui: &mut Ui, theme: &Theme, state: &mut AddD
             );
         }
         ArchiveFormat::Tar => {
+            render_preset_row(ui, theme, state);
+            ui.add_space(6.0);
             ui.label(
                 RichText::new("Uncompressed POSIX/GNU tar container.")
                     .size(12.0)
@@ -36,6 +40,53 @@ pub(super) fn render_format_options(ui: &mut Ui, theme: &Theme, state: &mut AddD
         }
         _ => {}
     }
+}
+
+fn render_preset_row(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState) {
+    let active = state.active_preset();
+    ui.label(RichText::new("Compression preset").color(theme.text_2));
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        for (preset, label) in [
+            (CompressionPreset::Store, "Store"),
+            (CompressionPreset::Fast, "Fast"),
+            (CompressionPreset::Normal, "Normal"),
+            (CompressionPreset::Ultra, "Ultra"),
+        ] {
+            let disabled_tip = match (state.format, preset) {
+                (ArchiveFormat::TarZst, CompressionPreset::Store) => {
+                    Some("Use .tar for uncompressed archives")
+                }
+                (ArchiveFormat::Tar, p) if p != CompressionPreset::Store => {
+                    Some("Tar containers are uncompressed")
+                }
+                _ => None,
+            };
+            let enabled = disabled_tip.is_none();
+            let selected = active == Some(preset);
+            let fill = if selected {
+                theme.selected
+            } else {
+                theme.control
+            };
+            let stroke = if selected {
+                Stroke::new(1.0, theme.accent)
+            } else {
+                Stroke::new(1.0, theme.line)
+            };
+            let fg = if enabled { theme.text } else { theme.text_off };
+            let btn = Button::new(RichText::new(label).color(fg))
+                .fill(fill)
+                .stroke(stroke)
+                .corner_radius(CornerRadius::same(4));
+            let resp = ui.add_enabled(enabled, btn);
+            if let Some(tip) = disabled_tip {
+                resp.on_disabled_hover_text(tip);
+            } else if resp.clicked() {
+                state.apply_preset(preset);
+            }
+        }
+    });
 }
 
 fn render_zip_options(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState) {
@@ -52,6 +103,8 @@ fn render_zip_options(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState) {
             }
         }
     });
+    ui.add_space(6.0);
+    render_preset_row(ui, theme, state);
     ui.add_space(6.0);
     match state.zip_mode {
         ZipMode::Deflate => {
@@ -100,6 +153,8 @@ fn render_seven_z_options(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState
             }
         }
     });
+    ui.add_space(6.0);
+    render_preset_row(ui, theme, state);
     ui.add_space(6.0);
     match state.seven_z_mode {
         SevenZMode::Lzma2 => {
@@ -192,10 +247,6 @@ pub(super) fn render_more_options(ui: &mut Ui, state: &mut AddDialogState) {
             ui.checkbox(
                 &mut state.test_after_creation,
                 "Test archive integrity after creation",
-            );
-            ui.checkbox(
-                &mut state.delete_sources_after_creation,
-                "Move source files to Recycle Bin / Trash after archiving",
             );
         });
 }
