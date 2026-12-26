@@ -16,6 +16,14 @@ use crate::pack::{MAX_7Z_SOLID_BLOCK_MIB, PackJobSpec, SevenZMode, ZipMode, defa
 use crate::settings::GuiSettings;
 use crate::theme::Theme;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompressionPreset {
+    Store,
+    Fast,
+    Normal,
+    Ultra,
+}
+
 #[allow(clippy::struct_excessive_bools)]
 pub struct AddDialogState {
     pub inputs: Vec<PathBuf>,
@@ -82,7 +90,10 @@ impl AddDialogState {
                 ZipMode::Store => 0,
                 ZipMode::Zstd => 3,
             },
-            ArchiveFormat::SevenZ => 5,
+            ArchiveFormat::SevenZ => match self.seven_z_mode {
+                SevenZMode::Lzma2 => 5,
+                SevenZMode::Store => 0,
+            },
             ArchiveFormat::Tar => 0,
             _ => 3,
         };
@@ -104,6 +115,96 @@ impl AddDialogState {
             ZipMode::Zstd => 3,
         };
         self.error = None;
+    }
+
+    pub fn apply_preset(&mut self, preset: CompressionPreset) {
+        match self.format {
+            ArchiveFormat::Zip => match preset {
+                CompressionPreset::Store => {
+                    self.zip_mode = ZipMode::Store;
+                    self.compression_level = 0;
+                }
+                CompressionPreset::Fast | CompressionPreset::Normal | CompressionPreset::Ultra => {
+                    if self.zip_mode == ZipMode::Store {
+                        self.zip_mode = ZipMode::Deflate;
+                    }
+                    self.compression_level = match (self.zip_mode, preset) {
+                        (ZipMode::Deflate | ZipMode::Zstd, CompressionPreset::Fast) => 1,
+                        (ZipMode::Deflate, CompressionPreset::Normal) => 6,
+                        (ZipMode::Deflate, CompressionPreset::Ultra) => 9,
+                        (ZipMode::Zstd, CompressionPreset::Normal) => 3,
+                        (ZipMode::Zstd, CompressionPreset::Ultra) => 19,
+                        _ => 0,
+                    };
+                }
+            },
+            ArchiveFormat::SevenZ => match preset {
+                CompressionPreset::Store => {
+                    self.seven_z_mode = SevenZMode::Store;
+                    self.compression_level = 0;
+                }
+                CompressionPreset::Fast => {
+                    self.seven_z_mode = SevenZMode::Lzma2;
+                    self.compression_level = 1;
+                    self.solid_block_mib = 16;
+                }
+                CompressionPreset::Normal => {
+                    self.seven_z_mode = SevenZMode::Lzma2;
+                    self.compression_level = 5;
+                    self.solid_block_mib = 16;
+                }
+                CompressionPreset::Ultra => {
+                    self.seven_z_mode = SevenZMode::Lzma2;
+                    self.compression_level = 9;
+                    self.solid_block_mib = 32;
+                }
+            },
+            ArchiveFormat::TarZst => match preset {
+                CompressionPreset::Store => return,
+                CompressionPreset::Fast => self.compression_level = 1,
+                CompressionPreset::Normal => self.compression_level = 3,
+                CompressionPreset::Ultra => self.compression_level = 19,
+            },
+            ArchiveFormat::Tar if preset == CompressionPreset::Store => {
+                self.compression_level = 0;
+            }
+            _ => return,
+        }
+        self.error = None;
+    }
+
+    #[must_use]
+    pub const fn active_preset(&self) -> Option<CompressionPreset> {
+        match self.format {
+            ArchiveFormat::Zip => match (self.zip_mode, self.compression_level) {
+                (ZipMode::Store, _) => Some(CompressionPreset::Store),
+                (ZipMode::Deflate | ZipMode::Zstd, 1) => Some(CompressionPreset::Fast),
+                (ZipMode::Deflate, 6) | (ZipMode::Zstd, 3) => Some(CompressionPreset::Normal),
+                (ZipMode::Deflate, 9) | (ZipMode::Zstd, 19) => Some(CompressionPreset::Ultra),
+                _ => None,
+            },
+            ArchiveFormat::SevenZ => {
+                match (
+                    self.seven_z_mode,
+                    self.compression_level,
+                    self.solid_block_mib,
+                ) {
+                    (SevenZMode::Store, _, _) => Some(CompressionPreset::Store),
+                    (SevenZMode::Lzma2, 1, 16) => Some(CompressionPreset::Fast),
+                    (SevenZMode::Lzma2, 5, 16) => Some(CompressionPreset::Normal),
+                    (SevenZMode::Lzma2, 9, 32) => Some(CompressionPreset::Ultra),
+                    _ => None,
+                }
+            }
+            ArchiveFormat::TarZst => match self.compression_level {
+                1 => Some(CompressionPreset::Fast),
+                3 => Some(CompressionPreset::Normal),
+                19 => Some(CompressionPreset::Ultra),
+                _ => None,
+            },
+            ArchiveFormat::Tar => Some(CompressionPreset::Store),
+            _ => None,
+        }
     }
 
     fn to_job_spec(&self) -> Result<PackJobSpec, String> {
@@ -209,6 +310,11 @@ fn render_add_body(
     ui.add_space(10.0);
     render_password_section(ui, theme, state);
     ui.add_space(8.0);
+    ui.checkbox(
+        &mut state.delete_sources_after_creation,
+        "Move source files to Recycle Bin / Trash after archiving",
+    );
+    ui.add_space(8.0);
     render_more_options(ui, state);
 
     if let Some(err) = &state.error {
@@ -312,4 +418,98 @@ fn render_output_path(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState) ->
         }
     });
     submitted_enter
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn new_state() -> AddDialogState {
+        AddDialogState::new(
+            vec![PathBuf::from("/tmp/sample.txt")],
+            Path::new("/tmp"),
+            &GuiSettings::default(),
+        )
+    }
+
+    #[test]
+    fn zip_presets_switch_modes_levels_and_clear_on_custom_level() {
+        let mut state = new_state();
+        assert_eq!(state.format, ArchiveFormat::Zip);
+        assert_eq!(state.active_preset(), Some(CompressionPreset::Normal));
+
+        state.apply_preset(CompressionPreset::Store);
+        assert_eq!(state.zip_mode, ZipMode::Store);
+        assert_eq!(state.compression_level, 0);
+        assert_eq!(state.active_preset(), Some(CompressionPreset::Store));
+
+        // Pressing Fast/Normal/Ultra from Store switches back to Deflate.
+        state.apply_preset(CompressionPreset::Fast);
+        assert_eq!(state.zip_mode, ZipMode::Deflate);
+        assert_eq!(state.compression_level, 1);
+        assert_eq!(state.active_preset(), Some(CompressionPreset::Fast));
+
+        state.apply_preset(CompressionPreset::Ultra);
+        assert_eq!(state.zip_mode, ZipMode::Deflate);
+        assert_eq!(state.compression_level, 9);
+        assert_eq!(state.active_preset(), Some(CompressionPreset::Ultra));
+
+        state.compression_level = 4;
+        assert_eq!(state.active_preset(), None);
+
+        state.set_zip_mode(ZipMode::Zstd);
+        assert_eq!(state.active_preset(), Some(CompressionPreset::Normal));
+        state.apply_preset(CompressionPreset::Fast);
+        assert_eq!(state.compression_level, 1);
+        assert_eq!(state.active_preset(), Some(CompressionPreset::Fast));
+        state.apply_preset(CompressionPreset::Ultra);
+        assert_eq!(state.compression_level, 19);
+        assert_eq!(state.active_preset(), Some(CompressionPreset::Ultra));
+    }
+
+    #[test]
+    fn seven_z_tar_zst_and_tar_presets_apply_and_report_active_state() {
+        let mut state = new_state();
+
+        state.set_format(ArchiveFormat::SevenZ);
+        assert_eq!(state.active_preset(), Some(CompressionPreset::Normal));
+        state.apply_preset(CompressionPreset::Store);
+        assert_eq!(state.seven_z_mode, SevenZMode::Store);
+        assert_eq!(state.compression_level, 0);
+        assert_eq!(state.active_preset(), Some(CompressionPreset::Store));
+
+        state.apply_preset(CompressionPreset::Fast);
+        assert_eq!(state.seven_z_mode, SevenZMode::Lzma2);
+        assert_eq!(state.compression_level, 1);
+        assert_eq!(state.solid_block_mib, 16);
+        assert_eq!(state.active_preset(), Some(CompressionPreset::Fast));
+
+        state.apply_preset(CompressionPreset::Ultra);
+        assert_eq!(state.seven_z_mode, SevenZMode::Lzma2);
+        assert_eq!(state.compression_level, 9);
+        assert_eq!(state.solid_block_mib, 32);
+        assert_eq!(state.active_preset(), Some(CompressionPreset::Ultra));
+
+        state.solid_block_mib = 64;
+        assert_eq!(state.active_preset(), None);
+
+        state.set_format(ArchiveFormat::TarZst);
+        assert_eq!(state.active_preset(), Some(CompressionPreset::Normal));
+        state.apply_preset(CompressionPreset::Store);
+        assert_eq!(state.compression_level, 3);
+        state.apply_preset(CompressionPreset::Fast);
+        assert_eq!(state.compression_level, 1);
+        assert_eq!(state.active_preset(), Some(CompressionPreset::Fast));
+        state.apply_preset(CompressionPreset::Ultra);
+        assert_eq!(state.compression_level, 19);
+        assert_eq!(state.active_preset(), Some(CompressionPreset::Ultra));
+        state.compression_level = 11;
+        assert_eq!(state.active_preset(), None);
+
+        state.set_format(ArchiveFormat::Tar);
+        assert_eq!(state.active_preset(), Some(CompressionPreset::Store));
+        state.apply_preset(CompressionPreset::Ultra);
+        assert_eq!(state.compression_level, 0);
+        assert_eq!(state.active_preset(), Some(CompressionPreset::Store));
+    }
 }
