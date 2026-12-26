@@ -50,6 +50,23 @@ fn main() -> ExitCode {
                 }
             };
         }
+        Ok(StartupMode::RemoveIntegration) => {
+            return match std::env::current_exe() {
+                Ok(exe) => match anvilzip_sandbox::remove_all_integration(&exe) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(err) => {
+                        warn!(error = %err, "failed to remove system integration");
+                        eprintln!("failed to remove system integration: {err}");
+                        ExitCode::FAILURE
+                    }
+                },
+                Err(err) => {
+                    warn!(error = %err, "failed to resolve current executable path");
+                    eprintln!("failed to resolve current executable path: {err}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
         Ok(StartupMode::Cli) => return anvilzip_cli::run_from_args(args),
         Ok(StartupMode::Gui(action)) => action,
         Err(msg) => {

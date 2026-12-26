@@ -7,6 +7,7 @@ mod info_props;
 pub mod misc;
 pub mod progress;
 pub mod settings;
+mod settings_integration;
 mod settings_tabs;
 pub mod viewer;
 mod viewer_panels;
