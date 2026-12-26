@@ -173,7 +173,7 @@ impl AnvilZipApp {
 impl AnvilZipApp {
     fn handle_toolbar_action(&mut self, action: ToolbarAction, ctx: &Context) {
         match action {
-            ToolbarAction::AddArchive => self.open_add_dialog(),
+            ToolbarAction::AddArchive => self.open_add_dialog(ctx),
             ToolbarAction::OpenArchive => {
                 if let Some(path) = self.selected_single_local_file() {
                     self.start_archive_list(
@@ -279,7 +279,7 @@ impl AnvilZipApp {
             RowContextCommand::CopyFiles => self.copy_selected_files(ctx),
             RowContextCommand::CopyPaths => self.copy_selected_paths(),
             RowContextCommand::PasteFiles => self.paste_clipboard_files(ctx),
-            RowContextCommand::AddArchive => self.open_add_dialog(),
+            RowContextCommand::AddArchive => self.open_add_dialog(ctx),
             RowContextCommand::ExtractDialog => self.open_extract_dialog(),
             RowContextCommand::ExtractHere => self.start_extract_here(ctx),
             RowContextCommand::TestArchive => self.start_test_archive(ctx),
@@ -294,14 +294,15 @@ impl AnvilZipApp {
 
     fn show_top_chrome(&mut self, ui: &mut egui::Ui, ctx: &Context, theme: &Theme) {
         let busy = self.is_busy();
-        let can_add = !busy && !self.location.is_in_archive();
+        let in_archive = self.location.is_in_archive();
+        let can_add = !busy && (!in_archive || self.can_mutate_open_archive());
         let can_extract = !busy && self.can_extract_current();
         let can_view = self.can_view_selected();
         let accent = if busy {
             None
         } else if can_extract {
             Some(AccentCommand::Extract)
-        } else if can_add && !self.selected.is_empty() {
+        } else if can_add && !in_archive && !self.selected.is_empty() {
             Some(AccentCommand::Add)
         } else {
             None
@@ -457,6 +458,7 @@ impl AnvilZipApp {
                     sort: self.sort,
                     flags: TableFlags {
                         in_archive: self.location.is_in_archive(),
+                        can_mutate_archive: self.can_mutate_open_archive(),
                         searching,
                         has_up_row: self.nav_caps().can_up && !searching,
                     },

@@ -45,6 +45,7 @@ pub(super) fn render_row_context_menu(
     configure_menu_ui(ui);
     let mut chosen = None;
     let in_archive = view.flags.in_archive;
+    let can_mutate = in_archive && view.flags.can_mutate_archive;
     let multi = view.selected.len() > 1 && view.selected.contains(&item.key);
     let can_open = !multi
         && (matches!(item.kind, RowKind::Folder | RowKind::File)
@@ -84,6 +85,9 @@ pub(super) fn render_row_context_menu(
     if !in_archive && menu_row(ui, theme, "Add to archive...", "Alt+A", !view.busy) {
         chosen = Some(RowContextCommand::AddArchive);
     }
+    if can_mutate && menu_row(ui, theme, "Add files...", "Alt+A", !view.busy) {
+        chosen = Some(RowContextCommand::AddArchive);
+    }
     if can_archive_ops {
         if menu_row(ui, theme, "Extract here", "Alt+W", !view.busy) {
             chosen = Some(RowContextCommand::ExtractHere);
@@ -96,9 +100,12 @@ pub(super) fn render_row_context_menu(
         }
     }
 
-    if !in_archive {
+    if !in_archive || can_mutate {
         ui.separator();
-        if !multi && menu_row(ui, theme, "Rename", "F2", !view.busy) {
+        if !multi
+            && (!in_archive || !matches!(item.kind, RowKind::Link))
+            && menu_row(ui, theme, "Rename", "F2", !view.busy)
+        {
             chosen = Some(RowContextCommand::Rename);
         }
         if menu_row(ui, theme, "Delete", "Del", !view.busy) {
@@ -136,6 +143,15 @@ pub(super) fn render_empty_context_menu(
     configure_menu_ui(ui);
     let mut chosen = None;
     if view.flags.in_archive {
+        if view.flags.can_mutate_archive {
+            if menu_row(ui, theme, "Add files...", "Alt+A", !view.busy) {
+                chosen = Some(RowContextCommand::AddArchive);
+            }
+            if menu_row(ui, theme, "New folder...", "Ctrl+Shift+N", !view.busy) {
+                chosen = Some(RowContextCommand::NewFolder);
+            }
+            ui.separator();
+        }
         if menu_row(ui, theme, "Extract all...", "Alt+E", !view.busy) {
             chosen = Some(RowContextCommand::ExtractDialog);
         }

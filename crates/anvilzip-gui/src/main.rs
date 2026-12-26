@@ -11,6 +11,7 @@ mod fs_model;
 mod icons;
 mod jobs;
 mod launch;
+mod mutate;
 mod pack;
 mod security;
 mod settings;

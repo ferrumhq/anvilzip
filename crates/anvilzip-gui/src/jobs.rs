@@ -14,6 +14,9 @@ use tracing::warn;
 use zeroize::Zeroizing;
 
 use crate::fs_model::format_size;
+use crate::mutate::{
+    ArchiveMutationJobSpec, ArchiveMutationOp, ArchiveMutationOutcome, run_archive_mutation_job,
+};
 use crate::pack::{PackJobSpec, PackOutcome, run_pack_job};
 use crate::viewer::{ViewJobSpec, ViewMode, ViewOutcome, ViewSource, run_view_job};
 
@@ -58,6 +61,7 @@ pub enum JobSpec {
     CopyFromArchive(CopyArchiveJobSpec),
     Test(TestJobSpec),
     Pack(Box<PackJobSpec>),
+    Mutate(Box<ArchiveMutationJobSpec>),
     View(Box<ViewJobSpec>),
 }
 
@@ -69,6 +73,11 @@ impl JobSpec {
             Self::CopyFromArchive(_) => {}
             Self::Test(spec) => spec.password = Some(password),
             Self::Pack(spec) => spec.password = Some(password),
+            Self::Mutate(spec) => {
+                if spec.format == ArchiveFormat::SevenZ {
+                    spec.password = Some(password);
+                }
+            }
             Self::View(spec) => {
                 if let ViewSource::Archive {
                     password: entry_pwd,
@@ -89,6 +98,7 @@ impl JobSpec {
             Self::CopyFromArchive(spec) => &spec.archive_path,
             Self::Test(spec) => &spec.archive_path,
             Self::Pack(spec) => &spec.output_path,
+            Self::Mutate(spec) => &spec.archive_path,
             Self::View(spec) => match &spec.source {
                 ViewSource::Local { path } => path,
                 ViewSource::Archive { archive_path, .. } => archive_path,
@@ -132,6 +142,19 @@ impl JobSpec {
                     .parent()
                     .map_or_else(String::new, |p| p.display().to_string());
                 (format!("Creating {name}"), dir)
+            }
+            Self::Mutate(spec) => {
+                let name = file_name_string(&spec.archive_path);
+                let title = match &spec.op {
+                    ArchiveMutationOp::AddInputs { .. } => format!("Updating {name}"),
+                    ArchiveMutationOp::DeleteEntries { .. } => format!("Deleting from {name}"),
+                    ArchiveMutationOp::RenameEntry { .. } => format!("Renaming in {name}"),
+                    ArchiveMutationOp::CreateFolder { .. } => format!("Creating folder in {name}"),
+                };
+                (
+                    title,
+                    "Rebuilding and verifying archive in sandbox".to_owned(),
+                )
             }
             Self::View(spec) => match (&spec.source, spec.mode) {
                 (ViewSource::Local { .. }, ViewMode::AlwaysPreview) => (
@@ -183,6 +206,7 @@ pub enum JobSuccess {
         bytes: u64,
     },
     Packed(PackOutcome),
+    Mutated(ArchiveMutationOutcome),
     Viewed(ViewOutcome),
 }
 
@@ -228,6 +252,12 @@ impl ActiveJob {
                     send_progress(&tx, &repaint, progress);
                 })
                 .map(JobSuccess::Packed),
+                JobSpec::Mutate(s) => {
+                    run_archive_mutation_job(&s, &worker_cancel, &worker_flag, |progress| {
+                        send_progress(&tx, &repaint, progress);
+                    })
+                    .map(JobSuccess::Mutated)
+                }
                 JobSpec::View(s) => run_view_job(*s, &worker_cancel, |progress| {
                     send_progress(&tx, &repaint, progress);
                 })
