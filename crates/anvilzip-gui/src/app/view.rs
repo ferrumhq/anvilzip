@@ -175,7 +175,7 @@ impl AnvilZipApp {
         match action {
             ToolbarAction::AddArchive => self.open_add_dialog(ctx),
             ToolbarAction::OpenArchive => {
-                if let Some(path) = self.selected_single_local_file() {
+                if let Some((path, _)) = self.selected_single_archive() {
                     self.start_archive_list(
                         path,
                         None::<ArchiveFormat>,
@@ -546,6 +546,7 @@ impl eframe::App for AnvilZipApp {
         self.poll_pending_list();
         self.poll_folder_size_jobs(&ctx);
         self.poll_active_job(&ctx);
+        self.sync_window_title(&ctx);
         let (theme, dark) = self.resolve_theme(&ctx);
         self.system_icons.sync_environment(&ctx, dark);
         self.system_icons.poll(&ctx);

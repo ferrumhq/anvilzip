@@ -11,7 +11,7 @@ const AFTER_HELP: &str = "\
 GUI & shell actions (unified `anvilzip` binary):
   anvilzip                                  Launch the desktop archive manager
   anvilzip [PATH]                           Open a folder, archive, or container in the GUI
-  anvilzip --open <PATH>                    Open a folder, archive, or container in the GUI
+  anvilzip --open <PATH>...                 Open folder(s), archive(s), or files in the GUI
   anvilzip --extract-here <ARCHIVE>...      Extract container(s) next to themselves in the GUI
   anvilzip --extract-to-subdir <ARCHIVE>... Smart-extract container(s) into subfolder(s) in the GUI
   anvilzip --extract-each <ARCHIVE>...      Alias for --extract-to-subdir

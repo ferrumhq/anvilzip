@@ -25,7 +25,7 @@ pub enum StartupMode {
 pub enum GuiLaunchAction {
     Default,
     SetupIntegration,
-    OpenPath(PathBuf),
+    OpenPaths(Vec<PathBuf>),
     ExtractHere(Vec<PathBuf>),
     ExtractToSubdir(Vec<PathBuf>),
     ExtractTo(PathBuf),
@@ -82,9 +82,9 @@ pub fn parse_startup_mode(args: &[OsString]) -> std::result::Result<StartupMode,
     }
 
     if args.len() == 2 {
-        Ok(StartupMode::Gui(GuiLaunchAction::OpenPath(PathBuf::from(
-            first,
-        ))))
+        Ok(StartupMode::Gui(GuiLaunchAction::OpenPaths(vec![
+            PathBuf::from(first),
+        ])))
     } else {
         let paths = args[1..].iter().map(PathBuf::from).collect();
         Ok(StartupMode::Gui(GuiLaunchAction::AddInputs(paths)))
@@ -96,7 +96,7 @@ fn parse_shell_flag(
     rest: &[OsString],
 ) -> Option<std::result::Result<GuiLaunchAction, String>> {
     let result = match flag {
-        "--open" => parse_single_path_arg(flag, rest).map(GuiLaunchAction::OpenPath),
+        "--open" => parse_multi_path_args(flag, rest).map(GuiLaunchAction::OpenPaths),
         "--extract-here" => parse_multi_path_args(flag, rest).map(GuiLaunchAction::ExtractHere),
         "--extract-to-subdir" | "--extract-each" => {
             parse_multi_path_args(flag, rest).map(GuiLaunchAction::ExtractToSubdir)
@@ -389,15 +389,15 @@ mod tests {
         );
         assert_eq!(
             parse_startup_mode(&os_args(&["anvilzip", "archive.zip"])),
-            Ok(StartupMode::Gui(GuiLaunchAction::OpenPath(PathBuf::from(
-                "archive.zip"
-            ))))
+            Ok(StartupMode::Gui(GuiLaunchAction::OpenPaths(vec![
+                PathBuf::from("archive.zip")
+            ])))
         );
         assert_eq!(
             parse_startup_mode(&os_args(&["anvilzip", "./pack"])),
-            Ok(StartupMode::Gui(GuiLaunchAction::OpenPath(PathBuf::from(
-                "./pack"
-            ))))
+            Ok(StartupMode::Gui(GuiLaunchAction::OpenPaths(vec![
+                PathBuf::from("./pack")
+            ])))
         );
         assert_eq!(
             parse_startup_mode(&os_args(&["anvilzip", "a.txt", "b.txt"])),
@@ -412,9 +412,16 @@ mod tests {
     fn shell_flags_parse_valid_arguments() {
         assert_eq!(
             parse_startup_mode(&os_args(&["anvilzip", "--open", "-dash.zip"])),
-            Ok(StartupMode::Gui(GuiLaunchAction::OpenPath(PathBuf::from(
-                "-dash.zip"
-            ))))
+            Ok(StartupMode::Gui(GuiLaunchAction::OpenPaths(vec![
+                PathBuf::from("-dash.zip")
+            ])))
+        );
+        assert_eq!(
+            parse_startup_mode(&os_args(&["anvilzip", "--open", "a.png", "desktop.ini"])),
+            Ok(StartupMode::Gui(GuiLaunchAction::OpenPaths(vec![
+                PathBuf::from("a.png"),
+                PathBuf::from("desktop.ini"),
+            ])))
         );
         assert_eq!(
             parse_startup_mode(&os_args(&["anvilzip", "--extract-here", "bundle.7z"])),
@@ -502,7 +509,6 @@ mod tests {
             os_args(&["anvilzip", "--setup-integration", "extra"]),
             os_args(&["anvilzip", "--remove-integration", "extra"]),
             os_args(&["anvilzip", "--open"]),
-            os_args(&["anvilzip", "--open", "a.zip", "b.zip"]),
             os_args(&["anvilzip", "--extract-here"]),
             os_args(&["anvilzip", "--extract-to-subdir"]),
             os_args(&["anvilzip", "--extract-each"]),
@@ -545,6 +551,24 @@ mod tests {
             !file.exists(),
             "consumed args file must be unlinked after valid header check"
         );
+
+        let multi_open = dir.path().join("open_multi.args");
+        let mut open_content = ARGS_FILE_MAGIC.to_vec();
+        open_content.extend_from_slice(b"--open\0photo.png\0desktop.ini\0");
+        fs::write(&multi_open, open_content).expect("write multi-open args file");
+        let parsed_open = parse_startup_mode(&[
+            OsString::from("anvilzip"),
+            OsString::from("--args-file"),
+            multi_open.as_os_str().to_os_string(),
+        ]);
+        assert_eq!(
+            parsed_open,
+            Ok(StartupMode::Gui(GuiLaunchAction::OpenPaths(vec![
+                PathBuf::from("photo.png"),
+                PathBuf::from("desktop.ini"),
+            ])))
+        );
+        assert!(!multi_open.exists());
     }
 
     #[test]

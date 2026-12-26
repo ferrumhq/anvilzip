@@ -113,6 +113,7 @@ pub(super) struct PendingList {
     pub password_used: Option<Zeroizing<String>>,
     pub cache_key: Option<ArchiveCacheKey>,
     pub record_history: bool,
+    pub fallback_select_on_unsupported: bool,
     pub cancel: CancelHandle,
     pub rx: Receiver<anvilzip_types::Result<(ArchiveFormat, Vec<EntryMetadata>)>>,
 }
@@ -141,6 +142,28 @@ impl AnvilZipApp {
         inner_dir: Vec<String>,
         password: Option<Zeroizing<String>>,
         record_history: bool,
+        ctx: &Context,
+    ) {
+        self.start_archive_list_with_fallback(
+            archive_path,
+            format_hint,
+            inner_dir,
+            password,
+            record_history,
+            false,
+            ctx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn start_archive_list_with_fallback(
+        &mut self,
+        archive_path: PathBuf,
+        format_hint: impl Into<Option<ArchiveFormat>>,
+        inner_dir: Vec<String>,
+        password: Option<Zeroizing<String>>,
+        record_history: bool,
+        fallback_select_on_unsupported: bool,
         ctx: &Context,
     ) {
         let format_hint = format_hint.into();
@@ -193,6 +216,7 @@ impl AnvilZipApp {
             password_used: password,
             cache_key,
             record_history,
+            fallback_select_on_unsupported,
             cancel,
             rx,
         });
@@ -239,6 +263,8 @@ impl AnvilZipApp {
                 self.open_password_prompt(finished, true);
             }
             Err(AnvilZipError::Io(err)) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(AnvilZipError::UnsupportedFormat(_)) if finished.fallback_select_on_unsupported => {
+            }
             Err(err) => {
                 self.banner_error = Some(format!(
                     "Failed to open `{}`: {err}",

@@ -45,7 +45,7 @@ fn version_and_help_succeed_headless() {
         "list",
         "extract-one",
         "verify-security",
-        "--open",
+        "--open <PATH>...",
         "--extract-here",
         "--extract-to-subdir",
         "--extract-each",
@@ -120,7 +120,13 @@ fn unknown_and_malformed_flags_fail_without_launching_gui() {
     let missing_add = anvilzip(&["--add"]);
     assert!(!missing_add.status.success());
 
-    for flag in ["--extract-each", "--quick-zip", "--test", "--args-file"] {
+    for flag in [
+        "--open",
+        "--extract-each",
+        "--quick-zip",
+        "--test",
+        "--args-file",
+    ] {
         let out = anvilzip(&[flag]);
         assert!(
             !out.status.success(),
@@ -196,6 +202,32 @@ fn unknown_and_malformed_flags_fail_without_launching_gui() {
         !disallowed.exists(),
         "consumed args file with valid magic header should be unlinked"
     );
+}
+
+#[test]
+fn open_flag_requires_paths_in_cli_and_args_file() {
+    let cli_out = anvilzip(&["--open"]);
+    assert!(!cli_out.status.success());
+    let cli_err = String::from_utf8_lossy(&cli_out.stderr);
+    assert!(
+        cli_err.contains("--open"),
+        "expected `--open` error in stderr, got: {cli_err}"
+    );
+
+    let dir = TempDir::new().unwrap();
+    let empty_open_args = dir.path().join("empty_open.args");
+    let mut payload = b"ANVILZIP-ARGS-V1\0".to_vec();
+    payload.extend_from_slice(b"--open\0");
+    fs::write(&empty_open_args, payload).unwrap();
+
+    let args_out = anvilzip(&["--args-file", empty_open_args.to_str().unwrap()]);
+    assert!(!args_out.status.success());
+    let args_err = String::from_utf8_lossy(&args_out.stderr);
+    assert!(
+        args_err.contains("--open"),
+        "expected `--open` error for empty args-file, got: {args_err}"
+    );
+    assert!(!empty_open_args.exists());
 }
 
 #[test]

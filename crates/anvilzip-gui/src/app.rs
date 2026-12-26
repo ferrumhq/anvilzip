@@ -21,8 +21,8 @@ use crate::folder_size::{
 };
 use crate::fs_model::{
     ArchiveTree, BrowserRow, Location, ResolvedAddress, RowKind, SortKey, SortSpec,
-    build_computer_rows, display_clean_path, filter_local_rows, read_local_dir_with_hidden,
-    resolve_address_input, sort_rows, strip_verbatim_prefix,
+    build_computer_rows, detect_openable_archive, display_clean_path, filter_local_rows,
+    read_local_dir_with_hidden, resolve_address_input, sort_rows, strip_verbatim_prefix,
 };
 use crate::jobs::{ActiveJob, ExtractJobSpec, JobSpec, TestJobSpec, Toast};
 use crate::launch::GuiLaunchAction;
@@ -86,6 +86,7 @@ pub struct AnvilZipApp {
     toast: Option<Toast>,
     settings_dialog: SettingsDialogState,
     banner_error: Option<String>,
+    last_window_title: String,
 }
 
 impl AnvilZipApp {
@@ -146,10 +147,12 @@ impl AnvilZipApp {
             toast: None,
             settings_dialog: SettingsDialogState::default(),
             banner_error: None,
+            last_window_title: "AnvilZip".to_owned(),
         };
 
         app.resolve_theme(&cc.egui_ctx);
         app.apply_launch_action(launch, &fallback_dir, &cc.egui_ctx);
+        app.sync_window_title(&cc.egui_ctx);
         app
     }
 
@@ -160,7 +163,9 @@ impl AnvilZipApp {
                 self.load_local_dir(fallback_dir, None, ctx);
                 self.settings_dialog.open_integration_setup();
             }
-            GuiLaunchAction::OpenPath(target) => self.open_initial_path(&target, ctx),
+            GuiLaunchAction::OpenPaths(targets) => {
+                self.open_initial_paths(targets, fallback_dir, ctx);
+            }
             GuiLaunchAction::ExtractHere(archives) => {
                 self.launch_batch_extract_action(archives, false, fallback_dir, ctx);
             }
@@ -397,36 +402,70 @@ impl AnvilZipApp {
         self.open_add_dialog_with_inputs(canonical_paths);
     }
 
-    fn open_initial_path(&mut self, target: &Path, ctx: &Context) {
-        if target.is_dir() {
-            let dir = strip_verbatim_prefix(
-                std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf()),
-            );
+    fn open_initial_paths(&mut self, targets: Vec<PathBuf>, fallback_dir: &Path, ctx: &Context) {
+        let first_requested = targets.first().cloned();
+        let existing: Vec<PathBuf> = targets
+            .into_iter()
+            .filter(|p| p.exists())
+            .map(|p| strip_verbatim_prefix(std::fs::canonicalize(&p).unwrap_or(p)))
+            .collect();
+
+        if existing.is_empty() {
+            let dir = first_requested
+                .as_deref()
+                .and_then(|p| p.parent().filter(|d| d.is_dir()).map(Path::to_path_buf))
+                .unwrap_or_else(|| fallback_dir.to_path_buf());
             self.set_initial_local_dir(&dir, ctx);
+            self.banner_error = Some(match first_requested {
+                Some(path) => format!("Could not open `{}`: path does not exist.", path.display()),
+                None => "Could not open: none of the specified paths exist.".to_owned(),
+            });
             return;
         }
-        if target.is_file() {
-            let archive = strip_verbatim_prefix(
-                std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf()),
-            );
-            if let Some(parent) = archive.parent() {
-                self.set_initial_local_dir(parent, ctx);
+
+        if existing.len() == 1 {
+            let target = &existing[0];
+            if target.is_dir() {
+                self.set_initial_local_dir(target, ctx);
+                return;
             }
-            self.start_archive_list(archive, None::<ArchiveFormat>, Vec::new(), None, true, ctx);
-            return;
+            if target.is_file() {
+                let parent = target
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map_or_else(|| fallback_dir.to_path_buf(), Path::to_path_buf);
+                self.set_initial_local_dir(&parent, ctx);
+                let file_name = target.file_name().map(|n| n.to_string_lossy().into_owned());
+                self.select_by_name_or_path(file_name.as_deref());
+                if should_probe_initial_file_as_archive(target) {
+                    self.start_archive_list_with_fallback(
+                        target.clone(),
+                        None::<ArchiveFormat>,
+                        Vec::new(),
+                        None,
+                        true,
+                        true,
+                        ctx,
+                    );
+                }
+                return;
+            }
         }
-        let fallback = match &self.location {
-            Location::Computer => PathBuf::from("."),
-            Location::LocalDir(dir) => dir.clone(),
-            Location::Archive { archive_path, .. } => archive_path
-                .parent()
-                .map_or_else(|| PathBuf::from("."), Path::to_path_buf),
-        };
-        self.load_local_dir(&fallback, None, ctx);
-        self.banner_error = Some(format!(
-            "Could not open `{}`: path does not exist.",
-            target.display()
-        ));
+
+        let parent_dir = existing[0]
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map_or_else(|| fallback_dir.to_path_buf(), Path::to_path_buf);
+        self.set_initial_local_dir(&parent_dir, ctx);
+        self.select_local_paths(&existing);
+    }
+
+    pub(super) fn sync_window_title(&mut self, ctx: &Context) {
+        let title = window_title_for_location(&self.location);
+        if self.last_window_title != title {
+            self.last_window_title.clone_from(&title);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
     }
 
     fn resolve_theme(&mut self, ctx: &Context) -> (Theme, bool) {
@@ -628,6 +667,35 @@ impl AnvilZipApp {
         }
     }
 
+    fn select_local_paths(&mut self, targets: &[PathBuf]) {
+        self.clear_selection();
+        let target_clean: Vec<String> = targets.iter().map(|p| display_clean_path(p)).collect();
+        let mut first_key: Option<String> = None;
+        for row in &self.visible_rows {
+            let Some(row_path) = row.local_path.as_deref() else {
+                continue;
+            };
+            let row_clean = display_clean_path(row_path);
+            let matched = target_clean.iter().any(|t| {
+                if cfg!(windows) {
+                    t.eq_ignore_ascii_case(&row_clean)
+                } else {
+                    t == &row_clean
+                }
+            });
+            if matched {
+                if first_key.is_none() {
+                    first_key = Some(row.key.clone());
+                }
+                self.selected.insert(row.key.clone());
+            }
+        }
+        if let Some(key) = first_key {
+            self.anchor = Some(key.clone());
+            self.cursor = Some(key);
+        }
+    }
+
     fn clear_selection(&mut self) {
         self.selected.clear();
         self.anchor = None;
@@ -782,6 +850,62 @@ fn dir_modified_unix_secs(path: &Path) -> Option<i64> {
     }
 }
 
+const NON_ARCHIVE_FILENAMES: &[&str] = &["desktop.ini", "thumbs.db"];
+
+const NON_ARCHIVE_EXTENSIONS: &[&str] = &[
+    "txt", "md", "ini", "cfg", "conf", "log", "json", "toml", "yaml", "yml", "xml", "csv", "html",
+    "htm", "css", "js", "ts", "rs", "py", "c", "h", "cpp", "png", "jpg", "jpeg", "gif", "bmp",
+    "webp", "ico", "svg", "mp3", "wav", "flac", "ogg", "mp4", "mkv", "avi", "mov", "pdf", "lnk",
+    "url", "bat", "cmd", "ps1", "sh", "sys", "reg", "rtf",
+];
+
+fn should_probe_initial_file_as_archive(path: &Path) -> bool {
+    if detect_openable_archive(path).is_some() {
+        return true;
+    }
+    if let Some(name) = path.file_name().and_then(|n| n.to_str())
+        && NON_ARCHIVE_FILENAMES
+            .iter()
+            .any(|skip| name.eq_ignore_ascii_case(skip))
+    {
+        return false;
+    }
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        if ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("dll") {
+            return true;
+        }
+        if NON_ARCHIVE_EXTENSIONS
+            .iter()
+            .any(|skip| ext.eq_ignore_ascii_case(skip))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn window_title_for_location(location: &Location) -> String {
+    match location {
+        Location::Computer => format!("{} \u{2014} AnvilZip", Location::computer_label()),
+        Location::LocalDir(dir) => {
+            let label = dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| display_clean_path(dir));
+            format!("{label} \u{2014} AnvilZip")
+        }
+        Location::Archive { archive_path, .. } => {
+            let label = archive_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| display_clean_path(archive_path));
+            format!("{label} \u{2014} AnvilZip")
+        }
+    }
+}
+
 mod file_actions;
 mod inspect;
 mod modals;
@@ -789,3 +913,66 @@ mod ops;
 mod shortcuts;
 mod view;
 mod worker;
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use anvilzip_types::ArchiveFormat;
+
+    use super::{should_probe_initial_file_as_archive, window_title_for_location};
+    use crate::fs_model::Location;
+
+    #[test]
+    fn initial_file_probe_skips_plain_and_system_files_but_keeps_containers() {
+        assert!(should_probe_initial_file_as_archive(Path::new(
+            "bundle.zip"
+        )));
+        assert!(should_probe_initial_file_as_archive(Path::new("setup.exe")));
+        assert!(should_probe_initial_file_as_archive(Path::new(
+            "library.dll"
+        )));
+        assert!(should_probe_initial_file_as_archive(Path::new(
+            "extensionless_payload"
+        )));
+        assert!(should_probe_initial_file_as_archive(Path::new("data.bin")));
+
+        assert!(!should_probe_initial_file_as_archive(Path::new(
+            "desktop.ini"
+        )));
+        assert!(!should_probe_initial_file_as_archive(Path::new(
+            "Desktop.INI"
+        )));
+        assert!(!should_probe_initial_file_as_archive(Path::new(
+            "photo.png"
+        )));
+        assert!(!should_probe_initial_file_as_archive(Path::new(
+            "notes.txt"
+        )));
+    }
+
+    #[test]
+    fn window_title_formats_computer_local_dir_and_archive() {
+        assert_eq!(
+            window_title_for_location(&Location::Computer),
+            format!("{} \u{2014} AnvilZip", Location::computer_label())
+        );
+        assert_eq!(
+            window_title_for_location(&Location::LocalDir(PathBuf::from("/home/alice/Pictures"))),
+            "Pictures \u{2014} AnvilZip"
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            window_title_for_location(&Location::LocalDir(PathBuf::from(r"C:\"))),
+            "C:\\ \u{2014} AnvilZip"
+        );
+        assert_eq!(
+            window_title_for_location(&Location::Archive {
+                archive_path: PathBuf::from("/tmp/release.tar.zst"),
+                format: ArchiveFormat::TarZst,
+                inner_dir: vec!["src".to_owned()],
+            }),
+            "release.tar.zst \u{2014} AnvilZip"
+        );
+    }
+}
