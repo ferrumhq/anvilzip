@@ -1,5 +1,6 @@
 pub mod broker;
 pub mod cancel;
+pub mod drag_out;
 pub mod ipc;
 pub mod platform;
 pub mod qos;
@@ -10,6 +11,7 @@ pub mod worker;
 
 pub use broker::{Broker, SandboxConfig};
 pub use cancel::CancelHandle;
+pub use drag_out::{DragOutEffects, DragOutOutcome, DragOutSource, start_os_file_drag};
 pub use ipc::{
     ExtractSummary, ExtractionPolicyDto, SandboxSelfTestReport, SandboxStatus, WorkerErrorKind,
     WorkerRequest, WorkerResponse,
