@@ -279,6 +279,102 @@ fn copy_then_remove(src: &Path, target: &Path, is_dir: bool) -> Result<(), Strin
     }
 }
 
+const MAX_UNIQUE_ARCHIVE_ATTEMPTS: u32 = 10_000;
+
+/// Builds a non-overwriting archive path `<dir>/<stem>.<ext>` (falling back to `<stem> (2).<ext>`,
+/// `<stem> (3).<ext>`, ...) validated via [`SafeRelativePath::parse`] and [`SafeRelativePath::join_onto`].
+///
+/// # Errors
+///
+/// Returns an error if `ext` is empty/invalid, filesystem metadata cannot be inspected, or all
+/// candidate names up to the attempt ceiling are already taken.
+pub fn unique_archive_output_path(
+    dir: &Path,
+    base_stem: &str,
+    ext: &str,
+) -> Result<PathBuf, String> {
+    let clean_ext = ext.trim().trim_start_matches('.');
+    if clean_ext.is_empty() {
+        return Err("Archive extension cannot be empty.".to_owned());
+    }
+    let stem = sanitize_archive_stem(base_stem, clean_ext);
+    for attempt in 1u32..=MAX_UNIQUE_ARCHIVE_ATTEMPTS {
+        let file_name = if attempt == 1 {
+            format!("{stem}.{clean_ext}")
+        } else {
+            format!("{stem} ({attempt}).{clean_ext}")
+        };
+        let safe = parse_single_name(&file_name)?;
+        let candidate = safe.join_onto(dir);
+        if is_path_free(&candidate)? {
+            return Ok(candidate);
+        }
+    }
+    Err(format!(
+        "Could not find an available archive name for `{stem}.{clean_ext}` after {MAX_UNIQUE_ARCHIVE_ATTEMPTS} attempts."
+    ))
+}
+
+/// Computes `(parent_dir, output_zip_path, include_root)` for an immediate `--quick-zip` launch.
+///
+/// # Errors
+///
+/// Returns an error if `inputs` is empty or no unique `.zip` path can be allocated in `parent_dir`.
+pub fn suggest_quick_zip_destination(
+    inputs: &[PathBuf],
+) -> Result<(PathBuf, PathBuf, bool), String> {
+    let Some(first) = inputs.first() else {
+        return Err("No input paths specified for quick archive.".to_owned());
+    };
+    let parent_dir = first
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    let (stem, include_root) = if inputs.len() == 1 {
+        let name = first
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if first.is_dir() {
+            (name, true)
+        } else {
+            (
+                anvilzip_types::strip_archive_suffix(&name).to_owned(),
+                false,
+            )
+        }
+    } else {
+        let name = parent_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        (name, false)
+    };
+    let output_zip_path = unique_archive_output_path(&parent_dir, &stem, "zip")?;
+    Ok((parent_dir, output_zip_path, include_root))
+}
+
+fn sanitize_archive_stem<'a>(base_stem: &'a str, clean_ext: &str) -> &'a str {
+    let trimmed = base_stem.trim().trim_end_matches(['.', ' ']);
+    if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains('\\') {
+        return "archive";
+    }
+    let probe = format!("{trimmed}.{clean_ext}");
+    if parse_single_name(&probe).is_ok() {
+        trimmed
+    } else {
+        "archive"
+    }
+}
+
+fn is_path_free(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(false),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(!path.exists()),
+        Err(err) => Err(format!("Cannot inspect `{}`: {err}", path.display())),
+    }
+}
+
 /// Returns the character count of the filename stem to highlight on F2 rename (matching Explorer:
 /// selects up to the last `.` for regular files, or the entire name for folders and dotfiles).
 #[must_use]
@@ -462,5 +558,72 @@ mod tests {
         assert!(move_local_items(std::slice::from_ref(&parent), &parent).is_err());
         assert!(move_local_items(std::slice::from_ref(&parent), &child).is_err());
         assert!(parent.is_dir());
+    }
+
+    #[test]
+    fn unique_archive_output_path_sanitizes_and_increments_without_overwriting() {
+        let tmp = TempDir::new().expect("temp dir");
+        let first = unique_archive_output_path(tmp.path(), "report", "zip").expect("first");
+        assert_eq!(first, tmp.path().join("report.zip"));
+        fs::write(&first, b"existing").expect("write first");
+
+        let second = unique_archive_output_path(tmp.path(), "report", "zip").expect("second");
+        assert_eq!(second, tmp.path().join("report (2).zip"));
+        fs::write(&second, b"existing2").expect("write second");
+
+        let third = unique_archive_output_path(tmp.path(), "report", "zip").expect("third");
+        assert_eq!(third, tmp.path().join("report (3).zip"));
+
+        for unsafe_stem in [
+            "",
+            "   ",
+            "...",
+            "CON",
+            "NUL",
+            "a/b",
+            "a\\b",
+            "foo:bar",
+            "bad\u{202E}exe",
+        ] {
+            let safe =
+                unique_archive_output_path(tmp.path(), unsafe_stem, "zip").expect("fallback stem");
+            assert_eq!(
+                safe,
+                tmp.path().join("archive.zip"),
+                "expected fallback for `{unsafe_stem:?}`"
+            );
+        }
+        assert!(unique_archive_output_path(tmp.path(), "ok", "").is_err());
+    }
+
+    #[test]
+    fn suggest_quick_zip_destination_handles_single_file_dir_and_multi_inputs() {
+        let tmp = TempDir::new().expect("temp dir");
+        let work = create_local_folder(tmp.path(), "Downloads").expect("work dir");
+        let file = work.join("backup.tar.gz");
+        fs::write(&file, b"data").expect("write file");
+        let second = work.join("notes.txt");
+        fs::write(&second, b"notes").expect("write notes");
+        let folder = create_local_folder(&work, "Project").expect("project dir");
+
+        let (parent, out, include_root) =
+            suggest_quick_zip_destination(std::slice::from_ref(&file)).expect("single file");
+        assert_eq!(parent, work);
+        assert_eq!(out, work.join("backup.zip"));
+        assert!(!include_root);
+
+        let (parent, out, include_root) =
+            suggest_quick_zip_destination(std::slice::from_ref(&folder)).expect("single dir");
+        assert_eq!(parent, work);
+        assert_eq!(out, work.join("Project.zip"));
+        assert!(include_root);
+
+        let (parent, out, include_root) =
+            suggest_quick_zip_destination(&[file, second]).expect("multi inputs");
+        assert_eq!(parent, work);
+        assert_eq!(out, work.join("Downloads.zip"));
+        assert!(!include_root);
+
+        assert!(suggest_quick_zip_destination(&[]).is_err());
     }
 }

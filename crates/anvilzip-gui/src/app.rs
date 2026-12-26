@@ -15,6 +15,7 @@ use crate::dialogs::{
     AddDialogState, DeleteConfirmState, ExtractDialogState, InfoDialogState, NewFolderDialogState,
     PasswordDialogState, SettingsDialogState, ViewerState,
 };
+use crate::file_ops;
 use crate::folder_size::{
     FolderSizeCache, FolderSizeEngine, FolderSizeHandle, FolderSizePoll, FolderSizeStats,
 };
@@ -25,6 +26,7 @@ use crate::fs_model::{
 };
 use crate::jobs::{ActiveJob, ExtractJobSpec, JobSpec, TestJobSpec, Toast};
 use crate::launch::GuiLaunchAction;
+use crate::pack::{PackJobSpec, SevenZMode, ZipMode, default_pack_threads};
 use crate::settings::GuiSettings;
 use crate::system_icons::SystemIconCache;
 use crate::theme::{SystemThemeObserver, Theme};
@@ -170,6 +172,9 @@ impl AnvilZipApp {
             GuiLaunchAction::AddInputs(paths) => {
                 self.launch_add_action(paths, fallback_dir, ctx);
             }
+            GuiLaunchAction::QuickZip(paths) => {
+                self.launch_quick_zip_action(paths, fallback_dir, ctx);
+            }
             GuiLaunchAction::TestArchives(archives) => {
                 self.launch_test_archives_action(archives, fallback_dir, ctx);
             }
@@ -314,6 +319,58 @@ impl AnvilZipApp {
         self.start_batch_jobs(BatchJobKind::Test, specs, None, ctx);
         if missing > 0 {
             self.banner_error = Some(format!("Skipped {missing} missing or non-file path(s)."));
+        }
+    }
+
+    fn launch_quick_zip_action(&mut self, paths: Vec<PathBuf>, fallback_dir: &Path, ctx: &Context) {
+        let (canonical_paths, fallback_hint, missing) = partition_existing_paths(paths, false);
+        if canonical_paths.is_empty() {
+            let dir = fallback_hint
+                .and_then(|p| p.parent().filter(|d| d.is_dir()).map(Path::to_path_buf))
+                .unwrap_or_else(|| fallback_dir.to_path_buf());
+            self.set_initial_local_dir(&dir, ctx);
+            self.banner_error =
+                Some("Could not create archive: none of the specified paths exist.".to_owned());
+            return;
+        }
+
+        let (parent_dir, output_path, include_root) =
+            match file_ops::suggest_quick_zip_destination(&canonical_paths) {
+                Ok(dest) => dest,
+                Err(err) => {
+                    let dir = canonical_paths[0]
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map_or_else(|| fallback_dir.to_path_buf(), Path::to_path_buf);
+                    self.set_initial_local_dir(&dir, ctx);
+                    self.banner_error = Some(err);
+                    return;
+                }
+            };
+
+        self.set_initial_local_dir(&parent_dir, ctx);
+        let threads = if self.settings.default_threads == 0 {
+            default_pack_threads()
+        } else {
+            self.settings.default_threads
+        };
+        let spec = PackJobSpec {
+            inputs: canonical_paths,
+            output_path,
+            format: ArchiveFormat::Zip,
+            zip_mode: ZipMode::Deflate,
+            seven_z_mode: SevenZMode::Lzma2,
+            compression_level: 6,
+            solid_block_mib: 16,
+            password: None,
+            threads,
+            include_root,
+            test_after_creation: false,
+            delete_sources_after_creation: false,
+        };
+        self.start_job(JobSpec::Pack(Box::new(spec)), ctx);
+        if missing > 0 {
+            self.banner_error = Some(format!("Skipped {missing} missing path(s)."));
         }
     }
 
