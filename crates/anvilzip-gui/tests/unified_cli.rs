@@ -1,9 +1,11 @@
 #![allow(clippy::unwrap_used)]
 
 use std::fs;
+use std::path::PathBuf;
 use std::process::{Command, Output};
 
-use anvilzip_types::EntryMetadata;
+use anvilzip_sandbox::{Broker, SandboxConfig};
+use anvilzip_types::{ArchiveFormat, EntryMetadata};
 use tempfile::TempDir;
 
 fn anvilzip(args: &[&str]) -> Output {
@@ -45,8 +47,13 @@ fn version_and_help_succeed_headless() {
         "verify-security",
         "--open",
         "--extract-here",
+        "--extract-to-subdir",
+        "--extract-each",
         "--extract-to",
         "--add",
+        "--quick-zip",
+        "--test",
+        "--args-file",
     ] {
         assert!(
             help_stdout.contains(expected),
@@ -109,6 +116,75 @@ fn unknown_and_malformed_flags_fail_without_launching_gui() {
 
     let missing_add = anvilzip(&["--add"]);
     assert!(!missing_add.status.success());
+
+    for flag in ["--extract-each", "--quick-zip", "--test", "--args-file"] {
+        let out = anvilzip(&[flag]);
+        assert!(
+            !out.status.success(),
+            "expected `{flag}` without paths to fail"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(flag),
+            "expected `{flag}` in stderr, got: {stderr}"
+        );
+    }
+
+    let extra_args_file = anvilzip(&["--args-file", "first.bin", "second.bin"]);
+    assert!(!extra_args_file.status.success());
+
+    let dir = TempDir::new().unwrap();
+    let missing_file = dir.path().join("does-not-exist.args");
+    let missing_out = anvilzip(&["--args-file", missing_file.to_str().unwrap()]);
+    assert!(!missing_out.status.success());
+
+    let precious = dir.path().join("not-an-args-file.txt");
+    fs::write(&precious, b"important user payload").unwrap();
+    let bad_header = anvilzip(&["--args-file", precious.to_str().unwrap()]);
+    assert!(!bad_header.status.success());
+    let bad_header_err = String::from_utf8_lossy(&bad_header.stderr);
+    assert!(
+        bad_header_err.contains("invalid args file header"),
+        "expected header error, got: {bad_header_err}"
+    );
+    assert!(
+        precious.is_file(),
+        "file without ANVILZIP-ARGS-V1 header must not be deleted"
+    );
+    assert_eq!(fs::read(&precious).unwrap(), b"important user payload");
+
+    let disallowed = dir.path().join("disallowed.args");
+    let mut payload = b"ANVILZIP-ARGS-V1\0".to_vec();
+    payload.extend_from_slice(b"--internal-sandbox-worker\0");
+    fs::write(&disallowed, payload).unwrap();
+    let disallowed_out = anvilzip(&["--args-file", disallowed.to_str().unwrap()]);
+    assert!(!disallowed_out.status.success());
+    assert!(
+        !disallowed.exists(),
+        "consumed args file with valid magic header should be unlinked"
+    );
+}
+
+#[test]
+fn empty_22_byte_zip_eocd_lists_cleanly_as_zip() {
+    let dir = TempDir::new().unwrap();
+    let mut eocd = [0u8; 22];
+    eocd[0..4].copy_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
+
+    let empty_zip = dir.path().join("New AnvilZip Archive.zip");
+    fs::write(&empty_zip, eocd).unwrap();
+
+    let list_out = anvilzip(&["list", empty_zip.to_str().unwrap(), "--json"]);
+    assert_ok(&list_out, "unified list --json empty 22-byte zip");
+    let entries: Vec<EntryMetadata> = serde_json::from_slice(&list_out.stdout).unwrap();
+    assert!(entries.is_empty(), "expected 0 entries, got {entries:?}");
+
+    let broker = Broker::new(SandboxConfig::with_worker_binary(PathBuf::from(env!(
+        "CARGO_BIN_EXE_anvilzip"
+    ))));
+    let (format, listed) = broker.list_auto(&empty_zip, None, None).unwrap();
+    assert_eq!(format, ArchiveFormat::Zip);
+    assert!(listed.is_empty(), "expected 0 entries, got {listed:?}");
 }
 
 #[test]
