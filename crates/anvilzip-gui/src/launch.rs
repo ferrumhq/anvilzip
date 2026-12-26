@@ -1,7 +1,10 @@
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+
+use anvilzip_sandbox::{CONTEXT_MENU_ITEMS, FORMAT_ASSOC_GROUPS, IntegrationConfig};
 
 use crate::viewer::VIEWER_WATCH_FLAG;
 
@@ -12,6 +15,7 @@ const MAX_ARGS_FILE_BYTES: u64 = 8 * 1024 * 1024;
 pub enum StartupMode {
     SandboxWorker,
     ViewerWatch,
+    ApplyIntegration(IntegrationConfig),
     RemoveIntegration,
     Cli,
     Gui(GuiLaunchAction),
@@ -48,6 +52,9 @@ pub fn parse_startup_mode(args: &[OsString]) -> std::result::Result<StartupMode,
     }
 
     if let Some(flag) = first.to_str() {
+        if flag == "--apply-integration" {
+            return parse_apply_integration_args(&args[2..]).map(StartupMode::ApplyIntegration);
+        }
         if flag == "--remove-integration" {
             return parse_no_args(flag, &args[2..]).map(|()| StartupMode::RemoveIntegration);
         }
@@ -176,6 +183,118 @@ pub fn parse_args_file(path: &Path) -> std::result::Result<GuiLaunchAction, Stri
         Some(result) => result,
         None => Err(format!("disallowed action `{flag}` in args file")),
     }
+}
+
+fn parse_apply_integration_args(
+    rest: &[OsString],
+) -> std::result::Result<IntegrationConfig, String> {
+    if rest.is_empty() {
+        return Err(
+            "`--apply-integration` requires `--defaults` or at least one option (--formats, --desktop-shortcut, --start-menu-shortcut, --add-to-path, --context-menu)"
+                .to_owned(),
+        );
+    }
+
+    let mut use_defaults = false;
+    let mut has_explicit = false;
+    let mut config = IntegrationConfig::empty();
+    let mut i = 0usize;
+
+    while i < rest.len() {
+        let arg = rest[i]
+            .to_str()
+            .ok_or_else(|| "`--apply-integration` arguments must be valid UTF-8".to_owned())?;
+        match arg {
+            "--defaults" => {
+                use_defaults = true;
+                i += 1;
+            }
+            "--desktop-shortcut" => {
+                has_explicit = true;
+                config.desktop_shortcut = true;
+                i += 1;
+            }
+            "--start-menu-shortcut" => {
+                has_explicit = true;
+                config.start_menu_shortcut = true;
+                i += 1;
+            }
+            "--add-to-path" => {
+                has_explicit = true;
+                config.add_to_path = true;
+                i += 1;
+            }
+            "--formats" => {
+                has_explicit = true;
+                let value = next_utf8_value("--formats", rest, i)?;
+                config.associated_formats = parse_csv_selection("--formats", value, |id| {
+                    FORMAT_ASSOC_GROUPS.iter().any(|group| group.id == id)
+                })?;
+                i += 2;
+            }
+            "--context-menu" => {
+                has_explicit = true;
+                let value = next_utf8_value("--context-menu", rest, i)?;
+                let items = parse_csv_selection("--context-menu", value, |id| {
+                    CONTEXT_MENU_ITEMS.iter().any(|item| item.id == id)
+                })?;
+                config.context_menu_enabled = !items.is_empty();
+                config.context_menu_items = items;
+                i += 2;
+            }
+            other => {
+                return Err(format!("unknown `--apply-integration` option `{other}`"));
+            }
+        }
+    }
+
+    if use_defaults && has_explicit {
+        return Err(
+            "`--defaults` cannot be combined with other `--apply-integration` options".to_owned(),
+        );
+    }
+    if use_defaults {
+        return Ok(IntegrationConfig::recommended_defaults());
+    }
+    Ok(config)
+}
+
+fn next_utf8_value<'a>(
+    flag: &str,
+    rest: &'a [OsString],
+    index: usize,
+) -> std::result::Result<&'a str, String> {
+    let raw = rest
+        .get(index + 1)
+        .ok_or_else(|| format!("`{flag}` requires a value (`none` or comma-separated IDs)"))?;
+    raw.to_str()
+        .ok_or_else(|| format!("`{flag}` value must be valid UTF-8"))
+}
+
+fn parse_csv_selection(
+    flag: &str,
+    raw: &str,
+    is_valid: impl Fn(&str) -> bool,
+) -> std::result::Result<BTreeSet<String>, String> {
+    if raw == "none" {
+        return Ok(BTreeSet::new());
+    }
+    if raw.is_empty() {
+        return Err(format!(
+            "`{flag}` value must not be empty (pass `none` to disable)"
+        ));
+    }
+    let mut selected = BTreeSet::new();
+    for token in raw.split(',') {
+        if token.is_empty() {
+            return Err(format!("`{flag}` contains an empty entry in `{raw}`"));
+        }
+        if !is_valid(token) {
+            return Err(format!("unknown `{flag}` id `{token}`"));
+        }
+        selected.insert(token.to_owned());
+    }
+    Ok(selected)
 }
 
 fn parse_no_args(flag: &str, rest: &[OsString]) -> std::result::Result<(), String> {
@@ -449,6 +568,7 @@ mod tests {
             format!("{}\0", anvilzip_sandbox::WORKER_FLAG),
             format!("{VIEWER_WATCH_FLAG}\0"),
             "--setup-integration\0".to_owned(),
+            "--apply-integration\0--defaults\0".to_owned(),
             "--remove-integration\0".to_owned(),
             "--args-file\0nested.args\0".to_owned(),
             "pack\0out.zip\0in.txt\0".to_owned(),
@@ -476,5 +596,100 @@ mod tests {
         content.extend_from_slice(b"--open\0\xFF\xFE\0");
         fs::write(&bad_utf8, content).expect("write");
         assert!(parse_args_file(&bad_utf8).is_err());
+    }
+
+    #[test]
+    fn apply_integration_parses_defaults_and_explicit_options() {
+        assert_eq!(
+            parse_startup_mode(&os_args(&["anvilzip", "--apply-integration", "--defaults"])),
+            Ok(StartupMode::ApplyIntegration(
+                IntegrationConfig::recommended_defaults()
+            ))
+        );
+
+        let all_explicit = parse_startup_mode(&os_args(&[
+            "anvilzip",
+            "--apply-integration",
+            "--formats",
+            "zip,7z,rar,tar_zst,tar_gz,tar_xz,tar_bz2,tar,containers",
+            "--desktop-shortcut",
+            "--start-menu-shortcut",
+            "--add-to-path",
+            "--context-menu",
+            "open,extract_here,extract_to_subdir,extract_to,add,quick_zip,test",
+        ]))
+        .expect("valid full explicit apply-integration");
+        let mut expected = IntegrationConfig::empty();
+        expected.select_all_formats();
+        expected.desktop_shortcut = true;
+        expected.start_menu_shortcut = true;
+        expected.add_to_path = true;
+        expected.context_menu_enabled = true;
+        for item in CONTEXT_MENU_ITEMS {
+            expected.context_menu_items.insert(item.id.to_owned());
+        }
+        assert_eq!(all_explicit, StartupMode::ApplyIntegration(expected));
+
+        let disabled = parse_startup_mode(&os_args(&[
+            "anvilzip",
+            "--apply-integration",
+            "--formats",
+            "none",
+            "--context-menu",
+            "none",
+        ]))
+        .expect("valid explicit none");
+        assert_eq!(
+            disabled,
+            StartupMode::ApplyIntegration(IntegrationConfig::empty())
+        );
+    }
+
+    #[test]
+    fn apply_integration_rejects_empty_unknown_and_conflicting_flags() {
+        for invalid in [
+            os_args(&["anvilzip", "--apply-integration"]),
+            os_args(&[
+                "anvilzip",
+                "--apply-integration",
+                "--defaults",
+                "--desktop-shortcut",
+            ]),
+            os_args(&[
+                "anvilzip",
+                "--apply-integration",
+                "--start-menu-shortcut",
+                "--defaults",
+            ]),
+            os_args(&["anvilzip", "--apply-integration", "--formats"]),
+            os_args(&["anvilzip", "--apply-integration", "--formats", ""]),
+            os_args(&["anvilzip", "--apply-integration", "--formats", "zip,,7z"]),
+            os_args(&[
+                "anvilzip",
+                "--apply-integration",
+                "--formats",
+                "unknown_fmt",
+            ]),
+            os_args(&["anvilzip", "--apply-integration", "--context-menu"]),
+            os_args(&["anvilzip", "--apply-integration", "--context-menu", ""]),
+            os_args(&[
+                "anvilzip",
+                "--apply-integration",
+                "--context-menu",
+                "open,,test",
+            ]),
+            os_args(&[
+                "anvilzip",
+                "--apply-integration",
+                "--context-menu",
+                "bad_item",
+            ]),
+            os_args(&["anvilzip", "--apply-integration", "--bogus"]),
+        ] {
+            assert!(
+                parse_startup_mode(&invalid).is_err(),
+                "expected error for {invalid:?}"
+            );
+        }
     }
 }
