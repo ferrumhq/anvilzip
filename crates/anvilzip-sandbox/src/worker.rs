@@ -134,19 +134,19 @@ fn resolve_container(
     file: &mut File,
     format_hint: Option<ArchiveFormat>,
 ) -> Result<detect::DetectedContainer> {
-    match format_hint {
-        None => detect::probe_reader(file),
-        Some(hint) => match detect::probe_reader(file) {
-            Ok(detected) if detected.format == hint => Ok(detected),
-            Ok(_) | Err(AnvilZipError::UnsupportedFormat(_)) => {
+    match detect::probe_reader(file) {
+        Ok(detected) => Ok(detected),
+        Err(AnvilZipError::UnsupportedFormat(msg)) => match format_hint {
+            Some(hint) => {
                 file.seek(SeekFrom::Start(0))?;
                 Ok(detect::DetectedContainer {
                     format: hint,
                     offset: 0,
                 })
             }
-            Err(err) => Err(err),
+            None => Err(AnvilZipError::UnsupportedFormat(msg)),
         },
+        Err(err) => Err(err),
     }
 }
 

@@ -1,11 +1,15 @@
 use std::fs;
 use std::io::{self, Cursor, Write};
+use std::sync::atomic::AtomicBool;
 
-use anvilzip_formats::{tar_gz, tar_xz};
+use anvilzip_formats::single_stream::{self, StreamCodec};
+use anvilzip_formats::{tar_bz2, tar_gz, tar_raw, tar_xz, zip as az_zip};
 use anvilzip_guard::{ExtractionPolicy, GuardContext};
 use anvilzip_types::{AnvilZipError, CompressionMethod, QuotaKind, SafeRelativePath};
-use flate2::Compression;
+use bzip2::Compression as BzCompression;
+use bzip2::write::BzEncoder;
 use flate2::write::GzEncoder;
+use flate2::{Compression, GzBuilder};
 use lzma_rust2::{XzOptions, XzWriter};
 use tempfile::TempDir;
 
@@ -458,4 +462,283 @@ fn pipelined_tar_restores_mtime_and_preserves_conflict_policy_on_duplicate_paths
         .unwrap()
         .as_secs();
     assert_eq!(mtime, target_mtime);
+}
+
+fn encode_bz2(bytes: &[u8]) -> io::Result<Vec<u8>> {
+    let mut enc = BzEncoder::new(Vec::new(), BzCompression::default());
+    enc.write_all(bytes)?;
+    enc.finish()
+}
+
+fn encode_zst(bytes: &[u8]) -> io::Result<Vec<u8>> {
+    zstd::encode_all(Cursor::new(bytes), 3)
+}
+
+#[test]
+fn tar_raw_pack_list_extract_cancel_and_security() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(src.join("nested")).unwrap();
+    fs::write(src.join("hello.txt"), b"raw tar content").unwrap();
+    fs::write(src.join("nested/empty.bin"), b"").unwrap();
+
+    let archive = dir.path().join("bundle.tar");
+    let pack_report = tar_raw::pack_directory(&src, &archive).unwrap();
+    assert_eq!(pack_report.files_stored, 2);
+    assert_eq!(pack_report.files_compressed, 0);
+    assert_eq!(pack_report.uncompressed_bytes, 15);
+
+    let listed = tar_raw::list_file(&archive).unwrap();
+    assert!(
+        listed
+            .iter()
+            .any(|e| e.path.as_str() == "hello.txt" && e.method == CompressionMethod::Store)
+    );
+    assert!(listed.iter().any(|e| e.path.as_str() == "nested/empty.bin"));
+
+    let out_all = dir.path().join("out_all");
+    let ext = tar_raw::extract_file(&archive, &out_all, ExtractionPolicy::default()).unwrap();
+    assert_eq!(ext.files_extracted, 2);
+    assert_eq!(
+        fs::read_to_string(out_all.join("hello.txt")).unwrap(),
+        "raw tar content"
+    );
+    assert_eq!(fs::read(out_all.join("nested/empty.bin")).unwrap(), b"");
+
+    let out_one = dir.path().join("out_one");
+    let target = SafeRelativePath::parse("hello.txt").unwrap();
+    let written =
+        tar_raw::extract_one_from_file(&archive, &target, &out_one, ExtractionPolicy::default())
+            .unwrap();
+    assert_eq!(written, 15);
+    assert!(!out_one.join("nested/empty.bin").exists());
+
+    // Cancelled packing aborts cleanly.
+    let entries = anvilzip_formats::collect_directory(&src, false).unwrap();
+    let cancel = AtomicBool::new(true);
+    let mut noop = |_| {};
+    let err =
+        tar_raw::pack_entries_to_writer(&entries, Vec::new(), &cancel, &mut noop).unwrap_err();
+    assert!(matches!(err, AnvilZipError::Io(ref e) if e.kind() == io::ErrorKind::Interrupted));
+
+    // Security checks on raw tar.
+    let trav = build_malicious_tar_traversal().unwrap();
+    assert!(matches!(
+        tar_raw::list_reader(Cursor::new(trav)),
+        Err(AnvilZipError::InvalidPath(_))
+    ));
+    let mut g = GuardContext::new(&dir.path().join("sec"), ExtractionPolicy::default()).unwrap();
+    assert!(matches!(
+        tar_raw::extract_reader(Cursor::new(build_malicious_tar_symlink().unwrap()), &mut g),
+        Err(AnvilZipError::SymlinkBlocked { .. })
+    ));
+}
+
+#[test]
+fn tar_bz2_and_zip_bzip2_roundtrip_and_security() {
+    let raw_tar = build_tar_bytes(&[
+        ("docs/readme.txt", b"hello tar.bz2"),
+        ("src/lib.rs", b"pub fn answer() -> u32 { 42 }\n"),
+    ])
+    .unwrap();
+    let bz2_bytes = encode_bz2(&raw_tar).unwrap();
+
+    let listed = tar_bz2::list_reader(Cursor::new(&bz2_bytes)).unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].method, CompressionMethod::Bzip2);
+
+    let dir = TempDir::new().unwrap();
+    let tbz_path = dir.path().join("sample.tbz2");
+    fs::write(&tbz_path, &bz2_bytes).unwrap();
+    let out = dir.path().join("out_tbz");
+    let report = tar_bz2::extract_file(&tbz_path, &out, ExtractionPolicy::default()).unwrap();
+    assert_eq!(report.files_extracted, 2);
+    assert_eq!(
+        fs::read_to_string(out.join("docs/readme.txt")).unwrap(),
+        "hello tar.bz2"
+    );
+
+    // Bomb protection in tar.bz2.
+    let bomb_tar = build_tar_bytes(&[("bomb.bin", &vec![0u8; 4 * 1024 * 1024])]).unwrap();
+    let policy = ExtractionPolicy {
+        max_entry_bytes: Some(16 * 1024 * 1024),
+        max_total_bytes: Some(16 * 1024 * 1024),
+        max_compression_ratio: Some(100),
+        ratio_check_min_bytes: 64 * 1024,
+        ..ExtractionPolicy::default()
+    };
+    let mut bomb_guard = GuardContext::new(&dir.path().join("bomb_bz2"), policy).unwrap();
+    assert!(matches!(
+        tar_bz2::extract_reader(Cursor::new(encode_bz2(&bomb_tar).unwrap()), &mut bomb_guard),
+        Err(AnvilZipError::QuotaExceeded {
+            kind: QuotaKind::CompressionRatio,
+            ..
+        })
+    ));
+
+    // ZIP archive compressed with BZip2 (method 12).
+    let mut zip_buf = Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut zip_buf);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Bzip2);
+        writer.start_file("notes/bzip2.txt", opts).unwrap();
+        writer
+            .write_all(b"bzip2 inside zip payload\n".repeat(32).as_slice())
+            .unwrap();
+        writer.finish().unwrap();
+    }
+    let zip_bytes = zip_buf.into_inner();
+    let zip_entries = az_zip::list_reader(Cursor::new(&zip_bytes)).unwrap();
+    assert_eq!(zip_entries.len(), 1);
+    assert_eq!(zip_entries[0].method, CompressionMethod::Bzip2);
+
+    let zip_out = dir.path().join("out_zip_bz2");
+    let mut zg = GuardContext::new(&zip_out, ExtractionPolicy::default()).unwrap();
+    az_zip::extract_reader(Cursor::new(&zip_bytes), &mut zg).unwrap();
+    assert_eq!(
+        fs::read(zip_out.join("notes/bzip2.txt")).unwrap(),
+        b"bzip2 inside zip payload\n".repeat(32)
+    );
+}
+
+#[test]
+fn single_stream_list_extract_and_gzip_fname_guard() {
+    let dir = TempDir::new().unwrap();
+    let payload = b"CREATE TABLE users (id INT PRIMARY KEY, name TEXT);\n".repeat(16);
+
+    let cases: &[(StreamCodec, &str, &str, Vec<u8>, CompressionMethod)] = &[
+        (
+            StreamCodec::Gz,
+            "dump.sql.gz",
+            "dump.sql",
+            encode_gz(&payload).unwrap(),
+            CompressionMethod::Deflate,
+        ),
+        (
+            StreamCodec::Bz2,
+            "app.log.bz2",
+            "app.log",
+            encode_bz2(&payload).unwrap(),
+            CompressionMethod::Bzip2,
+        ),
+        (
+            StreamCodec::Xz,
+            "kernel.bin.xz",
+            "kernel.bin",
+            encode_xz(&payload).unwrap(),
+            CompressionMethod::Lzma2,
+        ),
+        (
+            StreamCodec::Zst,
+            "metrics.json.zst",
+            "metrics.json",
+            encode_zst(&payload).unwrap(),
+            CompressionMethod::Zstd,
+        ),
+    ];
+
+    for (codec, archive_name, expected_entry, bytes, expected_method) in cases {
+        let archive_path = dir.path().join(archive_name);
+        fs::write(&archive_path, bytes).unwrap();
+
+        let entries = single_stream::list_file(&archive_path, *codec).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path.as_str(), *expected_entry);
+        assert_eq!(entries[0].uncompressed_size, payload.len() as u64);
+        assert_eq!(entries[0].method, *expected_method);
+
+        let dest = dir.path().join(format!("out_{}", codec.extension()));
+        let report =
+            single_stream::extract_file(&archive_path, *codec, &dest, ExtractionPolicy::default())
+                .unwrap();
+        assert_eq!(report.files_extracted, 1);
+        assert_eq!(report.bytes_written, payload.len() as u64);
+        assert_eq!(fs::read(dest.join(expected_entry)).unwrap(), payload);
+
+        let wrong = SafeRelativePath::parse("not_present.txt").unwrap();
+        let mut g_miss =
+            GuardContext::new(&dir.path().join("miss"), ExtractionPolicy::default()).unwrap();
+        let err = single_stream::extract_many_from_reader(
+            Cursor::new(bytes.as_slice()),
+            *codec,
+            Some(archive_name),
+            &[wrong],
+            &mut g_miss,
+        )
+        .unwrap_err();
+        assert!(matches!(err, AnvilZipError::Io(ref e) if e.kind() == io::ErrorKind::NotFound));
+    }
+
+    let mut safe_gz = GzBuilder::new()
+        .filename("inner.sql")
+        .mtime(1_700_000_500)
+        .write(Vec::new(), Compression::default());
+    safe_gz.write_all(&payload).unwrap();
+    let safe_gz_bytes = safe_gz.finish().unwrap();
+    let safe_list =
+        single_stream::list_reader(Cursor::new(&safe_gz_bytes), StreamCodec::Gz, Some("x.gz"))
+            .unwrap();
+    assert_eq!(safe_list[0].path.as_str(), "inner.sql");
+    assert_eq!(safe_list[0].modified_unix_secs, Some(1_700_000_500));
+
+    for evil_name in ["../pwn.exe", "sub/evil.exe", "CON", "a.txt:evil"] {
+        let mut evil_gz = GzBuilder::new()
+            .filename(evil_name)
+            .write(Vec::new(), Compression::default());
+        evil_gz.write_all(b"harmless").unwrap();
+        let evil_bytes = evil_gz.finish().unwrap();
+
+        let listed = single_stream::list_reader(
+            Cursor::new(&evil_bytes),
+            StreamCodec::Gz,
+            Some("safe_report.txt.gz"),
+        )
+        .unwrap();
+        assert_eq!(
+            listed[0].path.as_str(),
+            "safe_report.txt",
+            "evil FNAME `{evil_name}` must fall back to archive stem"
+        );
+    }
+}
+
+#[test]
+fn single_stream_aborts_decompression_bombs() {
+    let dir = TempDir::new().unwrap();
+    let bomb = vec![0u8; 4 * 1024 * 1024];
+    let bomb_policy = ExtractionPolicy {
+        max_entry_bytes: Some(16 * 1024 * 1024),
+        max_total_bytes: Some(16 * 1024 * 1024),
+        max_compression_ratio: Some(100),
+        ratio_check_min_bytes: 64 * 1024,
+        ..ExtractionPolicy::default()
+    };
+    for (codec, encoded) in [
+        (StreamCodec::Gz, encode_gz(&bomb).unwrap()),
+        (StreamCodec::Bz2, encode_bz2(&bomb).unwrap()),
+        (StreamCodec::Xz, encode_xz(&bomb).unwrap()),
+        (StreamCodec::Zst, encode_zst(&bomb).unwrap()),
+    ] {
+        let bomb_dir = dir.path().join(format!("bomb_{}", codec.extension()));
+        let mut guard = GuardContext::new(&bomb_dir, bomb_policy.clone()).unwrap();
+        let err = single_stream::extract_reader(
+            Cursor::new(encoded),
+            codec,
+            Some("bomb.bin.gz"),
+            &mut guard,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                AnvilZipError::QuotaExceeded {
+                    kind: QuotaKind::CompressionRatio,
+                    ..
+                }
+            ),
+            "expected CompressionRatio bomb error for {codec:?}, got {err:?}"
+        );
+        assert!(!bomb_dir.join("bomb.bin").exists());
+    }
 }
