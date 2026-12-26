@@ -11,6 +11,7 @@ use crate::fs_model::{BrowserRow, SortKey, SortSpec, format_size};
 use crate::icons::Icon;
 use crate::system_icons::{IconKey, SystemIconCache};
 use crate::theme::{Theme, size};
+use crate::ui::table_dnd::{InternalDropTarget, TableDragState, update_and_paint_table_drag};
 use crate::ui::table_header::render_table_header;
 use crate::ui::table_marquee::{MarqueeGeometry, TableMarqueeState, update_and_paint_marquee};
 pub use crate::ui::table_menu::RowContextCommand;
@@ -71,6 +72,18 @@ pub enum TableAction {
         keys: HashSet<String>,
         cursor: Option<String>,
     },
+    DragSelect {
+        keys: HashSet<String>,
+        cursor: Option<String>,
+    },
+    InternalDrop {
+        keys: Vec<String>,
+        target: InternalDropTarget,
+        copy: bool,
+    },
+    StartOutboundDrag {
+        keys: Vec<String>,
+    },
     ActivateRow(usize),
     ActivateUp,
     ToggleSort(SortKey),
@@ -93,6 +106,7 @@ pub fn show_file_table(
     theme: &Theme,
     view: &TableView<'_>,
     marquee: Option<&mut TableMarqueeState>,
+    drag: Option<&mut TableDragState>,
     mut inline_rename: Option<&mut InlineRenameState>,
     icons: &mut SystemIconCache,
 ) -> Option<TableAction> {
@@ -170,12 +184,13 @@ pub fn show_file_table(
     paint_table_chrome(ui, theme, view, &scroll_out, columns_end_x, total_rows);
     handle_right_empty_zone(ui, theme, view, &scroll_out, columns_end_x, &mut action);
 
-    if let Some(marquee) = marquee {
-        apply_table_marquee(
+    if marquee.is_some() || drag.is_some() {
+        apply_table_pointer_interactions(
             ui,
             theme,
             view,
             marquee,
+            drag,
             &scroll_out,
             columns_end_x,
             row_outer_height,
@@ -290,11 +305,12 @@ fn build_table(ui: &mut Ui, in_archive: bool) -> TableBuilder<'_> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn apply_table_marquee(
+fn apply_table_pointer_interactions(
     ui: &Ui,
     theme: &Theme,
     view: &TableView<'_>,
-    marquee: &mut TableMarqueeState,
+    marquee: Option<&mut TableMarqueeState>,
+    drag: Option<&mut TableDragState>,
     scroll_out: &egui::scroll_area::ScrollAreaOutput<()>,
     columns_end_x: f32,
     row_outer_height: f32,
@@ -317,23 +333,62 @@ fn apply_table_marquee(
         row_stride,
         has_up_row: view.flags.has_up_row,
     };
-    let outcome = update_and_paint_marquee(ui, theme, marquee, &geom, view.rows, view.selected);
-    if outcome.suppress_clicks
-        && matches!(
-            action,
-            Some(
-                TableAction::ClickRow { .. }
-                    | TableAction::ClickUpRow
-                    | TableAction::ClearSelection
-            )
-        )
-    {
-        *action = None;
+
+    let mut drag_active = false;
+    if let Some(drag) = drag {
+        let drag_out = update_and_paint_table_drag(
+            ui,
+            theme,
+            drag,
+            &geom,
+            view.rows,
+            view.selected,
+            view.flags.in_archive,
+            view.busy,
+        );
+        drag_active =
+            drag.is_active() || drag_out.suppress_clicks || drag_out.start_outbound_drag.is_some();
+        if drag_out.suppress_clicks {
+            suppress_row_click_action(action);
+        }
+        if let Some(keys) = drag_out.start_outbound_drag {
+            *action = Some(TableAction::StartOutboundDrag { keys });
+        } else if let Some((keys, target, copy)) = drag_out.drop_internal {
+            *action = Some(TableAction::InternalDrop { keys, target, copy });
+        } else if let Some((keys, cursor)) = drag_out.select {
+            *action = Some(TableAction::DragSelect { keys, cursor });
+        }
     }
-    if let Some((keys, cursor)) = outcome.selection {
-        *action = Some(TableAction::MarqueeSelect { keys, cursor });
-    } else if outcome.clear_selection && action.is_none() {
-        *action = Some(TableAction::ClearSelection);
+
+    if let Some(marquee) = marquee {
+        if drag_active {
+            marquee.reset();
+            return;
+        }
+        let outcome = update_and_paint_marquee(ui, theme, marquee, &geom, view.rows, view.selected);
+        if outcome.suppress_clicks {
+            suppress_row_click_action(action);
+        }
+        if let Some((keys, cursor)) = outcome.selection {
+            *action = Some(TableAction::MarqueeSelect { keys, cursor });
+        } else if outcome.clear_selection && action.is_none() {
+            *action = Some(TableAction::ClearSelection);
+        }
+    }
+}
+
+fn suppress_row_click_action(action: &mut Option<TableAction>) {
+    if matches!(
+        action,
+        Some(
+            TableAction::ClickRow { .. }
+                | TableAction::ClickUpRow
+                | TableAction::ClearSelection
+                | TableAction::ActivateRow(_)
+                | TableAction::ActivateUp
+        )
+    ) {
+        *action = None;
     }
 }
 

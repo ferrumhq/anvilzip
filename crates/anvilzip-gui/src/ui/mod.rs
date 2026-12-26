@@ -7,6 +7,7 @@ pub mod address;
 pub mod places;
 pub mod status;
 pub mod table;
+pub mod table_dnd;
 mod table_header;
 pub mod table_marquee;
 pub mod table_menu;
