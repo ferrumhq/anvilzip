@@ -5,6 +5,7 @@ pub mod platform;
 pub mod qos;
 pub mod reflink;
 pub mod secure_temp;
+pub mod volumes;
 pub mod worker;
 
 pub use broker::{Broker, SandboxConfig};
@@ -14,6 +15,7 @@ pub use ipc::{
     WorkerRequest, WorkerResponse,
 };
 pub use secure_temp::{SecureTempDir, SecureTempFile, ViewerWatchOptions};
+pub use volumes::{SystemVolume, VolumeKind, list_system_volumes};
 pub use worker::run_worker_stdio;
 
 /// CLI flag passed by [`Broker`] when spawning the current executable as an isolated worker.
