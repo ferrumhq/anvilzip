@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -34,6 +35,21 @@ use crate::viewer::ViewOutcome;
 const SELF_DROP_SUPPRESS_WINDOW: Duration = Duration::from_secs(1);
 const DRAG_OUT_UNSUPPORTED_MSG: &str = "Dragging files outside the window is not supported on this platform \u{2014} use Ctrl+C / Paste or Extract";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BatchJobKind {
+    Extract,
+    Test,
+}
+
+pub(super) struct BatchJobQueue {
+    pub kind: BatchJobKind,
+    pub remaining: VecDeque<JobSpec>,
+    pub total: usize,
+    pub succeeded: usize,
+    pub failed: Vec<(String, String)>,
+    pub refresh_dir: Option<PathBuf>,
+}
+
 pub(super) struct ExtractTarget {
     pub archive_path: PathBuf,
     pub format: Option<ArchiveFormat>,
@@ -64,10 +80,11 @@ impl AnvilZipApp {
     }
 
     pub(super) fn is_busy(&self) -> bool {
-        self.active_job.is_some() || self.pending_list.is_some()
+        self.active_job.is_some() || self.pending_list.is_some() || self.batch_queue.is_some()
     }
 
     pub(super) fn cancel_active_job(&mut self) {
+        self.batch_queue = None;
         if let Some(job) = &mut self.active_job {
             job.cancel();
         }
@@ -335,26 +352,6 @@ impl AnvilZipApp {
         let Some(target) = self.resolve_extract_target() else {
             return;
         };
-        self.start_extract_here_target(target, ctx);
-    }
-
-    pub(super) fn start_extract_here_target(&mut self, target: ExtractTarget, ctx: &Context) {
-        self.start_direct_extract_target(target, false, ctx);
-    }
-
-    pub(super) fn start_extract_to_subdir_target(&mut self, target: ExtractTarget, ctx: &Context) {
-        self.start_direct_extract_target(target, true, ctx);
-    }
-
-    fn start_direct_extract_target(
-        &mut self,
-        target: ExtractTarget,
-        smart_subdir: bool,
-        ctx: &Context,
-    ) {
-        if self.active_job.is_some() {
-            return;
-        }
         let destination = target
             .archive_path
             .parent()
@@ -364,7 +361,7 @@ impl AnvilZipApp {
             archive_path: target.archive_path,
             format: target.format,
             destination,
-            smart_subdir,
+            smart_subdir: false,
             entries: target.entries,
             expected_bytes: target.expected_bytes,
             policy: self.extraction_policy_from_settings(),
@@ -392,6 +389,64 @@ impl AnvilZipApp {
         self.start_job(JobSpec::Test(spec), ctx);
     }
 
+    pub(super) fn start_batch_jobs(
+        &mut self,
+        kind: BatchJobKind,
+        specs: Vec<JobSpec>,
+        refresh_dir: Option<PathBuf>,
+        ctx: &Context,
+    ) {
+        let mut iter = specs.into_iter();
+        let Some(first) = iter.next() else {
+            return;
+        };
+        let remaining: VecDeque<JobSpec> = iter.collect();
+        if remaining.is_empty() {
+            self.start_job(first, ctx);
+            return;
+        }
+        let total = 1 + remaining.len();
+        self.batch_queue = Some(BatchJobQueue {
+            kind,
+            remaining,
+            total,
+            succeeded: 0,
+            failed: Vec::new(),
+            refresh_dir,
+        });
+        self.start_job(first, ctx);
+    }
+
+    pub(super) fn spawn_queued_job(&mut self, spec: JobSpec, ctx: &Context) {
+        self.active_job = Some(ActiveJob::spawn(spec, ctx));
+    }
+
+    pub(super) fn advance_batch_queue(&mut self, ctx: &Context) {
+        let next_spec = self
+            .batch_queue
+            .as_mut()
+            .and_then(|batch| batch.remaining.pop_front());
+        if let Some(spec) = next_spec {
+            self.spawn_queued_job(spec, ctx);
+            return;
+        }
+
+        let Some(batch) = self.batch_queue.take() else {
+            return;
+        };
+        if let Some(dir) = &batch.refresh_dir {
+            self.refresh_local_dir_if_related(dir, ctx);
+        }
+        self.toast = Some(Toast::info(format_batch_summary(&batch)));
+        if !batch.failed.is_empty() {
+            let details = format_batch_failures(&batch.failed);
+            self.banner_error = Some(match self.banner_error.take() {
+                Some(existing) => format!("{existing} {details}"),
+                None => details,
+            });
+        }
+    }
+
     pub(super) fn start_job(&mut self, spec: JobSpec, ctx: &Context) {
         self.banner_error = None;
         self.active_job = Some(ActiveJob::spawn(spec, ctx));
@@ -414,7 +469,19 @@ impl AnvilZipApp {
         };
 
         match outcome {
-            Ok(success) => self.handle_job_success(success, ctx),
+            Ok(success) => {
+                if let Some(batch) = self.batch_queue.as_mut() {
+                    batch.succeeded += 1;
+                    if finished.cancelling {
+                        self.batch_queue = None;
+                        self.toast = Some(Toast::info("Operation cancelled"));
+                    } else {
+                        self.advance_batch_queue(ctx);
+                    }
+                } else {
+                    self.handle_job_success(success, ctx);
+                }
+            }
             Err(AnvilZipError::PasswordRequired | AnvilZipError::InvalidPassword)
                 if matches!(finished.spec, JobSpec::CopyFromArchive(_)) =>
             {
@@ -433,10 +500,23 @@ impl AnvilZipApp {
                 self.password_dialog = Some(PasswordDialogState::new(name, true));
             }
             Err(AnvilZipError::Io(err)) if err.kind() == io::ErrorKind::Interrupted => {
+                self.batch_queue = None;
                 self.toast = Some(Toast::info("Operation cancelled"));
             }
             Err(err) => {
-                self.banner_error = Some(format!("{} failed: {err}", finished.title));
+                if let Some(batch) = self.batch_queue.as_mut() {
+                    batch
+                        .failed
+                        .push((finished.spec.archive_display_name(), err.to_string()));
+                    if finished.cancelling {
+                        self.batch_queue = None;
+                        self.toast = Some(Toast::info("Operation cancelled"));
+                    } else {
+                        self.advance_batch_queue(ctx);
+                    }
+                } else {
+                    self.banner_error = Some(format!("{} failed: {err}", finished.title));
+                }
             }
         }
     }
@@ -921,6 +1001,50 @@ impl AnvilZipApp {
                 self.banner_error = Some(format!("Drag-out extraction failed: {err}"));
             }
         }
+    }
+}
+
+fn format_batch_summary(batch: &BatchJobQueue) -> String {
+    let verb = match batch.kind {
+        BatchJobKind::Extract => "Extracted",
+        BatchJobKind::Test => "Tested",
+    };
+    if batch.failed.is_empty() {
+        match batch.kind {
+            BatchJobKind::Extract => {
+                format!("{verb} {}/{} archive(s)", batch.succeeded, batch.total)
+            }
+            BatchJobKind::Test => format!(
+                "{verb} {}/{} archive(s) \u{2014} all passed",
+                batch.succeeded, batch.total
+            ),
+        }
+    } else {
+        format!(
+            "{verb} {}/{} archive(s) ({} failed)",
+            batch.succeeded,
+            batch.total,
+            batch.failed.len()
+        )
+    }
+}
+
+fn format_batch_failures(failed: &[(String, String)]) -> String {
+    const MAX_SHOWN: usize = 3;
+    let shown: Vec<String> = failed
+        .iter()
+        .take(MAX_SHOWN)
+        .map(|(name, err)| format!("{name}: {err}"))
+        .collect();
+    let rest = failed.len().saturating_sub(MAX_SHOWN);
+    if rest > 0 {
+        format!(
+            "Failed ({}): {}; and {rest} more.",
+            failed.len(),
+            shown.join("; ")
+        )
+    } else {
+        format!("Failed ({}): {}.", failed.len(), shown.join("; "))
     }
 }
 

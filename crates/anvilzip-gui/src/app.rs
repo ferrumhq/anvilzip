@@ -8,7 +8,7 @@ use anvilzip_types::ArchiveFormat;
 use egui::Context;
 use zeroize::Zeroizing;
 
-use self::ops::ExtractTarget;
+use self::ops::{BatchJobKind, BatchJobQueue, ExtractTarget};
 use self::worker::{ArchiveListCache, PendingList, PendingPasswordTarget};
 use crate::dialogs::extract::KnownArchiveRoot;
 use crate::dialogs::{
@@ -23,7 +23,7 @@ use crate::fs_model::{
     display_clean_path, filter_local_rows, read_local_dir_with_hidden, resolve_address_input,
     sort_rows, strip_verbatim_prefix,
 };
-use crate::jobs::{ActiveJob, Toast};
+use crate::jobs::{ActiveJob, ExtractJobSpec, JobSpec, TestJobSpec, Toast};
 use crate::launch::GuiLaunchAction;
 use crate::settings::GuiSettings;
 use crate::system_icons::SystemIconCache;
@@ -32,13 +32,6 @@ use crate::ui::places::{QuickPlace, collect_quick_places};
 use crate::ui::table::InlineRenameState;
 use crate::ui::table_dnd::TableDragState;
 use crate::ui::table_marquee::TableMarqueeState;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ExtractLaunchMode {
-    Here,
-    Subdir,
-    Dialog,
-}
 
 struct OpenArchive {
     archive_path: PathBuf,
@@ -86,6 +79,7 @@ pub struct AnvilZipApp {
     viewer: Option<ViewerState>,
     info_dialog: Option<InfoDialogState>,
     active_job: Option<ActiveJob>,
+    batch_queue: Option<BatchJobQueue>,
     clipboard_staging: Option<SecureTempDir>,
     drag_out_staging: Option<SecureTempDir>,
     last_outbound_drag: Option<(Vec<PathBuf>, Instant)>,
@@ -146,6 +140,7 @@ impl AnvilZipApp {
             viewer: None,
             info_dialog: None,
             active_job: None,
+            batch_queue: None,
             clipboard_staging: None,
             drag_out_staging: None,
             last_outbound_drag: None,
@@ -163,17 +158,20 @@ impl AnvilZipApp {
         match action {
             GuiLaunchAction::Default => self.load_local_dir(fallback_dir, None, ctx),
             GuiLaunchAction::OpenPath(target) => self.open_initial_path(&target, ctx),
-            GuiLaunchAction::ExtractHere(archive) => {
-                self.launch_extract_action(&archive, ExtractLaunchMode::Here, fallback_dir, ctx);
+            GuiLaunchAction::ExtractHere(archives) => {
+                self.launch_batch_extract_action(archives, false, fallback_dir, ctx);
             }
-            GuiLaunchAction::ExtractToSubdir(archive) => {
-                self.launch_extract_action(&archive, ExtractLaunchMode::Subdir, fallback_dir, ctx);
+            GuiLaunchAction::ExtractToSubdir(archives) => {
+                self.launch_batch_extract_action(archives, true, fallback_dir, ctx);
             }
             GuiLaunchAction::ExtractTo(archive) => {
-                self.launch_extract_action(&archive, ExtractLaunchMode::Dialog, fallback_dir, ctx);
+                self.launch_extract_dialog_action(&archive, fallback_dir, ctx);
             }
             GuiLaunchAction::AddInputs(paths) => {
                 self.launch_add_action(paths, fallback_dir, ctx);
+            }
+            GuiLaunchAction::TestArchives(archives) => {
+                self.launch_test_archives_action(archives, fallback_dir, ctx);
             }
         }
     }
@@ -186,13 +184,7 @@ impl AnvilZipApp {
         self.load_local_dir(dir, None, ctx);
     }
 
-    fn launch_extract_action(
-        &mut self,
-        archive: &Path,
-        mode: ExtractLaunchMode,
-        fallback_dir: &Path,
-        ctx: &Context,
-    ) {
+    fn launch_extract_dialog_action(&mut self, archive: &Path, fallback_dir: &Path, ctx: &Context) {
         if !archive.is_file() {
             let dir = archive
                 .parent()
@@ -223,10 +215,105 @@ impl AnvilZipApp {
             password: None,
             known_single_root: KnownArchiveRoot::Unknown,
         };
-        match mode {
-            ExtractLaunchMode::Here => self.start_extract_here_target(target, ctx),
-            ExtractLaunchMode::Subdir => self.start_extract_to_subdir_target(target, ctx),
-            ExtractLaunchMode::Dialog => self.open_extract_dialog_for(target),
+        self.open_extract_dialog_for(target);
+    }
+
+    fn launch_batch_extract_action(
+        &mut self,
+        archives: Vec<PathBuf>,
+        smart_subdir: bool,
+        fallback_dir: &Path,
+        ctx: &Context,
+    ) {
+        let (canonical, fallback_hint, missing) = partition_existing_paths(archives, true);
+        let Some(first) = canonical.first() else {
+            let dir = fallback_hint
+                .and_then(|p| p.parent().filter(|d| d.is_dir()).map(Path::to_path_buf))
+                .unwrap_or_else(|| fallback_dir.to_path_buf());
+            self.set_initial_local_dir(&dir, ctx);
+            self.banner_error =
+                Some("Could not extract: none of the specified archive files exist.".to_owned());
+            return;
+        };
+
+        let parent_dir = first
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map_or_else(|| fallback_dir.to_path_buf(), Path::to_path_buf);
+        self.set_initial_local_dir(&parent_dir, ctx);
+
+        let single = canonical.len() == 1;
+        let open_destination = single && self.settings.open_destination_after_extract;
+        let policy = self.extraction_policy_from_settings();
+        let allow_degraded_sandbox = self.settings.allow_degraded_sandbox;
+        let specs: Vec<JobSpec> = canonical
+            .into_iter()
+            .map(|archive_path| {
+                let destination = archive_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map_or_else(|| fallback_dir.to_path_buf(), Path::to_path_buf);
+                JobSpec::Extract(ExtractJobSpec {
+                    archive_path,
+                    format: None,
+                    destination,
+                    smart_subdir,
+                    entries: Vec::new(),
+                    expected_bytes: None,
+                    policy: policy.clone(),
+                    allow_degraded_sandbox,
+                    password: None,
+                    open_destination,
+                })
+            })
+            .collect();
+
+        self.start_batch_jobs(BatchJobKind::Extract, specs, Some(parent_dir), ctx);
+        if missing > 0 {
+            self.banner_error = Some(format!("Skipped {missing} missing or non-file path(s)."));
+        }
+    }
+
+    fn launch_test_archives_action(
+        &mut self,
+        archives: Vec<PathBuf>,
+        fallback_dir: &Path,
+        ctx: &Context,
+    ) {
+        let (canonical, fallback_hint, missing) = partition_existing_paths(archives, true);
+        let Some(first) = canonical.first() else {
+            let dir = fallback_hint
+                .and_then(|p| p.parent().filter(|d| d.is_dir()).map(Path::to_path_buf))
+                .unwrap_or_else(|| fallback_dir.to_path_buf());
+            self.set_initial_local_dir(&dir, ctx);
+            self.banner_error =
+                Some("Could not test: none of the specified archive files exist.".to_owned());
+            return;
+        };
+
+        let parent_dir = first
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map_or_else(|| fallback_dir.to_path_buf(), Path::to_path_buf);
+        self.set_initial_local_dir(&parent_dir, ctx);
+
+        let allow_degraded_sandbox = self.settings.allow_degraded_sandbox;
+        let specs: Vec<JobSpec> = canonical
+            .into_iter()
+            .map(|archive_path| {
+                JobSpec::Test(TestJobSpec {
+                    archive_path,
+                    format: None,
+                    expected_bytes: None,
+                    password: None,
+                    allow_degraded_sandbox,
+                })
+            })
+            .collect();
+
+        self.start_batch_jobs(BatchJobKind::Test, specs, None, ctx);
+        if missing > 0 {
+            self.banner_error = Some(format!("Skipped {missing} missing or non-file path(s)."));
         }
     }
 
@@ -562,6 +649,29 @@ impl AnvilZipApp {
                 .retain(|_, handle| !matches!(handle.poll(), FolderSizePoll::Cancelled));
         }
     }
+}
+
+fn partition_existing_paths(
+    paths: Vec<PathBuf>,
+    files_only: bool,
+) -> (Vec<PathBuf>, Option<PathBuf>, usize) {
+    let fallback_hint = paths.first().cloned();
+    let mut existing = Vec::with_capacity(paths.len());
+    let mut missing = 0usize;
+    for path in paths {
+        let ok = if files_only {
+            path.is_file()
+        } else {
+            path.exists()
+        };
+        if ok {
+            let canon = strip_verbatim_prefix(std::fs::canonicalize(&path).unwrap_or(path));
+            existing.push(canon);
+        } else {
+            missing += 1;
+        }
+    }
+    (existing, fallback_hint, missing)
 }
 
 fn dir_modified_unix_secs(path: &Path) -> Option<i64> {

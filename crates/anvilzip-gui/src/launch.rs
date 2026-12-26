@@ -1,7 +1,12 @@
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 use crate::viewer::VIEWER_WATCH_FLAG;
+
+pub const ARGS_FILE_MAGIC: &[u8] = b"ANVILZIP-ARGS-V1\0";
+const MAX_ARGS_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StartupMode {
@@ -15,10 +20,11 @@ pub enum StartupMode {
 pub enum GuiLaunchAction {
     Default,
     OpenPath(PathBuf),
-    ExtractHere(PathBuf),
-    ExtractToSubdir(PathBuf),
+    ExtractHere(Vec<PathBuf>),
+    ExtractToSubdir(Vec<PathBuf>),
     ExtractTo(PathBuf),
     AddInputs(Vec<PathBuf>),
+    TestArchives(Vec<PathBuf>),
 }
 
 /// Classifies process arguments before initializing the GUI event loop.
@@ -39,31 +45,12 @@ pub fn parse_startup_mode(args: &[OsString]) -> std::result::Result<StartupMode,
     }
 
     if let Some(flag) = first.to_str() {
-        match flag {
-            "--open" => {
-                let path = parse_single_path_arg(flag, &args[2..])?;
-                return Ok(StartupMode::Gui(GuiLaunchAction::OpenPath(path)));
-            }
-            "--extract-here" => {
-                let path = parse_single_path_arg(flag, &args[2..])?;
-                return Ok(StartupMode::Gui(GuiLaunchAction::ExtractHere(path)));
-            }
-            "--extract-to-subdir" => {
-                let path = parse_single_path_arg(flag, &args[2..])?;
-                return Ok(StartupMode::Gui(GuiLaunchAction::ExtractToSubdir(path)));
-            }
-            "--extract-to" => {
-                let path = parse_single_path_arg(flag, &args[2..])?;
-                return Ok(StartupMode::Gui(GuiLaunchAction::ExtractTo(path)));
-            }
-            "--add" => {
-                if args.len() < 3 {
-                    return Err("`--add` requires at least one path argument".to_owned());
-                }
-                let paths = args[2..].iter().map(PathBuf::from).collect();
-                return Ok(StartupMode::Gui(GuiLaunchAction::AddInputs(paths)));
-            }
-            _ => {}
+        if flag == "--args-file" {
+            let path = parse_single_path_arg(flag, &args[2..])?;
+            return parse_args_file(&path).map(StartupMode::Gui);
+        }
+        if let Some(action) = parse_shell_flag(flag, &args[2..]) {
+            return action.map(StartupMode::Gui);
         }
     }
 
@@ -87,12 +74,127 @@ pub fn parse_startup_mode(args: &[OsString]) -> std::result::Result<StartupMode,
     }
 }
 
+fn parse_shell_flag(
+    flag: &str,
+    rest: &[OsString],
+) -> Option<std::result::Result<GuiLaunchAction, String>> {
+    let result = match flag {
+        "--open" => parse_single_path_arg(flag, rest).map(GuiLaunchAction::OpenPath),
+        "--extract-here" => parse_multi_path_args(flag, rest).map(GuiLaunchAction::ExtractHere),
+        "--extract-to-subdir" | "--extract-each" => {
+            parse_multi_path_args(flag, rest).map(GuiLaunchAction::ExtractToSubdir)
+        }
+        "--extract-to" => parse_single_path_arg(flag, rest).map(GuiLaunchAction::ExtractTo),
+        "--add" => parse_multi_path_args(flag, rest).map(GuiLaunchAction::AddInputs),
+        "--test" => parse_multi_path_args(flag, rest).map(GuiLaunchAction::TestArchives),
+        _ => return None,
+    };
+    Some(result)
+}
+
+/// Loads and unlinks a NUL-delimited shell action file written by an Explorer integration.
+///
+/// The file is removed only after confirming it is a regular non-reparse file prefixed with
+/// [`ARGS_FILE_MAGIC`].
+///
+/// # Errors
+///
+/// Returns an error if the path is missing, a symlink/reparse point, oversized, lacks
+/// [`ARGS_FILE_MAGIC`], contains invalid UTF-8, or requests a disallowed action.
+pub fn parse_args_file(path: &Path) -> std::result::Result<GuiLaunchAction, String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|err| format!("cannot inspect args file `{}`: {err}", path.display()))?;
+    if is_unfollowed_link(&meta) {
+        return Err(format!(
+            "refusing to read args file `{}`: symbolic links and reparse points are not allowed",
+            path.display()
+        ));
+    }
+    if !meta.is_file() {
+        return Err(format!(
+            "refusing to read args file `{}`: path is not a regular file",
+            path.display()
+        ));
+    }
+
+    let mut buf = Vec::new();
+    {
+        let file = fs::File::open(path)
+            .map_err(|err| format!("cannot open args file `{}`: {err}", path.display()))?;
+        file.take(MAX_ARGS_FILE_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|err| format!("cannot read args file `{}`: {err}", path.display()))?;
+    }
+    if buf.len() as u64 > MAX_ARGS_FILE_BYTES {
+        return Err(format!(
+            "args file `{}` exceeds maximum size of {MAX_ARGS_FILE_BYTES} bytes",
+            path.display()
+        ));
+    }
+
+    let Some(payload) = buf.strip_prefix(ARGS_FILE_MAGIC) else {
+        return Err("invalid args file header".to_owned());
+    };
+
+    if let Err(err) = fs::remove_file(path) {
+        tracing::warn!(
+            path = %path.display(),
+            error = %err,
+            "failed to remove consumed args file"
+        );
+    }
+
+    let payload = payload.strip_suffix(&[0]).unwrap_or(payload);
+    if payload.is_empty() {
+        return Err("args file contains no arguments".to_owned());
+    }
+
+    let mut tokens = Vec::new();
+    for raw in payload.split(|&b| b == 0) {
+        let token =
+            std::str::from_utf8(raw).map_err(|_| "args file contains invalid UTF-8".to_owned())?;
+        if token.is_empty() {
+            return Err("args file contains an empty argument".to_owned());
+        }
+        tokens.push(token);
+    }
+
+    let flag = tokens[0];
+    let rest: Vec<OsString> = tokens[1..].iter().map(OsString::from).collect();
+    match parse_shell_flag(flag, &rest) {
+        Some(result) => result,
+        None => Err(format!("disallowed action `{flag}` in args file")),
+    }
+}
+
 fn parse_single_path_arg(flag: &str, rest: &[OsString]) -> std::result::Result<PathBuf, String> {
     match rest {
         [single] => Ok(PathBuf::from(single)),
         [] => Err(format!("`{flag}` requires a path argument")),
         _ => Err(format!("`{flag}` accepts exactly one path argument")),
     }
+}
+
+fn parse_multi_path_args(
+    flag: &str,
+    rest: &[OsString],
+) -> std::result::Result<Vec<PathBuf>, String> {
+    if rest.is_empty() {
+        return Err(format!("`{flag}` requires at least one path argument"));
+    }
+    Ok(rest.iter().map(PathBuf::from).collect())
+}
+
+fn is_unfollowed_link(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    meta.file_type().is_symlink()
 }
 
 #[cfg(test)]
@@ -178,21 +280,47 @@ mod tests {
         );
         assert_eq!(
             parse_startup_mode(&os_args(&["anvilzip", "--extract-here", "bundle.7z"])),
-            Ok(StartupMode::Gui(GuiLaunchAction::ExtractHere(
+            Ok(StartupMode::Gui(GuiLaunchAction::ExtractHere(vec![
                 PathBuf::from("bundle.7z")
-            )))
+            ])))
+        );
+        assert_eq!(
+            parse_startup_mode(&os_args(&["anvilzip", "--extract-here", "a.zip", "b.7z"])),
+            Ok(StartupMode::Gui(GuiLaunchAction::ExtractHere(vec![
+                PathBuf::from("a.zip"),
+                PathBuf::from("b.7z"),
+            ])))
         );
         assert_eq!(
             parse_startup_mode(&os_args(&["anvilzip", "--extract-to-subdir", "bundle.zip"])),
-            Ok(StartupMode::Gui(GuiLaunchAction::ExtractToSubdir(
+            Ok(StartupMode::Gui(GuiLaunchAction::ExtractToSubdir(vec![
                 PathBuf::from("bundle.zip")
-            )))
+            ])))
+        );
+        assert_eq!(
+            parse_startup_mode(&os_args(&[
+                "anvilzip",
+                "--extract-each",
+                "first.zip",
+                "second.tar.zst"
+            ])),
+            Ok(StartupMode::Gui(GuiLaunchAction::ExtractToSubdir(vec![
+                PathBuf::from("first.zip"),
+                PathBuf::from("second.tar.zst"),
+            ])))
         );
         assert_eq!(
             parse_startup_mode(&os_args(&["anvilzip", "--extract-to", "bundle.tar.zst"])),
             Ok(StartupMode::Gui(GuiLaunchAction::ExtractTo(PathBuf::from(
                 "bundle.tar.zst"
             ))))
+        );
+        assert_eq!(
+            parse_startup_mode(&os_args(&["anvilzip", "--test", "one.zip", "two.7z"])),
+            Ok(StartupMode::Gui(GuiLaunchAction::TestArchives(vec![
+                PathBuf::from("one.zip"),
+                PathBuf::from("two.7z"),
+            ])))
         );
         assert_eq!(
             parse_startup_mode(&os_args(&["anvilzip", "--add", "one.txt"])),
@@ -221,17 +349,93 @@ mod tests {
             os_args(&["anvilzip", "--open"]),
             os_args(&["anvilzip", "--open", "a.zip", "b.zip"]),
             os_args(&["anvilzip", "--extract-here"]),
-            os_args(&["anvilzip", "--extract-here", "a.zip", "b.zip"]),
             os_args(&["anvilzip", "--extract-to-subdir"]),
-            os_args(&["anvilzip", "--extract-to-subdir", "a.zip", "b.zip"]),
+            os_args(&["anvilzip", "--extract-each"]),
             os_args(&["anvilzip", "--extract-to"]),
             os_args(&["anvilzip", "--extract-to", "a.zip", "b.zip"]),
             os_args(&["anvilzip", "--add"]),
+            os_args(&["anvilzip", "--test"]),
+            os_args(&["anvilzip", "--args-file"]),
+            os_args(&["anvilzip", "--args-file", "one.bin", "two.bin"]),
         ] {
             assert!(
                 parse_startup_mode(&invalid).is_err(),
                 "expected error for {invalid:?}"
             );
         }
+    }
+
+    #[test]
+    fn args_file_parses_valid_payload_and_unlinks_temp_file() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let file = dir.path().join("batch.args");
+        let mut content = ARGS_FILE_MAGIC.to_vec();
+        content.extend_from_slice(b"--extract-each\0first.zip\0second.7z\0");
+        fs::write(&file, content).expect("write args file");
+
+        let parsed = parse_startup_mode(&[
+            OsString::from("anvilzip"),
+            OsString::from("--args-file"),
+            file.as_os_str().to_os_string(),
+        ]);
+        assert_eq!(
+            parsed,
+            Ok(StartupMode::Gui(GuiLaunchAction::ExtractToSubdir(vec![
+                PathBuf::from("first.zip"),
+                PathBuf::from("second.7z"),
+            ])))
+        );
+        assert!(
+            !file.exists(),
+            "consumed args file must be unlinked after valid header check"
+        );
+    }
+
+    #[test]
+    fn args_file_rejects_bad_header_without_deleting_file() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let precious = dir.path().join("user_document.txt");
+        fs::write(&precious, b"--extract-here\0a.zip\0").expect("write");
+
+        let err = parse_args_file(&precious).unwrap_err();
+        assert!(err.contains("invalid args file header"), "got: {err}");
+        assert!(
+            precious.is_file(),
+            "file without ARGS_FILE_MAGIC must never be deleted"
+        );
+    }
+
+    #[test]
+    fn args_file_rejects_disallowed_internal_recursive_and_cli_actions() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        for payload in [
+            format!("{}\0", anvilzip_sandbox::WORKER_FLAG),
+            format!("{VIEWER_WATCH_FLAG}\0"),
+            "--args-file\0nested.args\0".to_owned(),
+            "pack\0out.zip\0in.txt\0".to_owned(),
+            "plain_path.zip\0".to_owned(),
+            String::new(),
+        ] {
+            let file = dir.path().join("disallowed.args");
+            let mut content = ARGS_FILE_MAGIC.to_vec();
+            content.extend_from_slice(payload.as_bytes());
+            fs::write(&file, content).expect("write");
+            assert!(
+                parse_args_file(&file).is_err(),
+                "expected `{payload:?}` inside args file to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn args_file_rejects_directories_and_invalid_utf8() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        assert!(parse_args_file(dir.path()).is_err());
+
+        let bad_utf8 = dir.path().join("bad_utf8.args");
+        let mut content = ARGS_FILE_MAGIC.to_vec();
+        content.extend_from_slice(b"--open\0\xFF\xFE\0");
+        fs::write(&bad_utf8, content).expect("write");
+        assert!(parse_args_file(&bad_utf8).is_err());
     }
 }

@@ -43,6 +43,9 @@ impl AnvilZipApp {
 
         if let Some(job) = &mut self.active_job {
             show_progress_dialog(ctx, theme, job);
+            if job.cancelling {
+                self.batch_queue = None;
+            }
         }
 
         if let Some(mut dialog) = self.password_dialog.take() {
@@ -64,12 +67,26 @@ impl AnvilZipApp {
                         );
                     }
                     Some(PendingPasswordTarget::Job(spec)) => {
-                        self.start_job(spec.with_password(password), ctx);
+                        if self.batch_queue.is_some() {
+                            self.spawn_queued_job(spec.with_password(password), ctx);
+                        } else {
+                            self.start_job(spec.with_password(password), ctx);
+                        }
                     }
                     None => {}
                 },
                 Some(PasswordAction::Cancel) => {
-                    self.pending_password = None;
+                    let cancelled_name = match self.pending_password.take() {
+                        Some(PendingPasswordTarget::Job(spec)) => Some(spec.archive_display_name()),
+                        _ => None,
+                    };
+                    if let Some(batch) = self.batch_queue.as_mut() {
+                        let name = cancelled_name.unwrap_or_else(|| "archive".to_owned());
+                        batch
+                            .failed
+                            .push((name, "Password prompt cancelled".to_owned()));
+                        self.advance_batch_queue(ctx);
+                    }
                 }
                 None => {
                     self.password_dialog = Some(dialog);
