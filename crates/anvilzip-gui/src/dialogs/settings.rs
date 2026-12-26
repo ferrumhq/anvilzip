@@ -123,17 +123,17 @@ pub fn show_settings_dialog(
         .frame(modal_frame(theme));
 
     let resp = modal.show(ctx, |ui| {
-        ui.set_width(640.0);
+        ui.set_width(680.0);
         ui.label(RichText::new("Settings").size(18.0).strong());
         ui.add_space(10.0);
 
         ui.horizontal_top(|ui| {
             let sidebar_rect = render_sidebar(ui, theme, &mut state.tab);
-            ui.add_space(12.0);
+            ui.add_space(10.0);
             let content_rect = ui
                 .vertical(|ui| {
-                    ui.set_width(470.0);
-                    ui.set_min_height(330.0);
+                    ui.set_width(510.0);
+                    ui.set_min_height(350.0);
                     match state.tab {
                         SettingsTab::Interface => {
                             changed |= render_interface_tab(ui, theme, settings, system_accent);
@@ -163,8 +163,15 @@ pub fn show_settings_dialog(
         });
 
         ui.add_space(14.0);
+        let footer_sep = ui.available_rect_before_wrap();
+        ui.painter().hline(
+            footer_sep.x_range(),
+            footer_sep.top(),
+            Stroke::new(1.0, theme.line),
+        );
+        ui.add_space(10.0);
         modal_footer_right(ui, |ui| {
-            if ui.button("Done").clicked() {
+            if ui.button("Close").clicked() {
                 state.open = false;
                 state.integration.on_dialog_closed();
             }
