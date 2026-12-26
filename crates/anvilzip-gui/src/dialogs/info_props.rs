@@ -4,7 +4,7 @@ use anvilzip_types::{ArchiveFormat, CompressionMethod};
 use egui::{CornerRadius, Frame, Grid, Margin, RichText, Stroke, Ui};
 
 use super::info::{InfoTarget, LocalFolderSizeState};
-use crate::fs_model::{ArchiveStats, RowKind, format_size, format_timestamp};
+use crate::fs_model::{ArchiveStats, Location, RowKind, format_size, format_timestamp};
 use crate::theme::Theme;
 use crate::ui::throttled_spinner;
 
@@ -97,6 +97,10 @@ pub(super) fn render_properties_section(
                                 "Local filesystem"
                             },
                         );
+                    }
+                    InfoTarget::ComputerRoot { volume_count } => {
+                        prop_row(ui, theme, "Location", Location::computer_label());
+                        prop_row(ui, theme, "Volumes", &volume_count.to_string());
                     }
                 });
         });

@@ -8,7 +8,6 @@ use crate::icons::Icon;
 use crate::theme::{Theme, size};
 use crate::ui::NavCaps;
 use crate::ui::address::{AddressAction, AddressState, show_address_bar};
-use crate::ui::places::show_places_bar;
 use crate::ui::status::{StatusAction, StatusView, show_status_bar};
 use crate::ui::table::{RowContextCommand, TableAction, TableFlags, TableView, show_file_table};
 use crate::ui::toolbar::{
@@ -49,7 +48,7 @@ impl AnvilZipApp {
     pub(super) fn selected_single_archive(
         &self,
     ) -> Option<(PathBuf, anvilzip_types::ArchiveFormat)> {
-        if self.location.is_in_archive() || self.selected.len() != 1 {
+        if !matches!(self.location, Location::LocalDir(_)) || self.selected.len() != 1 {
             return None;
         }
         let key = self.selected.iter().next()?;
@@ -62,7 +61,7 @@ impl AnvilZipApp {
     }
 
     pub(super) fn selected_single_local_file(&self) -> Option<PathBuf> {
-        if self.location.is_in_archive() || self.selected.len() != 1 {
+        if !matches!(self.location, Location::LocalDir(_)) || self.selected.len() != 1 {
             return None;
         }
         let key = self.selected.iter().next()?;
@@ -75,7 +74,7 @@ impl AnvilZipApp {
     }
 
     pub(super) fn open_selected_as_archive(&mut self, ctx: &Context) {
-        if self.location.is_in_archive() {
+        if !matches!(self.location, Location::LocalDir(_)) {
             return;
         }
         let path = self
@@ -143,7 +142,7 @@ impl AnvilZipApp {
 
     fn activate_folder_row(&mut self, row: crate::fs_model::BrowserRow, ctx: &Context) {
         match &self.location {
-            Location::LocalDir(_) => {
+            Location::Computer | Location::LocalDir(_) => {
                 if let Some(path) = row.local_path {
                     self.navigate_to(Location::LocalDir(path), None, true, ctx);
                 }
@@ -295,10 +294,7 @@ impl AnvilZipApp {
             RowContextCommand::Delete => self.request_delete_selected(false, ctx),
             RowContextCommand::NewFolder => self.open_new_folder_dialog(),
             RowContextCommand::SelectAll => self.select_all_visible(),
-            RowContextCommand::Refresh => {
-                self.refresh_places_and_volumes();
-                self.refresh_current_dir(ctx);
-            }
+            RowContextCommand::Refresh => self.refresh_current_dir(ctx),
             RowContextCommand::Info => self.open_info_dialog(ctx),
         }
     }
@@ -306,7 +302,8 @@ impl AnvilZipApp {
     fn show_top_chrome(&mut self, ui: &mut egui::Ui, ctx: &Context, theme: &Theme) {
         let busy = self.is_busy();
         let in_archive = self.location.is_in_archive();
-        let can_add = !busy && (!in_archive || self.can_mutate_open_archive());
+        let is_computer = self.location.is_computer();
+        let can_add = !busy && !is_computer && (!in_archive || self.can_mutate_open_archive());
         let can_extract = !busy && self.can_extract_current();
         let can_view = self.can_view_selected();
         let accent = if busy {
@@ -349,6 +346,10 @@ impl AnvilZipApp {
                 AddressAction::Up => self.go_up(ctx),
                 AddressAction::QueryChanged => self.rebuild_visible_rows(),
                 AddressAction::SubmitPath(raw) => match resolve_address_input(&raw) {
+                    Some(ResolvedAddress::Computer) => {
+                        self.path_error = None;
+                        self.navigate_to(Location::Computer, None, true, ctx);
+                    }
                     Some(ResolvedAddress::LocalDir(dir)) => {
                         self.path_error = None;
                         self.navigate_to(Location::LocalDir(dir), None, true, ctx);
@@ -390,20 +391,6 @@ impl AnvilZipApp {
                     }
                 },
             }
-        }
-
-        let current_local_dir = match &self.location {
-            Location::LocalDir(dir) => Some(dir.as_path()),
-            Location::Archive { .. } => None,
-        };
-        if let Some(target_dir) = show_places_bar(
-            ui,
-            theme,
-            current_local_dir,
-            &self.quick_places,
-            &self.system_volumes,
-        ) {
-            self.navigate_to(Location::LocalDir(target_dir), None, true, ctx);
         }
     }
 }
@@ -477,6 +464,7 @@ impl AnvilZipApp {
                 }
                 let scroll_multiplier =
                     1.0 + f32::from(self.settings.scroll_speed.saturating_sub(1)) * 0.7;
+                let is_computer = self.location.is_computer();
                 let table_view = TableView {
                     rows: &self.visible_rows,
                     selected: &self.selected,
@@ -484,6 +472,7 @@ impl AnvilZipApp {
                     sort: self.sort,
                     flags: TableFlags {
                         in_archive: self.location.is_in_archive(),
+                        is_computer,
                         can_mutate_archive: self.can_mutate_open_archive(),
                         searching,
                         has_up_row: self.nav_caps().can_up && !searching,
@@ -495,7 +484,7 @@ impl AnvilZipApp {
                 };
                 let pointer_enabled = !modal_open && self.inline_rename.is_none();
                 let marquee = pointer_enabled.then_some(&mut self.table_marquee);
-                let drag = pointer_enabled.then_some(&mut self.table_drag);
+                let drag = (pointer_enabled && !is_computer).then_some(&mut self.table_drag);
                 if let Some(table_action) = show_file_table(
                     ui,
                     theme,

@@ -29,7 +29,7 @@ impl AnvilZipApp {
     }
 
     pub(super) fn start_inline_rename(&mut self) {
-        if self.is_busy() || self.selected.len() != 1 {
+        if self.is_busy() || self.location.is_computer() || self.selected.len() != 1 {
             return;
         }
         let in_archive = self.location.is_in_archive();
@@ -65,6 +65,9 @@ impl AnvilZipApp {
 
     pub(super) fn commit_inline_rename(&mut self, key: &str, new_name: &str, ctx: &Context) {
         self.inline_rename = None;
+        if self.location.is_computer() {
+            return;
+        }
         let Some(row) = self.visible_rows.iter().find(|r| r.key == key) else {
             return;
         };
@@ -131,6 +134,7 @@ impl AnvilZipApp {
             return;
         }
         match &self.location {
+            Location::Computer => {}
             Location::LocalDir(dir) => {
                 self.new_folder_dialog = Some(NewFolderDialogState::local(dir.clone()));
             }
@@ -187,7 +191,7 @@ impl AnvilZipApp {
     }
 
     pub(super) fn request_delete_selected(&mut self, force_permanent: bool, ctx: &Context) {
-        if self.is_busy() || self.selected.is_empty() {
+        if self.is_busy() || self.location.is_computer() || self.selected.is_empty() {
             return;
         }
         if let Location::Archive {
@@ -309,6 +313,7 @@ impl AnvilZipApp {
 
     pub(super) fn refresh_current_dir(&mut self, ctx: &Context) {
         match self.location.clone() {
+            Location::Computer => self.load_computer_root(None, ctx),
             Location::LocalDir(dir) => {
                 self.archive_list_cache.invalidate_dir(&dir);
                 self.folder_size_cache.invalidate_dir(&dir);
@@ -331,7 +336,7 @@ impl AnvilZipApp {
     }
 
     pub(super) fn copy_selected_files(&mut self, ctx: &Context) {
-        if self.is_busy() || self.selected.is_empty() {
+        if self.is_busy() || self.location.is_computer() || self.selected.is_empty() {
             return;
         }
         if let Some(oa) = &self.open_archive {

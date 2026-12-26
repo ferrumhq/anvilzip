@@ -192,6 +192,11 @@ impl AnvilZipApp {
             };
         }
         let dir = match &self.location {
+            Location::Computer => {
+                return InfoTarget::ComputerRoot {
+                    volume_count: self.visible_rows.len(),
+                };
+            }
             Location::LocalDir(d) => d.clone(),
             Location::Archive { archive_path, .. } => archive_path.clone(),
         };

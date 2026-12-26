@@ -117,7 +117,7 @@ impl IconKey {
                     Some(Self::for_file(&name, Some(path)))
                 }
             },
-            InfoTarget::SelectionSummary { .. } => None,
+            InfoTarget::SelectionSummary { .. } | InfoTarget::ComputerRoot { .. } => None,
         }
     }
 

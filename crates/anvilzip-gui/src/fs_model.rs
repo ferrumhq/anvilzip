@@ -4,6 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use anvilzip_sandbox::{SystemVolume, VolumeKind};
 use anvilzip_types::{
     ArchiveFormat, CompressionMethod, EntryKind, EntryMetadata, SafeRelativePath,
 };
@@ -70,6 +71,7 @@ pub fn display_clean_path(path: &Path) -> String {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Location {
+    Computer,
     LocalDir(PathBuf),
     Archive {
         archive_path: PathBuf,
@@ -85,8 +87,19 @@ impl Location {
     }
 
     #[must_use]
+    pub const fn is_computer(&self) -> bool {
+        matches!(self, Self::Computer)
+    }
+
+    #[must_use]
+    pub const fn computer_label() -> &'static str {
+        if cfg!(windows) { "This PC" } else { "Computer" }
+    }
+
+    #[must_use]
     pub fn display_path(&self) -> String {
         match self {
+            Self::Computer => Self::computer_label().to_owned(),
             Self::LocalDir(path) => display_clean_path(path),
             Self::Archive {
                 archive_path,
@@ -107,17 +120,17 @@ impl Location {
     #[must_use]
     pub fn parent(&self) -> Option<(Self, String)> {
         match self {
-            Self::LocalDir(path) => {
-                let parent = path.parent()?;
-                if parent == path {
-                    return None;
+            Self::Computer => None,
+            Self::LocalDir(path) => match path.parent() {
+                Some(parent) if parent != path => {
+                    let child = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    Some((Self::LocalDir(parent.to_path_buf()), child))
                 }
-                let child = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                Some((Self::LocalDir(parent.to_path_buf()), child))
-            }
+                _ => Some((Self::Computer, display_clean_path(path))),
+            },
             Self::Archive {
                 archive_path,
                 format,
@@ -557,11 +570,68 @@ pub fn detect_openable_archive(path: &Path) -> Option<ArchiveFormat> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolvedAddress {
+    Computer,
     LocalDir(PathBuf),
     Container {
         archive_path: PathBuf,
         inner_dir: Vec<String>,
     },
+}
+
+const fn volume_type_label(kind: VolumeKind) -> &'static str {
+    match kind {
+        VolumeKind::Fixed => "Local Disk",
+        VolumeKind::Removable => "Removable Drive",
+        VolumeKind::Network => "Network Drive",
+        VolumeKind::Optical => "Optical Drive",
+        VolumeKind::RamDisk => "RAM Disk",
+        VolumeKind::Root => "Root Filesystem",
+        VolumeKind::Mount => "Mounted Volume",
+    }
+}
+
+fn is_windows_drive_label(label: &str) -> bool {
+    let bytes = label.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+#[must_use]
+pub fn build_computer_rows(volumes: &[SystemVolume]) -> Vec<BrowserRow> {
+    volumes
+        .iter()
+        .map(|vol| {
+            let type_text = volume_type_label(vol.kind);
+            let name = if is_windows_drive_label(&vol.label) {
+                format!("{type_text} ({})", vol.label)
+            } else if vol.kind == VolumeKind::Root && vol.label == "/" {
+                "/ (Root)".to_owned()
+            } else {
+                format!("{} ({})", vol.label, display_clean_path(&vol.path))
+            };
+            let mut row = BrowserRow::with_display_fields(RowFields {
+                key: vol.path.to_string_lossy().into_owned(),
+                name,
+                location_hint: None,
+                kind: RowKind::Folder,
+                size: 0,
+                size_known: false,
+                packed: None,
+                method: None,
+                modified_unix_secs: None,
+                encrypted: false,
+                has_custom_icon: true,
+                local_path: Some(vol.path.clone()),
+                archive_entry_path: None,
+            });
+            type_text.clone_into(&mut row.type_text);
+            row
+        })
+        .collect()
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn normalize_bare_windows_drive(raw: &str) -> Option<String> {
+    is_windows_drive_label(raw).then(|| format!("{raw}\\"))
 }
 
 #[must_use]
@@ -570,6 +640,14 @@ pub fn resolve_address_input(raw: &str) -> Option<ResolvedAddress> {
     if trimmed.is_empty() {
         return None;
     }
+    if trimmed.eq_ignore_ascii_case("This PC") || trimmed.eq_ignore_ascii_case("Computer") {
+        return Some(ResolvedAddress::Computer);
+    }
+    #[cfg(windows)]
+    let normalized = normalize_bare_windows_drive(trimmed);
+    #[cfg(windows)]
+    let direct = PathBuf::from(normalized.as_deref().unwrap_or(trimmed));
+    #[cfg(not(windows))]
     let direct = PathBuf::from(trimmed);
     if direct.is_dir() {
         return Some(ResolvedAddress::LocalDir(direct));

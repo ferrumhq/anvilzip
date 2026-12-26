@@ -21,8 +21,8 @@ use crate::folder_size::{
 };
 use crate::fs_model::{
     ArchiveTree, BrowserRow, Location, ResolvedAddress, RowKind, SortKey, SortSpec,
-    display_clean_path, filter_local_rows, read_local_dir_with_hidden, resolve_address_input,
-    sort_rows, strip_verbatim_prefix,
+    build_computer_rows, display_clean_path, filter_local_rows, read_local_dir_with_hidden,
+    resolve_address_input, sort_rows, strip_verbatim_prefix,
 };
 use crate::jobs::{ActiveJob, ExtractJobSpec, JobSpec, TestJobSpec, Toast};
 use crate::launch::GuiLaunchAction;
@@ -30,7 +30,6 @@ use crate::pack::{PackJobSpec, SevenZMode, ZipMode, default_pack_threads};
 use crate::settings::GuiSettings;
 use crate::system_icons::SystemIconCache;
 use crate::theme::{SystemThemeObserver, Theme};
-use crate::ui::places::{QuickPlace, collect_quick_places};
 use crate::ui::table::InlineRenameState;
 use crate::ui::table_dnd::TableDragState;
 use crate::ui::table_marquee::TableMarqueeState;
@@ -51,7 +50,6 @@ pub struct AnvilZipApp {
     history: Vec<Location>,
     history_index: usize,
     local_rows: Vec<BrowserRow>,
-    quick_places: Vec<QuickPlace>,
     system_volumes: Vec<SystemVolume>,
     folder_size_engine: FolderSizeEngine,
     folder_size_cache: FolderSizeCache,
@@ -112,7 +110,6 @@ impl AnvilZipApp {
             history: vec![Location::LocalDir(fallback_dir.clone())],
             history_index: 0,
             local_rows: Vec::new(),
-            quick_places: collect_quick_places(),
             system_volumes: list_system_volumes(),
             folder_size_engine: FolderSizeEngine::new(cc.egui_ctx.clone()),
             folder_size_cache: FolderSizeCache::default(),
@@ -419,6 +416,7 @@ impl AnvilZipApp {
             return;
         }
         let fallback = match &self.location {
+            Location::Computer => PathBuf::from("."),
             Location::LocalDir(dir) => dir.clone(),
             Location::Archive { archive_path, .. } => archive_path
                 .parent()
@@ -448,9 +446,27 @@ impl AnvilZipApp {
         resolved
     }
 
-    pub(super) fn refresh_places_and_volumes(&mut self) {
-        self.quick_places = collect_quick_places();
+    pub(super) fn load_computer_root(&mut self, select_child: Option<&str>, _ctx: &Context) {
         self.system_volumes = list_system_volumes();
+        self.cancel_pending_list();
+        self.cancel_folder_size_jobs();
+        self.inline_rename = None;
+        self.table_marquee.reset();
+        self.table_drag.reset();
+        // Leaving any open archive drops and zeroizes its session password immediately.
+        self.open_archive = None;
+        self.search_query.clear();
+        self.path_error = None;
+        self.editing_path = false;
+        self.location = Location::Computer;
+        self.path_input = self.location.display_path();
+        self.banner_error = None;
+        self.local_rows = build_computer_rows(&self.system_volumes);
+        if matches!(self.sort.key, SortKey::Packed) {
+            self.sort.key = SortKey::Name;
+        }
+        self.rebuild_visible_rows();
+        self.select_by_name_or_path(select_child);
     }
 
     pub(super) fn load_local_dir(
@@ -459,7 +475,6 @@ impl AnvilZipApp {
         select_child_name: Option<&str>,
         ctx: &Context,
     ) {
-        self.refresh_places_and_volumes();
         self.cancel_pending_list();
         self.cancel_folder_size_jobs();
         self.inline_rename = None;
@@ -497,7 +512,7 @@ impl AnvilZipApp {
             self.sort.key = SortKey::Name;
         }
         self.rebuild_visible_rows();
-        self.select_by_name(select_child_name);
+        self.select_by_name_or_path(select_child_name);
         if self.settings.auto_folder_sizes {
             self.enqueue_all_local_folder_sizes(ctx);
         }
@@ -511,6 +526,12 @@ impl AnvilZipApp {
         ctx: &Context,
     ) {
         match target {
+            Location::Computer => {
+                if record_history && self.location != Location::Computer {
+                    self.push_history(Location::Computer);
+                }
+                self.load_computer_root(select_child_name, ctx);
+            }
             Location::LocalDir(dir) => {
                 if record_history && self.location != Location::LocalDir(dir.clone()) {
                     self.push_history(Location::LocalDir(dir.clone()));
@@ -543,7 +564,7 @@ impl AnvilZipApp {
                     self.table_marquee.reset();
                     self.table_drag.reset();
                     self.rebuild_visible_rows();
-                    self.select_by_name(select_child_name);
+                    self.select_by_name_or_path(select_child_name);
                 } else {
                     self.start_archive_list(
                         archive_path,
@@ -567,7 +588,9 @@ impl AnvilZipApp {
     fn rebuild_visible_rows(&mut self) {
         let query = self.search_query.trim();
         let mut rows = match &self.location {
-            Location::LocalDir(_) => filter_local_rows(&self.local_rows, query),
+            Location::Computer | Location::LocalDir(_) => {
+                filter_local_rows(&self.local_rows, query)
+            }
             Location::Archive { inner_dir, .. } => {
                 if let Some(archive) = &self.open_archive {
                     if query.is_empty() {
@@ -586,16 +609,19 @@ impl AnvilZipApp {
         self.visible_rows = rows;
     }
 
-    fn select_by_name(&mut self, target_name: Option<&str>) {
+    fn select_by_name_or_path(&mut self, target_name: Option<&str>) {
         self.clear_selection();
-        let Some(name) = target_name.filter(|n| !n.is_empty()) else {
+        let Some(target) = target_name.filter(|n| !n.is_empty()) else {
             return;
         };
-        if let Some(row) = self
-            .visible_rows
-            .iter()
-            .find(|r| r.name == name || r.name.eq_ignore_ascii_case(name))
-        {
+        if let Some(row) = self.visible_rows.iter().find(|r| {
+            r.name == target
+                || r.name.eq_ignore_ascii_case(target)
+                || r.local_path.as_deref().is_some_and(|path| {
+                    let clean = display_clean_path(path);
+                    clean == target || clean.eq_ignore_ascii_case(target)
+                })
+        }) {
             self.selected.insert(row.key.clone());
             self.anchor = Some(row.key.clone());
             self.cursor = Some(row.key.clone());
@@ -614,7 +640,7 @@ impl AnvilZipApp {
     }
 
     pub(super) fn enqueue_all_local_folder_sizes(&mut self, _ctx: &Context) {
-        if self.location.is_in_archive() {
+        if !matches!(self.location, Location::LocalDir(_)) {
             return;
         }
         // Push in reverse visual order so LIFO auto_stack scans top rows first.
@@ -634,7 +660,7 @@ impl AnvilZipApp {
     }
 
     pub(super) fn request_folder_size(&mut self, path: PathBuf, _ctx: &Context) {
-        if self.location.is_in_archive() {
+        if !matches!(self.location, Location::LocalDir(_)) {
             return;
         }
         if self
@@ -655,7 +681,7 @@ impl AnvilZipApp {
     }
 
     pub(super) fn request_selected_folder_sizes(&mut self, ctx: &Context) {
-        if self.location.is_in_archive() {
+        if !matches!(self.location, Location::LocalDir(_)) {
             return;
         }
         let paths: Vec<PathBuf> = self

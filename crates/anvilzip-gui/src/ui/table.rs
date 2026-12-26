@@ -42,6 +42,7 @@ impl InlineRenameState {
 #[allow(clippy::struct_excessive_bools)]
 pub struct TableFlags {
     pub in_archive: bool,
+    pub is_computer: bool,
     pub can_mutate_archive: bool,
     pub searching: bool,
     pub has_up_row: bool,
@@ -233,6 +234,8 @@ fn paint_table_chrome(
     if total_rows == 0 {
         let msg = if view.flags.searching {
             "No matching items"
+        } else if view.flags.is_computer {
+            "No drives available"
         } else {
             "This folder is empty"
         };

@@ -100,7 +100,7 @@ impl AnvilZipApp {
                 .iter()
                 .any(|r| self.selected.contains(&r.key));
         }
-        if self.location.is_in_archive() || self.selected.len() != 1 {
+        if !matches!(self.location, Location::LocalDir(_)) || self.selected.len() != 1 {
             return false;
         }
         let Some(key) = self.selected.iter().next() else {
@@ -253,6 +253,7 @@ impl AnvilZipApp {
             return;
         }
         match &self.location {
+            Location::Computer => {}
             Location::Archive { inner_dir, .. } => match self.open_archive_mutability() {
                 Some(Ok(())) => {
                     let target_dir = inner_dir.clone();
@@ -310,7 +311,7 @@ impl AnvilZipApp {
         }
         let default_dir = match &self.location {
             Location::LocalDir(dir) => dir.clone(),
-            Location::Archive { .. } => inputs
+            Location::Computer | Location::Archive { .. } => inputs
                 .first()
                 .and_then(|p| p.parent())
                 .filter(|p| !p.as_os_str().is_empty())
@@ -881,6 +882,7 @@ impl AnvilZipApp {
             return;
         }
         match self.location.clone() {
+            Location::Computer => {}
             Location::LocalDir(current_dir) => {
                 let paths: Vec<PathBuf> = self
                     .visible_rows
