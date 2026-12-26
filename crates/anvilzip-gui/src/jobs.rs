@@ -8,12 +8,12 @@ use std::time::{Duration, Instant};
 
 use anvilzip_guard::ExtractionPolicy;
 use anvilzip_sandbox::{Broker, CancelHandle, SandboxConfig, SecureTempDir};
-use anvilzip_types::{AnvilZipError, ArchiveFormat, SafeRelativePath};
+use anvilzip_types::{AnvilZipError, ArchiveFormat, EntryKind, EntryMetadata, SafeRelativePath};
 use egui::Context;
 use tracing::warn;
 use zeroize::Zeroizing;
 
-use crate::fs_model::format_size;
+use crate::fs_model::{archive_stem, format_size};
 use crate::mutate::{
     ArchiveMutationJobSpec, ArchiveMutationOp, ArchiveMutationOutcome, run_archive_mutation_job,
 };
@@ -27,6 +27,7 @@ pub struct ExtractJobSpec {
     pub archive_path: PathBuf,
     pub format: Option<ArchiveFormat>,
     pub destination: PathBuf,
+    pub smart_subdir: bool,
     pub entries: Vec<SafeRelativePath>,
     pub expected_bytes: Option<u64>,
     pub policy: ExtractionPolicy,
@@ -361,6 +362,47 @@ fn build_broker(allow_degraded_sandbox: bool) -> Broker {
     })
 }
 
+/// Chooses the final extraction directory when smart subfolder mode is enabled.
+///
+/// If the archive already contains a single top-level directory and no root-level files or links,
+/// returns `base_dir` to avoid double nesting (`foo/foo/`); otherwise returns `base_dir/<stem>`.
+#[must_use]
+pub fn resolve_smart_extract_destination(
+    base_dir: &Path,
+    archive_path: &Path,
+    entries: &[EntryMetadata],
+) -> PathBuf {
+    if entries.is_empty() {
+        return base_dir.join(archive_stem(archive_path));
+    }
+
+    let mut common_root: Option<&str> = None;
+    for entry in entries {
+        let raw = entry.path.as_str();
+        let mut segments = raw.split('/');
+        let Some(first) = segments.next().filter(|s| !s.is_empty()) else {
+            return base_dir.join(archive_stem(archive_path));
+        };
+        let has_nested_segment = segments.next().is_some();
+        if !has_nested_segment && entry.kind != EntryKind::Directory {
+            return base_dir.join(archive_stem(archive_path));
+        }
+        match common_root {
+            None => common_root = Some(first),
+            Some(prev) if prev != first => {
+                return base_dir.join(archive_stem(archive_path));
+            }
+            Some(_) => {}
+        }
+    }
+
+    if common_root.is_some() {
+        base_dir.to_path_buf()
+    } else {
+        base_dir.join(archive_stem(archive_path))
+    }
+}
+
 fn run_extract_job(
     spec: ExtractJobSpec,
     cancel: &CancelHandle,
@@ -368,7 +410,26 @@ fn run_extract_job(
     ctx: &Context,
 ) -> anvilzip_types::Result<JobSuccess> {
     let broker = build_broker(spec.allow_degraded_sandbox);
-    let bytes_total = spec.expected_bytes;
+    let (destination, format, bytes_total) = if spec.smart_subdir && spec.entries.is_empty() {
+        let (resolved_format, entries) = broker.list_auto_with_cancel(
+            &spec.archive_path,
+            spec.format,
+            spec.password.clone(),
+            Some(cancel),
+        )?;
+        let resolved_dest =
+            resolve_smart_extract_destination(&spec.destination, &spec.archive_path, &entries);
+        let listed_bytes: u64 = entries
+            .iter()
+            .fold(0u64, |acc, e| acc.saturating_add(e.uncompressed_size));
+        (
+            resolved_dest,
+            Some(resolved_format),
+            spec.expected_bytes.or(Some(listed_bytes)),
+        )
+    } else {
+        (spec.destination, spec.format, spec.expected_bytes)
+    };
     let files_total = (!spec.entries.is_empty()).then_some(spec.entries.len() as u64);
 
     let on_progress = |summary: anvilzip_sandbox::ExtractSummary| {
@@ -387,8 +448,8 @@ fn run_extract_job(
 
     let report = broker.extract_auto_with_progress(
         &spec.archive_path,
-        spec.format,
-        &spec.destination,
+        format,
+        &destination,
         &spec.policy,
         spec.password,
         spec.entries,
@@ -397,7 +458,7 @@ fn run_extract_job(
     )?;
 
     Ok(JobSuccess::Extracted {
-        destination: spec.destination,
+        destination,
         files: report.files_extracted,
         dirs: report.dirs_created,
         bytes: report.bytes_written,
@@ -521,4 +582,85 @@ pub fn file_name_string(path: &Path) -> String {
         || path.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use anvilzip_types::CompressionMethod;
+
+    use super::*;
+
+    fn meta(path: &str, kind: EntryKind) -> EntryMetadata {
+        EntryMetadata {
+            path: SafeRelativePath::parse(path).expect("valid path"),
+            kind,
+            uncompressed_size: 10,
+            compressed_size: 10,
+            method: CompressionMethod::Store,
+            modified_unix_secs: None,
+            encrypted: false,
+            unix_mode: None,
+        }
+    }
+
+    #[test]
+    fn smart_extract_avoids_double_nesting_for_single_root_folder() {
+        let base = Path::new("/extract");
+        let archive = Path::new("/downloads/project.tar.zst");
+
+        let single_root = vec![
+            meta("project", EntryKind::Directory),
+            meta("project/src/lib.rs", EntryKind::File),
+            meta("project/Cargo.toml", EntryKind::File),
+        ];
+        assert_eq!(
+            resolve_smart_extract_destination(base, archive, &single_root),
+            PathBuf::from("/extract")
+        );
+
+        let implicit_single_root = vec![
+            meta("app/bin/run", EntryKind::File),
+            meta("app/README.md", EntryKind::File),
+        ];
+        assert_eq!(
+            resolve_smart_extract_destination(base, archive, &implicit_single_root),
+            PathBuf::from("/extract")
+        );
+    }
+
+    #[test]
+    fn smart_extract_creates_stem_subdir_for_mixed_multi_root_or_empty_archives() {
+        let base = Path::new("/extract");
+        let archive = Path::new("/downloads/release.tar.zst");
+        let expected = PathBuf::from("/extract").join("release");
+
+        let root_file = vec![meta("readme.txt", EntryKind::File)];
+        assert_eq!(
+            resolve_smart_extract_destination(base, archive, &root_file),
+            expected
+        );
+
+        let folder_and_file = vec![
+            meta("release/a.txt", EntryKind::File),
+            meta("notes.txt", EntryKind::File),
+        ];
+        assert_eq!(
+            resolve_smart_extract_destination(base, archive, &folder_and_file),
+            expected
+        );
+
+        let two_folders = vec![
+            meta("one/a.txt", EntryKind::File),
+            meta("two/b.txt", EntryKind::File),
+        ];
+        assert_eq!(
+            resolve_smart_extract_destination(base, archive, &two_folders),
+            expected
+        );
+
+        assert_eq!(
+            resolve_smart_extract_destination(base, archive, &[]),
+            expected
+        );
+    }
 }

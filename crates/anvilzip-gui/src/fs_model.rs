@@ -454,6 +454,15 @@ impl ArchiveTree {
     }
 
     #[must_use]
+    pub fn single_top_level_dir(&self) -> Option<&str> {
+        if self.root.entries.is_empty() && self.root.subdirs.len() == 1 {
+            self.root.subdirs.keys().next().map(String::as_str)
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
     pub fn collect_entries_for_selection(
         &self,
         selected_rows: &[&BrowserRow],
@@ -708,3 +717,55 @@ fn is_hidden_entry(name: &str, meta: &fs::Metadata) -> bool {
 #[cfg(test)]
 #[path = "fs_model_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod single_root_tests {
+    use anvilzip_types::{CompressionMethod, EntryKind, EntryMetadata, SafeRelativePath};
+
+    use super::ArchiveTree;
+
+    fn make_entry(path: &str, kind: EntryKind) -> EntryMetadata {
+        EntryMetadata {
+            path: SafeRelativePath::parse(path).expect("valid path"),
+            kind,
+            uncompressed_size: 16,
+            compressed_size: 16,
+            method: CompressionMethod::Store,
+            modified_unix_secs: None,
+            encrypted: false,
+            unix_mode: None,
+        }
+    }
+
+    #[test]
+    fn single_top_level_dir_detects_only_clean_single_folder_roots() {
+        let one_folder = ArchiveTree::from_entries(&[
+            make_entry("project", EntryKind::Directory),
+            make_entry("project/src/main.rs", EntryKind::File),
+            make_entry("project/README.md", EntryKind::File),
+        ]);
+        assert_eq!(one_folder.single_top_level_dir(), Some("project"));
+
+        let implicit_folder =
+            ArchiveTree::from_entries(&[make_entry("bundle/a.txt", EntryKind::File)]);
+        assert_eq!(implicit_folder.single_top_level_dir(), Some("bundle"));
+
+        let folder_plus_file = ArchiveTree::from_entries(&[
+            make_entry("project/main.rs", EntryKind::File),
+            make_entry("LICENSE", EntryKind::File),
+        ]);
+        assert_eq!(folder_plus_file.single_top_level_dir(), None);
+
+        let two_folders = ArchiveTree::from_entries(&[
+            make_entry("alpha/a.txt", EntryKind::File),
+            make_entry("beta/b.txt", EntryKind::File),
+        ]);
+        assert_eq!(two_folders.single_top_level_dir(), None);
+
+        let one_file = ArchiveTree::from_entries(&[make_entry("notes.txt", EntryKind::File)]);
+        assert_eq!(one_file.single_top_level_dir(), None);
+
+        let empty = ArchiveTree::from_entries(&[]);
+        assert_eq!(empty.single_top_level_dir(), None);
+    }
+}

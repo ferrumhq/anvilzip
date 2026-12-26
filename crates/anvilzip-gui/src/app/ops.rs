@@ -9,6 +9,7 @@ use zeroize::Zeroizing;
 use super::worker::PendingPasswordTarget;
 use super::{AnvilZipApp, Location};
 use crate::clipboard;
+use crate::dialogs::extract::KnownArchiveRoot;
 use crate::dialogs::{AddDialogState, ExtractDialogState, PasswordDialogState, ViewerState};
 use crate::fs_model::{detect_openable_archive, format_size};
 use crate::jobs::{
@@ -27,6 +28,7 @@ pub(super) struct ExtractTarget {
     pub entries: Vec<SafeRelativePath>,
     pub expected_bytes: Option<u64>,
     pub password: Option<Zeroizing<String>>,
+    pub known_single_root: KnownArchiveRoot,
 }
 
 pub(super) struct TestTarget {
@@ -83,6 +85,10 @@ impl AnvilZipApp {
 
     pub(super) fn resolve_extract_target(&self) -> Option<ExtractTarget> {
         if let Some(oa) = &self.open_archive {
+            let single_root = match oa.tree.single_top_level_dir() {
+                Some(dir) => KnownArchiveRoot::SingleDir(dir.to_owned()),
+                None => KnownArchiveRoot::FlatOrMultiRoot,
+            };
             if self.selected.is_empty() {
                 return Some(ExtractTarget {
                     archive_path: oa.archive_path.clone(),
@@ -90,6 +96,7 @@ impl AnvilZipApp {
                     entries: Vec::new(),
                     expected_bytes: Some(oa.tree.total_uncompressed_bytes()),
                     password: oa.password.clone(),
+                    known_single_root: single_root,
                 });
             }
             let selected_rows: Vec<_> = self
@@ -107,6 +114,7 @@ impl AnvilZipApp {
                 entries,
                 expected_bytes: Some(bytes),
                 password: oa.password.clone(),
+                known_single_root: single_root,
             });
         }
 
@@ -117,6 +125,7 @@ impl AnvilZipApp {
             entries: Vec::new(),
             expected_bytes: None,
             password: None,
+            known_single_root: KnownArchiveRoot::Unknown,
         })
     }
 
@@ -286,6 +295,8 @@ impl AnvilZipApp {
             target.entries,
             target.expected_bytes,
             target.password,
+            target.known_single_root,
+            &self.settings.extract_history,
             &self.settings,
         ));
     }
@@ -301,6 +312,19 @@ impl AnvilZipApp {
     }
 
     pub(super) fn start_extract_here_target(&mut self, target: ExtractTarget, ctx: &Context) {
+        self.start_direct_extract_target(target, false, ctx);
+    }
+
+    pub(super) fn start_extract_to_subdir_target(&mut self, target: ExtractTarget, ctx: &Context) {
+        self.start_direct_extract_target(target, true, ctx);
+    }
+
+    fn start_direct_extract_target(
+        &mut self,
+        target: ExtractTarget,
+        smart_subdir: bool,
+        ctx: &Context,
+    ) {
         if self.active_job.is_some() {
             return;
         }
@@ -313,6 +337,7 @@ impl AnvilZipApp {
             archive_path: target.archive_path,
             format: target.format,
             destination,
+            smart_subdir,
             entries: target.entries,
             expected_bytes: target.expected_bytes,
             policy: self.extraction_policy_from_settings(),

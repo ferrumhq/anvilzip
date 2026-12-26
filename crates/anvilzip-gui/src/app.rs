@@ -10,6 +10,7 @@ use zeroize::Zeroizing;
 
 use self::ops::ExtractTarget;
 use self::worker::{ArchiveListCache, PendingList, PendingPasswordTarget};
+use crate::dialogs::extract::KnownArchiveRoot;
 use crate::dialogs::{
     AddDialogState, DeleteConfirmState, ExtractDialogState, InfoDialogState, NewFolderDialogState,
     PasswordDialogState, SettingsDialogState, ViewerState,
@@ -30,6 +31,13 @@ use crate::theme::{SystemThemeObserver, Theme};
 use crate::ui::places::{QuickPlace, collect_quick_places};
 use crate::ui::table::InlineRenameState;
 use crate::ui::table_marquee::TableMarqueeState;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExtractLaunchMode {
+    Here,
+    Subdir,
+    Dialog,
+}
 
 struct OpenArchive {
     archive_path: PathBuf,
@@ -149,10 +157,13 @@ impl AnvilZipApp {
             GuiLaunchAction::Default => self.load_local_dir(fallback_dir, None, ctx),
             GuiLaunchAction::OpenPath(target) => self.open_initial_path(&target, ctx),
             GuiLaunchAction::ExtractHere(archive) => {
-                self.launch_extract_action(&archive, true, fallback_dir, ctx);
+                self.launch_extract_action(&archive, ExtractLaunchMode::Here, fallback_dir, ctx);
+            }
+            GuiLaunchAction::ExtractToSubdir(archive) => {
+                self.launch_extract_action(&archive, ExtractLaunchMode::Subdir, fallback_dir, ctx);
             }
             GuiLaunchAction::ExtractTo(archive) => {
-                self.launch_extract_action(&archive, false, fallback_dir, ctx);
+                self.launch_extract_action(&archive, ExtractLaunchMode::Dialog, fallback_dir, ctx);
             }
             GuiLaunchAction::AddInputs(paths) => {
                 self.launch_add_action(paths, fallback_dir, ctx);
@@ -171,7 +182,7 @@ impl AnvilZipApp {
     fn launch_extract_action(
         &mut self,
         archive: &Path,
-        extract_here: bool,
+        mode: ExtractLaunchMode,
         fallback_dir: &Path,
         ctx: &Context,
     ) {
@@ -203,11 +214,12 @@ impl AnvilZipApp {
             entries: Vec::new(),
             expected_bytes: None,
             password: None,
+            known_single_root: KnownArchiveRoot::Unknown,
         };
-        if extract_here {
-            self.start_extract_here_target(target, ctx);
-        } else {
-            self.open_extract_dialog_for(target);
+        match mode {
+            ExtractLaunchMode::Here => self.start_extract_here_target(target, ctx),
+            ExtractLaunchMode::Subdir => self.start_extract_to_subdir_target(target, ctx),
+            ExtractLaunchMode::Dialog => self.open_extract_dialog_for(target),
         }
     }
 

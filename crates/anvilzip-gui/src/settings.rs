@@ -7,6 +7,10 @@ use anvilzip_types::ArchiveFormat;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
+use crate::fs_model::display_clean_path;
+
+pub const MAX_EXTRACT_HISTORY: usize = 10;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeMode {
@@ -86,6 +90,7 @@ pub struct GuiSettings {
     pub strict_extract_quotas: bool,
     pub propagate_motw: bool,
     pub allow_degraded_sandbox: bool,
+    pub extract_history: Vec<String>,
 }
 
 impl Default for GuiSettings {
@@ -108,6 +113,7 @@ impl Default for GuiSettings {
             strict_extract_quotas: false,
             propagate_motw: true,
             allow_degraded_sandbox: false,
+            extract_history: Vec::new(),
         }
     }
 }
@@ -148,6 +154,26 @@ impl GuiSettings {
         }
     }
 
+    pub fn record_extract_destination(&mut self, dir: &Path) {
+        let cleaned = normalize_history_entry(&display_clean_path(dir));
+        if cleaned.is_empty() {
+            return;
+        }
+        self.extract_history.retain(|existing| {
+            let norm = normalize_history_entry(existing);
+            #[cfg(windows)]
+            {
+                !norm.eq_ignore_ascii_case(&cleaned)
+            }
+            #[cfg(not(windows))]
+            {
+                norm != cleaned
+            }
+        });
+        self.extract_history.insert(0, cleaned);
+        self.extract_history.truncate(MAX_EXTRACT_HISTORY);
+    }
+
     pub fn save(&self) {
         let Some(path) = Self::config_path() else {
             warn!("could not resolve OS config directory; skipping GUI settings save");
@@ -171,6 +197,28 @@ impl GuiSettings {
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
         fs::write(path, json)
     }
+}
+
+fn normalize_history_entry(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed == "/" {
+        return "/".to_owned();
+    }
+    #[cfg(windows)]
+    {
+        let bytes = trimmed.as_bytes();
+        if bytes.len() == 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/')
+        {
+            return format!("{}:\\", char::from(bytes[0]));
+        }
+    }
+    trimmed.trim_end_matches(['\\', '/']).to_owned()
 }
 
 #[cfg(test)]
@@ -204,6 +252,7 @@ mod tests {
             strict_extract_quotas: true,
             propagate_motw: false,
             allow_degraded_sandbox: true,
+            extract_history: vec!["/tmp/out".to_owned()],
         };
         custom.save_to(&path).expect("save settings");
         assert_eq!(GuiSettings::load_from(&path), custom);
@@ -217,5 +266,51 @@ mod tests {
         );
         fs::write(&path, with_bom).expect("write bom json");
         assert_eq!(GuiSettings::load_from(&path), custom);
+
+        // Legacy gui.json without extract_history must deserialize cleanly.
+        let legacy_json = r#"{"theme_mode":"dark","compact_rows":true}"#;
+        fs::write(&path, legacy_json).expect("write legacy json");
+        let loaded = GuiSettings::load_from(&path);
+        assert_eq!(loaded.theme_mode, ThemeMode::Dark);
+        assert!(loaded.compact_rows);
+        assert_eq!(loaded.extract_history, Vec::<String>::new());
+    }
+
+    #[test]
+    fn extract_history_keeps_mru_order_deduplicates_and_caps_at_ten() {
+        let mut settings = GuiSettings::default();
+        for i in 0..15 {
+            settings.record_extract_destination(&PathBuf::from(format!("/out/dir_{i}")));
+        }
+        assert_eq!(settings.extract_history.len(), MAX_EXTRACT_HISTORY);
+        assert_eq!(settings.extract_history[0], "/out/dir_14");
+        assert_eq!(settings.extract_history[9], "/out/dir_5");
+
+        settings.record_extract_destination(Path::new("/out/dir_7/"));
+        assert_eq!(settings.extract_history.len(), MAX_EXTRACT_HISTORY);
+        assert_eq!(settings.extract_history[0], "/out/dir_7");
+        assert_eq!(
+            settings
+                .extract_history
+                .iter()
+                .filter(|p| p.as_str() == "/out/dir_7")
+                .count(),
+            1
+        );
+
+        #[cfg(windows)]
+        {
+            settings.record_extract_destination(Path::new(r"C:\Extract\Target"));
+            settings.record_extract_destination(Path::new(r"c:\extract\target\"));
+            assert_eq!(settings.extract_history[0], r"c:\extract\target");
+            assert_eq!(
+                settings
+                    .extract_history
+                    .iter()
+                    .filter(|p| p.eq_ignore_ascii_case(r"C:\Extract\Target"))
+                    .count(),
+                1
+            );
+        }
     }
 }
