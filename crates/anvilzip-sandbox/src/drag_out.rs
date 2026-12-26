@@ -1,12 +1,17 @@
+#[cfg(any(windows, test))]
 use std::borrow::Cow;
-use std::path::{Path, PathBuf};
+#[cfg(any(windows, test))]
+use std::path::Path;
+use std::path::PathBuf;
 
 use anvilzip_types::Result;
 
 #[cfg(windows)]
 mod windows;
 
+#[cfg(any(windows, test))]
 const WINDOWS_SHORT_PATH_LIMIT: usize = 248;
+#[cfg(any(windows, test))]
 const DROPFILES_HEADER_BYTES: u32 = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,22 +43,22 @@ pub enum DragOutSource<'a> {
 /// # Errors
 ///
 /// Returns an error if OLE initialization fails or if evaluating [`DragOutSource::Lazy`] fails.
-#[cfg(windows)]
 pub fn start_os_file_drag(
     source: DragOutSource<'_>,
     effects: DragOutEffects,
 ) -> Result<DragOutOutcome> {
-    windows::start_os_file_drag(source, effects)
+    #[cfg(windows)]
+    {
+        windows::start_os_file_drag(source, effects)
+    }
+    #[cfg(not(windows))]
+    {
+        drop((source, effects));
+        Ok(DragOutOutcome::Unsupported)
+    }
 }
 
-#[cfg(not(windows))]
-pub fn start_os_file_drag(
-    _source: DragOutSource<'_>,
-    _effects: DragOutEffects,
-) -> Result<DragOutOutcome> {
-    Ok(DragOutOutcome::Unsupported)
-}
-
+#[cfg(any(windows, test))]
 pub(crate) fn encode_dropfiles_payload(paths: &[PathBuf]) -> Vec<u8> {
     let mut payload = Vec::with_capacity(DROPFILES_HEADER_BYTES as usize + paths.len() * 64 + 4);
     // Win32 DROPFILES header: pFiles (20), pt.x (0), pt.y (0), fNC (0), fWide (1).
@@ -77,6 +82,7 @@ pub(crate) fn encode_dropfiles_payload(paths: &[PathBuf]) -> Vec<u8> {
     payload
 }
 
+#[cfg(any(windows, test))]
 fn encode_path_utf16le(path: &Path, out: &mut Vec<u8>) {
     if let Some(raw) = path.to_str() {
         let normalized = normalize_drop_path_str(raw);
@@ -102,6 +108,7 @@ fn encode_path_utf16le(path: &Path, out: &mut Vec<u8>) {
     }
 }
 
+#[cfg(any(windows, test))]
 fn normalize_drop_path_str(raw: &str) -> Cow<'_, str> {
     if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
         let cleaned = format!(r"\\{unc}");

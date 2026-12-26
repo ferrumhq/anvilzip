@@ -228,22 +228,14 @@ pub fn move_local_items(sources: &[PathBuf], dest_dir: &Path) -> Result<Vec<Path
 }
 
 fn is_cross_device_error(err: &io::Error) -> bool {
-    if err.kind() == io::ErrorKind::CrossesDevices {
+    #[cfg(windows)]
+    if err.raw_os_error() == Some(17) {
         return true;
     }
-    #[cfg(windows)]
-    {
-        if err.raw_os_error() == Some(17) {
-            return true;
-        }
-    }
-    false
+    err.kind() == io::ErrorKind::CrossesDevices
 }
 
 fn is_unfollowed_link(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -252,7 +244,7 @@ fn is_unfollowed_link(meta: &fs::Metadata) -> bool {
             return true;
         }
     }
-    false
+    meta.file_type().is_symlink()
 }
 
 fn copy_then_remove(src: &Path, target: &Path, is_dir: bool) -> Result<(), String> {
