@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anvilzip_types::{AnvilZipError, Result, SafeRelativePath};
-use tempfile::Builder;
+use tempfile::{Builder, NamedTempFile};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::common::{
@@ -92,6 +92,30 @@ pub struct PackFileOutcome {
     pub report: PackReport,
     pub archive_bytes: u64,
     pub total_files: u64,
+}
+
+#[derive(Debug)]
+pub struct PendingArchiveFile {
+    temp: NamedTempFile,
+}
+
+impl PendingArchiveFile {
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        self.temp.path()
+    }
+
+    /// Atomically persists the temporary archive onto `target`, replacing any existing file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AnvilZipError::Io`] if renaming or replacing `target` fails.
+    pub fn persist(self, target: &Path) -> Result<()> {
+        self.temp
+            .persist(target)
+            .map(|_| ())
+            .map_err(|err| AnvilZipError::Io(err.error))
+    }
 }
 
 /// Validates packing parameters before any input scanning or archive output begins.
@@ -375,27 +399,40 @@ pub fn pack_entries_to_writer<W: Write + Seek>(
     }
 }
 
-/// Validates options, collects inputs, and atomically writes an archive to `output_path`
-/// via a temporary sibling file while reporting throttled progress and honoring `cancel_flag`.
+/// Validates options and writes pre-collected `entries` (including an empty slice) into a
+/// sibling temporary file next to `target_path` while reporting throttled progress and
+/// honoring `cancel_flag`. The returned [`PendingArchiveFile`] is removed automatically on
+/// drop unless committed via [`PendingArchiveFile::persist`].
 ///
 /// # Errors
 ///
 /// Returns validation, I/O, format encoding, or cancellation (`Interrupted`) errors.
-/// On cancellation or failure, no partial archive or temporary file is left behind.
-pub fn pack_inputs_to_file<F: FnMut(PackProgress)>(
-    inputs: &[PathBuf],
-    output_path: &Path,
+pub fn pack_entries_to_temp_file<F: FnMut(PackProgress)>(
+    entries: &[InputEntry],
+    target_path: &Path,
     opts: &PackOptions,
     cancel_flag: &AtomicBool,
     mut on_progress: F,
-) -> Result<PackFileOutcome> {
+) -> Result<(PendingArchiveFile, PackFileOutcome)> {
     validate_pack_options(opts)?;
-    let collected = collect_inputs(inputs, opts.include_root)?;
     if cancel_flag.load(Ordering::SeqCst) {
         return Err(cancelled_error());
     }
 
-    let parent_dir = output_path
+    let mut total_input_bytes = 0u64;
+    let mut total_files = 0u64;
+    for entry in entries {
+        if !entry.is_dir {
+            let len = match entry.cached_meta {
+                Some(meta) => meta.size,
+                None => fs::symlink_metadata(&entry.source_path)?.len(),
+            };
+            total_input_bytes = total_input_bytes.saturating_add(len);
+            total_files = total_files.saturating_add(1);
+        }
+    }
+
+    let parent_dir = target_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
@@ -408,8 +445,8 @@ pub fn pack_inputs_to_file<F: FnMut(PackProgress)>(
 
     on_progress(PackProgress {
         bytes_written: 0,
-        total_input_bytes: collected.total_input_bytes,
-        total_files: collected.total_files,
+        total_input_bytes,
+        total_files,
     });
 
     let report_res = {
@@ -417,11 +454,11 @@ pub fn pack_inputs_to_file<F: FnMut(PackProgress)>(
         let mut writer = CancelProgressWriter::new(
             buffered,
             cancel_flag,
-            collected.total_input_bytes,
-            collected.total_files,
+            total_input_bytes,
+            total_files,
             &mut on_progress,
         );
-        pack_entries_to_writer(&mut writer, &collected.entries, opts)
+        pack_entries_to_writer(&mut writer, entries, opts)
             .and_then(|report| writer.flush().map(|()| report).map_err(AnvilZipError::Io))
     };
 
@@ -429,16 +466,43 @@ pub fn pack_inputs_to_file<F: FnMut(PackProgress)>(
         return Err(cancelled_error());
     }
     let report = report_res?;
+    let archive_bytes = temp.as_file().metadata().map_or(0, |m| m.len());
 
-    temp.persist(output_path)
-        .map_err(|err| AnvilZipError::Io(err.error))?;
-    let archive_bytes = fs::metadata(output_path).map_or(0, |m| m.len());
+    Ok((
+        PendingArchiveFile { temp },
+        PackFileOutcome {
+            report,
+            archive_bytes,
+            total_files,
+        },
+    ))
+}
 
-    Ok(PackFileOutcome {
-        report,
-        archive_bytes,
-        total_files: collected.total_files,
-    })
+/// Validates options, collects inputs, and atomically writes an archive to `output_path`
+/// via a temporary sibling file while reporting throttled progress and honoring `cancel_flag`.
+///
+/// # Errors
+///
+/// Returns validation, I/O, format encoding, or cancellation (`Interrupted`) errors.
+/// On cancellation or failure, no partial archive or temporary file is left behind.
+pub fn pack_inputs_to_file<F: FnMut(PackProgress)>(
+    inputs: &[PathBuf],
+    output_path: &Path,
+    opts: &PackOptions,
+    cancel_flag: &AtomicBool,
+    on_progress: F,
+) -> Result<PackFileOutcome> {
+    validate_pack_options(opts)?;
+    let collected = collect_inputs(inputs, opts.include_root)?;
+    let (pending, outcome) = pack_entries_to_temp_file(
+        &collected.entries,
+        output_path,
+        opts,
+        cancel_flag,
+        on_progress,
+    )?;
+    pending.persist(output_path)?;
+    Ok(outcome)
 }
 
 struct CancelProgressWriter<'a, W, F> {
@@ -674,5 +738,65 @@ mod tests {
             leftover.is_empty(),
             "no .tmp files may remain after cancel: {leftover:?}"
         );
+    }
+
+    #[test]
+    fn pack_entries_to_temp_file_supports_empty_archives_and_drops_unpersisted() {
+        let dir = TempDir::new().expect("temp dir");
+        let empty_dir = dir.path().join("empty_sub");
+        fs::create_dir_all(&empty_dir).expect("mkdir empty_sub");
+        let dir_entry = InputEntry::directory(
+            &empty_dir,
+            SafeRelativePath::parse("empty_sub").expect("rel"),
+        );
+        let flag = AtomicBool::new(false);
+
+        let methods = [
+            (
+                "empty.zip",
+                PackMethod::Zip {
+                    mode: ZipMode::Deflate,
+                    level: Some(6),
+                },
+            ),
+            (
+                "empty.7z",
+                PackMethod::SevenZ {
+                    mode: SevenZMode::Lzma2,
+                    level: Some(5),
+                    solid_block_mib: Some(16),
+                },
+            ),
+            ("empty.tar.zst", PackMethod::TarZst { level: Some(3) }),
+            ("empty.tar", PackMethod::Tar),
+        ];
+
+        for (name, method) in methods {
+            let target = dir.path().join(name);
+            let opts = base_opts(method);
+
+            let (pending_empty, outcome_empty) =
+                pack_entries_to_temp_file(&[], &target, &opts, &flag, |_| {})
+                    .unwrap_or_else(|e| panic!("pack empty {name} failed: {e}"));
+            let tmp_path = pending_empty.path().to_path_buf();
+            assert!(tmp_path.is_file());
+            assert_eq!(outcome_empty.total_files, 0);
+            drop(pending_empty);
+            assert!(
+                !tmp_path.exists(),
+                "unpersisted temp file must be removed on drop"
+            );
+
+            let (pending_dir, _) = pack_entries_to_temp_file(
+                std::slice::from_ref(&dir_entry),
+                &target,
+                &opts,
+                &flag,
+                |_| {},
+            )
+            .unwrap_or_else(|e| panic!("pack empty dir {name} failed: {e}"));
+            pending_dir.persist(&target).expect("persist");
+            assert!(target.is_file());
+        }
     }
 }
