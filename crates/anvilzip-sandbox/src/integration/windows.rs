@@ -537,7 +537,8 @@ fn query_integration_state_in(
         let primary_ext = group.extensions[0];
         let ext_key_path = scoped_key(base_subkey, &format!(r"Software\Classes\{primary_ext}"));
         if let Some(ext_key) = open_key(&ext_key_path, KEY_QUERY_VALUE)?
-            && query_string_value(&ext_key, None)?.as_deref() == Some(group.prog_id)
+            && query_string_value(&ext_key, None)?
+                .is_some_and(|val| val.eq_ignore_ascii_case(group.prog_id))
         {
             cfg.associated_formats.insert(group.id.to_owned());
         }
@@ -658,7 +659,8 @@ fn apply_file_associations(
                 delete_value_if_present(&cap_assoc_path, Some(ext))?;
 
                 if let Some(ext_key) = open_key(&ext_path, KEY_QUERY_VALUE)?
-                    && query_string_value(&ext_key, None)?.as_deref() == Some(group.prog_id)
+                    && query_string_value(&ext_key, None)?
+                        .is_some_and(|val| val.eq_ignore_ascii_case(group.prog_id))
                 {
                     drop(ext_key);
                     delete_value_if_present(&ext_path, None)?;
@@ -944,6 +946,52 @@ mod tests {
                 .expect("query .cbz after remove")
                 .as_deref(),
             Some("OtherComicReader.cbz")
+        );
+    }
+
+    #[test]
+    fn windows_prog_id_matching_is_case_insensitive() {
+        let reg = ScopedTestReg::new();
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let shortcuts = temp_shortcuts(temp.path());
+        let exe_dir = temp.path().join("bin");
+        fs::create_dir_all(&exe_dir).expect("create bin dir");
+        let exe_path = exe_dir.join("anvilzip.exe");
+        fs::write(&exe_path, b"stub").expect("write stub exe");
+
+        let mut desired = IntegrationConfig::empty();
+        desired.associated_formats.insert("zip".to_owned());
+        apply_integration_in(&reg.base_subkey, &shortcuts, &exe_path, &desired, false)
+            .expect("apply zip association");
+
+        let zip_ext_path = scoped_key(&reg.base_subkey, r"Software\Classes\.zip");
+        let zip_ext_key = create_key(&zip_ext_path).expect("open .zip key");
+        set_string_value(&zip_ext_key, None, "ANVILZIP.ZIP", REG_SZ)
+            .expect("write uppercase ProgID");
+        drop(zip_ext_key);
+
+        let queried = query_integration_state_in(&reg.base_subkey, &shortcuts, &exe_path)
+            .expect("query mixed-case ProgID");
+        assert!(
+            queried.associated_formats.contains("zip"),
+            "query should recognize uppercase ProgID"
+        );
+
+        apply_integration_in(
+            &reg.base_subkey,
+            &shortcuts,
+            &exe_path,
+            &IntegrationConfig::empty(),
+            false,
+        )
+        .expect("remove zip association");
+
+        let zip_ext_after = open_key(&zip_ext_path, KEY_QUERY_VALUE)
+            .expect("open .zip after removal")
+            .expect(".zip key remains");
+        assert_eq!(
+            query_string_value(&zip_ext_after, None).expect("query .zip default after removal"),
+            None
         );
     }
 }
