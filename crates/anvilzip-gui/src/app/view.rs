@@ -204,7 +204,8 @@ impl AnvilZipApp {
                 self.handle_click_row(key, ctrl, shift);
             }
             TableAction::ClickUpRow | TableAction::ClearSelection => self.clear_selection(),
-            TableAction::MarqueeSelect { keys, cursor } => {
+            TableAction::MarqueeSelect { keys, cursor }
+            | TableAction::DragSelect { keys, cursor } => {
                 self.selected = keys;
                 if let Some(key) = cursor {
                     self.cursor = Some(key.clone());
@@ -213,6 +214,12 @@ impl AnvilZipApp {
                     self.cursor = None;
                     self.anchor = None;
                 }
+            }
+            TableAction::InternalDrop { keys, target, copy } => {
+                self.handle_internal_drop(&keys, target, copy, ctx);
+            }
+            TableAction::StartOutboundDrag { keys } => {
+                self.handle_outbound_drag(&keys, ctx);
             }
             TableAction::ActivateRow(idx) => self.activate_row(idx, ctx),
             TableAction::ActivateUp => self.go_up(ctx),
@@ -464,8 +471,9 @@ impl AnvilZipApp {
                     .as_ref()
                     .map(|_| "Opening archive in sandbox...");
                 let modal_open = self.has_modal_open();
-                if modal_open {
+                if modal_open || self.inline_rename.is_some() {
                     self.table_marquee.reset();
+                    self.table_drag.reset();
                 }
                 let scroll_multiplier =
                     1.0 + f32::from(self.settings.scroll_speed.saturating_sub(1)) * 0.7;
@@ -485,13 +493,15 @@ impl AnvilZipApp {
                     loading_message,
                     busy: self.is_busy(),
                 };
-                let marquee = (!modal_open && self.inline_rename.is_none())
-                    .then_some(&mut self.table_marquee);
+                let pointer_enabled = !modal_open && self.inline_rename.is_none();
+                let marquee = pointer_enabled.then_some(&mut self.table_marquee);
+                let drag = pointer_enabled.then_some(&mut self.table_drag);
                 if let Some(table_action) = show_file_table(
                     ui,
                     theme,
                     &table_view,
                     marquee,
+                    drag,
                     self.inline_rename.as_mut(),
                     &mut self.system_icons,
                 ) {
@@ -537,6 +547,7 @@ impl AnvilZipApp {
         self.cancel_folder_size_jobs();
         self.cancel_active_job();
         self.clipboard_staging = None;
+        self.drag_out_staging = None;
     }
 }
 

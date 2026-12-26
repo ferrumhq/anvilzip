@@ -3,6 +3,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use anvilzip_types::{PathValidationError, SafeRelativePath};
+use tracing::warn;
 
 fn parse_single_name(name: &str) -> Result<SafeRelativePath, String> {
     let trimmed = name.trim();
@@ -172,6 +173,120 @@ pub fn paste_local_items(sources: &[PathBuf], dest_dir: &Path) -> Result<Vec<Pat
     Ok(created)
 }
 
+/// Moves `sources` into `dest_dir`, using fast `fs::rename` with a safe copy-then-remove
+/// fallback across volumes, cycle detection, symlink refusal, and non-overwriting names.
+///
+/// # Errors
+///
+/// Returns an error if moving fails, a source is a symlink/reparse point, or a folder would
+/// be moved into itself or a descendant.
+pub fn move_local_items(sources: &[PathBuf], dest_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    if !dest_dir.is_dir() {
+        return Err(format!(
+            "Destination `{}` is not a folder.",
+            dest_dir.display()
+        ));
+    }
+    let dst_canon = fs::canonicalize(dest_dir).unwrap_or_else(|_| dest_dir.to_path_buf());
+    let mut moved = Vec::new();
+    for src in sources {
+        let Some(name) = src.file_name() else {
+            continue;
+        };
+        if src.parent().is_some_and(|parent| {
+            parent == dest_dir || fs::canonicalize(parent).is_ok_and(|canon| canon == dst_canon)
+        }) {
+            continue;
+        }
+        let meta = fs::symlink_metadata(src)
+            .map_err(|err| format!("Cannot access `{}`: {err}", src.display()))?;
+        if is_unfollowed_link(&meta) {
+            return Err(format!("Cannot move symbolic link `{}`.", src.display()));
+        }
+        if meta.is_dir() {
+            let src_canon = fs::canonicalize(src).unwrap_or_else(|_| src.clone());
+            if dst_canon.starts_with(&src_canon) {
+                return Err(format!(
+                    "Cannot move folder `{}` into itself.",
+                    src.display()
+                ));
+            }
+        }
+        let target = unique_destination_path(dest_dir, &name.to_string_lossy());
+        match fs::rename(src, &target) {
+            Ok(()) => moved.push(target),
+            Err(err) if is_cross_device_error(&err) => {
+                copy_then_remove(src, &target, meta.is_dir())?;
+                moved.push(target);
+            }
+            Err(err) => {
+                return Err(format!("Failed to move `{}`: {err}", src.display()));
+            }
+        }
+    }
+    Ok(moved)
+}
+
+fn is_cross_device_error(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::CrossesDevices {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        if err.raw_os_error() == Some(17) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_unfollowed_link(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn copy_then_remove(src: &Path, target: &Path, is_dir: bool) -> Result<(), String> {
+    if is_dir {
+        if let Err(err) = copy_dir_recursive(src, target) {
+            if let Err(clean_err) = fs::remove_dir_all(target)
+                && clean_err.kind() != io::ErrorKind::NotFound
+            {
+                warn!(
+                    path = %target.display(),
+                    error = %clean_err,
+                    "failed to remove partial target directory after cross-device copy error"
+                );
+            }
+            return Err(format!("Failed to copy folder `{}`: {err}", src.display()));
+        }
+        fs::remove_dir_all(src).map_err(|err| {
+            format!(
+                "Copied folder `{}` but failed to remove source: {err}",
+                src.display()
+            )
+        })
+    } else {
+        fs::copy(src, target)
+            .map_err(|err| format!("Failed to copy `{}`: {err}", src.display()))?;
+        fs::remove_file(src).map_err(|err| {
+            format!(
+                "Copied `{}` but failed to remove source: {err}",
+                src.display()
+            )
+        })
+    }
+}
+
 /// Returns the character count of the filename stem to highlight on F2 rename (matching Explorer:
 /// selects up to the last `.` for regular files, or the entire name for folders and dotfiles).
 #[must_use]
@@ -219,15 +334,16 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
     fs::create_dir_all(dst)?;
     for entry_res in fs::read_dir(src)? {
         let entry = entry_res?;
-        let meta = entry.metadata()?;
-        if meta.file_type().is_symlink() {
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if is_unfollowed_link(&meta) {
             continue;
         }
         let target = dst.join(entry.file_name());
         if meta.is_dir() {
-            copy_dir_recursive(&entry.path(), &target)?;
+            copy_dir_recursive(&path, &target)?;
         } else if meta.is_file() {
-            fs::copy(entry.path(), target)?;
+            fs::copy(&path, target)?;
         }
     }
     Ok(())
@@ -312,5 +428,47 @@ mod tests {
             validate_single_name("My Folder (2026)"),
             Ok("My Folder (2026)")
         );
+    }
+
+    #[test]
+    fn move_local_items_moves_files_and_folders_and_generates_unique_names() {
+        let tmp = TempDir::new().expect("temp dir");
+        let dest = create_local_folder(tmp.path(), "Target").expect("dest");
+        let file = tmp.path().join("note.txt");
+        fs::write(&file, b"v2").expect("write");
+        let existing = dest.join("note.txt");
+        fs::write(&existing, b"v1").expect("write existing");
+
+        let sub = create_local_folder(tmp.path(), "Sub").expect("sub");
+        fs::write(sub.join("inside.txt"), b"ok").expect("write inside");
+
+        let moved = move_local_items(&[file.clone(), sub.clone()], &dest).expect("move");
+        assert_eq!(moved.len(), 2);
+        assert!(!file.exists());
+        assert!(!sub.exists());
+        assert_eq!(fs::read(&existing).expect("read v1"), b"v1");
+        assert_eq!(
+            moved[0].file_name().and_then(|n| n.to_str()),
+            Some("note - Copy.txt")
+        );
+        assert_eq!(fs::read(&moved[0]).expect("read v2"), b"v2");
+        assert!(dest.join("Sub").join("inside.txt").is_file());
+    }
+
+    #[test]
+    fn move_local_items_skips_noop_and_blocks_self_or_descendant_cycles() {
+        let tmp = TempDir::new().expect("temp dir");
+        let file = tmp.path().join("stay.txt");
+        fs::write(&file, b"stay").expect("write");
+
+        let noop = move_local_items(std::slice::from_ref(&file), tmp.path()).expect("noop");
+        assert_eq!(noop, Vec::<PathBuf>::new());
+        assert!(file.is_file());
+
+        let parent = create_local_folder(tmp.path(), "Parent").expect("parent");
+        let child = create_local_folder(&parent, "Child").expect("child");
+        assert!(move_local_items(std::slice::from_ref(&parent), &parent).is_err());
+        assert!(move_local_items(std::slice::from_ref(&parent), &child).is_err());
+        assert!(parent.is_dir());
     }
 }

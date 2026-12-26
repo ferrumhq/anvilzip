@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::time::{Instant, UNIX_EPOCH};
 
 use anvilzip_sandbox::{SecureTempDir, SystemVolume, list_system_volumes};
 use anvilzip_types::ArchiveFormat;
@@ -30,6 +30,7 @@ use crate::system_icons::SystemIconCache;
 use crate::theme::{SystemThemeObserver, Theme};
 use crate::ui::places::{QuickPlace, collect_quick_places};
 use crate::ui::table::InlineRenameState;
+use crate::ui::table_dnd::TableDragState;
 use crate::ui::table_marquee::TableMarqueeState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +69,7 @@ pub struct AnvilZipApp {
     cursor: Option<String>,
     inline_rename: Option<InlineRenameState>,
     table_marquee: TableMarqueeState,
+    table_drag: TableDragState,
     sort: SortSpec,
     search_query: String,
     focus_search: bool,
@@ -85,6 +87,8 @@ pub struct AnvilZipApp {
     info_dialog: Option<InfoDialogState>,
     active_job: Option<ActiveJob>,
     clipboard_staging: Option<SecureTempDir>,
+    drag_out_staging: Option<SecureTempDir>,
+    last_outbound_drag: Option<(Vec<PathBuf>, Instant)>,
     toast: Option<Toast>,
     settings_dialog: SettingsDialogState,
     banner_error: Option<String>,
@@ -125,6 +129,7 @@ impl AnvilZipApp {
             cursor: None,
             inline_rename: None,
             table_marquee: TableMarqueeState::default(),
+            table_drag: TableDragState::default(),
             sort: SortSpec::default(),
             search_query: String::new(),
             focus_search: false,
@@ -142,6 +147,8 @@ impl AnvilZipApp {
             info_dialog: None,
             active_job: None,
             clipboard_staging: None,
+            drag_out_staging: None,
+            last_outbound_drag: None,
             toast: None,
             settings_dialog: SettingsDialogState::default(),
             banner_error: None,
@@ -309,6 +316,7 @@ impl AnvilZipApp {
         self.cancel_folder_size_jobs();
         self.inline_rename = None;
         self.table_marquee.reset();
+        self.table_drag.reset();
         // Leaving any open archive drops and zeroizes its session password immediately.
         self.open_archive = None;
         self.search_query.clear();
@@ -385,6 +393,7 @@ impl AnvilZipApp {
                     self.path_error = None;
                     self.search_query.clear();
                     self.table_marquee.reset();
+                    self.table_drag.reset();
                     self.rebuild_visible_rows();
                     self.select_by_name(select_child_name);
                 } else {
