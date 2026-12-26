@@ -15,6 +15,7 @@ use crate::common::{
     is_reparse_point,
 };
 use crate::seven_z::{self, SevenZPackOptions};
+use crate::tar_raw;
 use crate::tar_zst::{self, TarZstPackOptions};
 use crate::zip::{self, ZipCompression, ZipPackOptions};
 
@@ -50,6 +51,7 @@ pub enum PackMethod {
     TarZst {
         level: Option<i32>,
     },
+    Tar,
 }
 
 #[derive(Clone)]
@@ -166,6 +168,7 @@ pub fn validate_pack_options(opts: &PackOptions) -> Result<()> {
                 )));
             }
         }
+        PackMethod::Tar => {}
     }
 
     if let Some(pw) = opts.password.as_deref() {
@@ -363,6 +366,11 @@ pub fn pack_entries_to_writer<W: Write + Seek>(
                 tz_opts.threads = threads;
             }
             tar_zst::pack_entries_to_writer(writer, entries, &tz_opts)
+        }
+        PackMethod::Tar => {
+            let never_cancel = AtomicBool::new(false);
+            let mut noop = |_| {};
+            tar_raw::pack_entries_to_writer(entries, writer, &never_cancel, &mut noop)
         }
     }
 }

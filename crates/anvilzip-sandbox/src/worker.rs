@@ -7,8 +7,10 @@ use std::time::{Duration, Instant};
 
 #[cfg(feature = "rar")]
 use anvilzip_formats::rar;
+use anvilzip_formats::single_stream::{self, StreamCodec};
 use anvilzip_formats::{
-    OffsetReader, SharedOffsetFile, detect, pe, seven_z, tar_gz, tar_xz, tar_zst, zip,
+    OffsetReader, SharedOffsetFile, detect, pe, seven_z, tar_bz2, tar_gz, tar_raw, tar_xz, tar_zst,
+    zip,
 };
 use anvilzip_guard::{ExtractionPolicy, GuardContext, MotwTag};
 use anvilzip_types::{AnvilZipError, ArchiveFormat, EntryMetadata, Result, SafeRelativePath};
@@ -158,12 +160,19 @@ fn handle_list(
     let detected = resolve_container(&mut file, format)?;
     let offset_reader = OffsetReader::new(file, detected.offset)?;
     let reader = io::BufReader::with_capacity(LIST_BUF_CAPACITY, offset_reader);
+    let archive_name = archive_path.file_name().and_then(|n| n.to_str());
     let entries = match detected.format {
         ArchiveFormat::Zip => zip::list_reader(reader)?,
         ArchiveFormat::SevenZ => seven_z::list_reader_with_password(reader, password)?,
+        ArchiveFormat::Tar => tar_raw::list_reader(reader)?,
         ArchiveFormat::TarZst => tar_zst::list_reader(reader)?,
         ArchiveFormat::TarGz => tar_gz::list_reader(reader)?,
         ArchiveFormat::TarXz => tar_xz::list_reader(reader)?,
+        ArchiveFormat::TarBz2 => tar_bz2::list_reader(reader)?,
+        ArchiveFormat::Gz => single_stream::list_reader(reader, StreamCodec::Gz, archive_name)?,
+        ArchiveFormat::Bz2 => single_stream::list_reader(reader, StreamCodec::Bz2, archive_name)?,
+        ArchiveFormat::Xz => single_stream::list_reader(reader, StreamCodec::Xz, archive_name)?,
+        ArchiveFormat::Zst => single_stream::list_reader(reader, StreamCodec::Zst, archive_name)?,
         ArchiveFormat::Pe => pe::list_reader(reader)?,
         #[cfg(feature = "rar")]
         ArchiveFormat::Rar => rar::list_reader_with_password(reader, password)?,
@@ -265,52 +274,85 @@ fn handle_extract(
         report_progress,
     )?;
 
-    let report = if targets.is_empty() {
-        match detected.format {
-            ArchiveFormat::Zip => zip::extract_reader_with_password(stream, password, &mut guard)?,
-            ArchiveFormat::SevenZ => {
-                seven_z::extract_reader_with_password(stream, password, &mut guard)?
-            }
-            ArchiveFormat::TarZst => tar_zst::extract_reader(stream, &mut guard)?,
-            ArchiveFormat::TarGz => tar_gz::extract_reader(stream, &mut guard)?,
-            ArchiveFormat::TarXz => tar_xz::extract_reader(stream, &mut guard)?,
-            ArchiveFormat::Pe => pe::extract_reader(stream, &mut guard)?,
+    let archive_name = archive_path.file_name().and_then(|n| n.to_str());
+    let report = extract_stream_format(
+        detected.format,
+        stream,
+        archive_name,
+        password,
+        targets,
+        &mut guard,
+    )?;
+    Ok(ExtractSummary::from(report))
+}
+
+fn extract_stream_format<R: io::Read + Seek>(
+    format: ArchiveFormat,
+    stream: R,
+    archive_name: Option<&str>,
+    password: Option<&str>,
+    targets: &[SafeRelativePath],
+    guard: &mut GuardContext,
+) -> Result<anvilzip_formats::ExtractReport> {
+    if let Some(codec) = StreamCodec::from_archive_format(format) {
+        return if targets.is_empty() {
+            single_stream::extract_reader(stream, codec, archive_name, guard)
+        } else {
+            single_stream::extract_many_from_reader(stream, codec, archive_name, targets, guard)
+        };
+    }
+
+    if targets.is_empty() {
+        match format {
+            ArchiveFormat::Zip => zip::extract_reader_with_password(stream, password, guard),
+            ArchiveFormat::SevenZ => seven_z::extract_reader_with_password(stream, password, guard),
+            ArchiveFormat::Tar => tar_raw::extract_reader(stream, guard),
+            ArchiveFormat::TarZst => tar_zst::extract_reader(stream, guard),
+            ArchiveFormat::TarGz => tar_gz::extract_reader(stream, guard),
+            ArchiveFormat::TarXz => tar_xz::extract_reader(stream, guard),
+            ArchiveFormat::TarBz2 => tar_bz2::extract_reader(stream, guard),
+            ArchiveFormat::Pe => pe::extract_reader(stream, guard),
             #[cfg(feature = "rar")]
-            ArchiveFormat::Rar => rar::extract_reader_with_password(stream, password, &mut guard)?,
+            ArchiveFormat::Rar => rar::extract_reader_with_password(stream, password, guard),
             #[cfg(not(feature = "rar"))]
-            ArchiveFormat::Rar => {
-                return Err(AnvilZipError::UnsupportedFormat(
-                    "RAR reader support requires the `rar` Cargo feature".to_owned(),
-                ));
+            ArchiveFormat::Rar => Err(AnvilZipError::UnsupportedFormat(
+                "RAR reader support requires the `rar` Cargo feature".to_owned(),
+            )),
+            ArchiveFormat::Gz | ArchiveFormat::Bz2 | ArchiveFormat::Xz | ArchiveFormat::Zst => {
+                Err(AnvilZipError::UnsupportedFormat(format!(
+                    "unexpected single-stream format: {format}"
+                )))
             }
         }
     } else {
-        match detected.format {
+        match format {
             ArchiveFormat::Zip => {
-                zip::extract_many_from_reader_with_password(stream, password, targets, &mut guard)?
+                zip::extract_many_from_reader_with_password(stream, password, targets, guard)
             }
-            ArchiveFormat::SevenZ => seven_z::extract_many_from_reader_with_password(
-                stream, password, targets, &mut guard,
-            )?,
-            ArchiveFormat::TarZst => {
-                tar_zst::extract_many_from_reader(stream, targets, &mut guard)?
+            ArchiveFormat::SevenZ => {
+                seven_z::extract_many_from_reader_with_password(stream, password, targets, guard)
             }
-            ArchiveFormat::TarGz => tar_gz::extract_many_from_reader(stream, targets, &mut guard)?,
-            ArchiveFormat::TarXz => tar_xz::extract_many_from_reader(stream, targets, &mut guard)?,
-            ArchiveFormat::Pe => pe::extract_many_reader(stream, targets, &mut guard)?,
+            ArchiveFormat::Tar => tar_raw::extract_many_from_reader(stream, targets, guard),
+            ArchiveFormat::TarZst => tar_zst::extract_many_from_reader(stream, targets, guard),
+            ArchiveFormat::TarGz => tar_gz::extract_many_from_reader(stream, targets, guard),
+            ArchiveFormat::TarXz => tar_xz::extract_many_from_reader(stream, targets, guard),
+            ArchiveFormat::TarBz2 => tar_bz2::extract_many_from_reader(stream, targets, guard),
+            ArchiveFormat::Pe => pe::extract_many_reader(stream, targets, guard),
             #[cfg(feature = "rar")]
             ArchiveFormat::Rar => {
-                rar::extract_many_from_reader_with_password(stream, password, targets, &mut guard)?
+                rar::extract_many_from_reader_with_password(stream, password, targets, guard)
             }
             #[cfg(not(feature = "rar"))]
-            ArchiveFormat::Rar => {
-                return Err(AnvilZipError::UnsupportedFormat(
-                    "RAR reader support requires the `rar` Cargo feature".to_owned(),
-                ));
+            ArchiveFormat::Rar => Err(AnvilZipError::UnsupportedFormat(
+                "RAR reader support requires the `rar` Cargo feature".to_owned(),
+            )),
+            ArchiveFormat::Gz | ArchiveFormat::Bz2 | ArchiveFormat::Xz | ArchiveFormat::Zst => {
+                Err(AnvilZipError::UnsupportedFormat(format!(
+                    "unexpected single-stream format: {format}"
+                )))
             }
         }
-    };
-    Ok(ExtractSummary::from(report))
+    }
 }
 
 fn build_extract_guard(

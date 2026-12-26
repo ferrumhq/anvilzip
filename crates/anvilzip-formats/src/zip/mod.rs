@@ -106,6 +106,7 @@ pub(super) fn map_compression_method(method: ZipMethod) -> CompressionMethod {
     match method {
         ZipMethod::Stored => CompressionMethod::Store,
         ZipMethod::Deflated => CompressionMethod::Deflate,
+        ZipMethod::Bzip2 => CompressionMethod::Bzip2,
         ZipMethod::Zstd => CompressionMethod::Zstd,
         _ => CompressionMethod::Other,
     }

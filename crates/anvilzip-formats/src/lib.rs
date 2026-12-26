@@ -10,8 +10,11 @@ mod pe_rsrc;
 #[cfg(feature = "rar")]
 pub mod rar;
 pub mod seven_z;
+pub mod single_stream;
+pub mod tar_bz2;
 mod tar_common;
 pub mod tar_gz;
+pub mod tar_raw;
 pub mod tar_xz;
 pub mod tar_zst;
 pub mod zip;
