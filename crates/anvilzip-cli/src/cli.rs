@@ -20,7 +20,7 @@ GUI & shell actions (unified `anvilzip` binary):
 #[command(
     name = "anvilzip",
     version,
-    about = "Fast, sandboxed archive manager with content auto-detection (.zip, .7z, .tar.zst, .tar.gz, .tar.xz, .rar, SFX, PE)",
+    about = "Fast, sandboxed archive manager with content auto-detection (.zip, .7z, .tar, .tar.zst, .tar.gz, .tar.xz, .tar.bz2, .gz, .bz2, .xz, .zst, .rar, SFX, PE)",
     after_help = AFTER_HELP
 )]
 pub struct Cli {
@@ -30,7 +30,7 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// Create an archive (.zip, .7z, .tar.zst / .tzst) from files or directories
+    /// Create an archive (.zip, .7z, .tar.zst / .tzst, .tar) from files or directories
     Pack(PackArgs),
     /// Extract all entries from an archive inside an OS sandbox
     Unpack(UnpackArgs),
@@ -45,7 +45,7 @@ pub enum Commands {
 #[derive(Debug, Args)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct PackArgs {
-    /// Output archive path (.zip, .7z, .tar.zst, .tzst)
+    /// Output archive path (.zip, .7z, .tar.zst, .tzst, .tar)
     pub output: PathBuf,
     /// One or more input files or directories to pack
     #[arg(required = true)]

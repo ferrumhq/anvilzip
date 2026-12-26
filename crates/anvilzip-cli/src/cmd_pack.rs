@@ -16,7 +16,7 @@ pub fn run(args: &PackArgs) -> Result<()> {
     let format = detect_format(&args.output)?;
     if !format.supports_creation() {
         return Err(AnvilZipError::UnsupportedFormat(format!(
-            "creating `.{format}` archives is not supported (use .zip, .7z, or .tar.zst)"
+            "creating `.{format}` archives is not supported (use .zip, .7z, .tar.zst, or .tar)"
         )));
     }
     let opts = build_pack_options(args, format)?;
@@ -63,6 +63,9 @@ fn build_pack_options(args: &PackArgs, format: ArchiveFormat) -> Result<PackOpti
             "--solid-block-mib is only valid for .7z archives",
         ));
     }
+    if args.level.is_some() && format == ArchiveFormat::Tar {
+        return Err(invalid_input("--level is not supported for .tar archives"));
+    }
     if args.store {
         if format == ArchiveFormat::TarZst {
             return Err(invalid_input(
@@ -95,6 +98,7 @@ fn build_pack_options(args: &PackArgs, format: ArchiveFormat) -> Result<PackOpti
             solid_block_mib: args.solid_block_mib,
         },
         ArchiveFormat::TarZst => PackMethod::TarZst { level: args.level },
+        ArchiveFormat::Tar => PackMethod::Tar,
         other => {
             return Err(AnvilZipError::UnsupportedFormat(format!(
                 "creating `.{other}` archives is not supported"

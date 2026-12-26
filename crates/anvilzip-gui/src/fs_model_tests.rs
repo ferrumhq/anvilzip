@@ -159,8 +159,11 @@ fn archive_stem_strips_compound_and_single_extensions() {
     assert_eq!(archive_stem(Path::new("/tmp/release.zip")), "release");
     assert_eq!(archive_stem(Path::new("/tmp/backup.tar.zst")), "backup");
     assert_eq!(archive_stem(Path::new("/tmp/LOGS.TAR.GZ")), "LOGS");
+    assert_eq!(archive_stem(Path::new("/tmp/pkg.TAR.BZ2")), "pkg");
+    assert_eq!(archive_stem(Path::new("/tmp/dump.sql.gz")), "dump.sql");
     assert_eq!(archive_stem(Path::new("/tmp/pkg.tzst")), "pkg");
     assert_eq!(archive_stem(Path::new("/tmp/archive.7z")), "archive");
+    assert_eq!(archive_stem(Path::new("/tmp/bundle.tar")), "bundle");
 }
 
 #[test]

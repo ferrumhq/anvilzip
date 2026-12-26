@@ -165,6 +165,7 @@ fn spec_to_pack_options(spec: &PackJobSpec) -> Result<PackOptions> {
         ArchiveFormat::TarZst => PackMethod::TarZst {
             level: Some(spec.compression_level),
         },
+        ArchiveFormat::Tar => PackMethod::Tar,
         other => {
             return Err(AnvilZipError::UnsupportedFormat(format!(
                 "creating `.{other}` archives is not supported"

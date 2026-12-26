@@ -526,24 +526,14 @@ fn collect_dir_files(
 
 #[must_use]
 pub fn archive_stem(path: &Path) -> String {
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let lower = name.to_ascii_lowercase();
-    for compound in [".tar.zst", ".tar.gz", ".tar.xz"] {
-        if lower.ends_with(compound) && name.len() > compound.len() {
-            return name[..name.len() - compound.len()].to_owned();
-        }
-    }
-    let stem = path
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let Some(name) = path.file_name().map(|n| n.to_string_lossy()) else {
+        return "extracted".to_owned();
+    };
+    let stem = anvilzip_types::strip_archive_suffix(&name);
     if stem.is_empty() {
         "extracted".to_owned()
     } else {
-        stem
+        stem.to_owned()
     }
 }
 

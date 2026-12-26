@@ -286,7 +286,7 @@ fn handle_extract(
     Ok(ExtractSummary::from(report))
 }
 
-fn extract_stream_format<R: io::Read + Seek>(
+fn extract_stream_format<R: io::Read + Seek + Send + 'static>(
     format: ArchiveFormat,
     stream: R,
     archive_name: Option<&str>,

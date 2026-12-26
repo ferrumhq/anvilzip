@@ -54,7 +54,7 @@ fn pack_list_extract_one_and_unpack_roundtrip_all_formats() {
     let expected_doc = fs::read(src.join("docs/readme.txt")).unwrap();
     let expected_bin = fs::read(src.join("bin/random.bin")).unwrap();
 
-    for ext in ["zip", "7z", "tar.zst"] {
+    for ext in ["zip", "7z", "tar.zst", "tar"] {
         let archive = dir.path().join(format!("sample.{ext}"));
         let archive_s = archive.to_str().unwrap();
         let src_s = src.to_str().unwrap();
@@ -196,6 +196,11 @@ fn pack_flags_include_root_store_zip_zstd_and_validation() {
     let bad_pw = anvilzip(&["pack", bad_zip_pw.to_str().unwrap(), src_s, "-p", "pw"]);
     assert!(!bad_pw.status.success());
     assert!(!bad_zip_pw.exists());
+
+    let bad_tar_lvl = dir.path().join("bad_lvl.tar");
+    let bad_lvl = anvilzip(&["pack", bad_tar_lvl.to_str().unwrap(), src_s, "--level", "3"]);
+    assert!(!bad_lvl.status.success());
+    assert!(!bad_tar_lvl.exists());
 }
 
 #[test]
@@ -847,4 +852,141 @@ fn auto_detect_handles_extensionless_archive_sfx_exe_and_pe_binary() {
     );
     let extracted_text = fs::read(pe_out.join(".text")).unwrap();
     assert!(extracted_text.starts_with(b"synthetic-pe-code-section"));
+}
+
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if (crc & 1) != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn encode_stored_gzip(payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len() + 28);
+    // RFC 1952 header: ID1, ID2, CM=8 (deflate), FLG=0, MTIME=0, XFL=0, OS=255.
+    out.extend_from_slice(&[0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0, 0xFF]);
+    let chunks: Vec<&[u8]> = if payload.is_empty() {
+        vec![&[]]
+    } else {
+        payload.chunks(65_535).collect()
+    };
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_final = u8::from(idx + 1 == chunks.len());
+        let len = u16::try_from(chunk.len()).unwrap();
+        out.push(is_final);
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(!len).to_le_bytes());
+        out.extend_from_slice(chunk);
+    }
+    out.extend_from_slice(&crc32_ieee(payload).to_le_bytes());
+    let isize_val = u32::try_from(payload.len()).unwrap();
+    out.extend_from_slice(&isize_val.to_le_bytes());
+    out
+}
+
+#[test]
+fn cli_handles_single_stream_gz_renamed_tar_gz_and_bzip2_zip() {
+    let dir = TempDir::new().unwrap();
+
+    // 1. Standalone single-stream `.gz` (`dump.sql.gz` -> `dump.sql`).
+    let sql = b"SELECT 42 AS answer;\n";
+    let sql_gz = dir.path().join("dump.sql.gz");
+    fs::write(&sql_gz, encode_stored_gzip(sql)).unwrap();
+
+    let list_sql = anvilzip(&["list", sql_gz.to_str().unwrap(), "--json"]);
+    assert_ok(&list_sql, "list dump.sql.gz");
+    let sql_entries: Vec<EntryMetadata> = serde_json::from_slice(&list_sql.stdout).unwrap();
+    assert_eq!(sql_entries.len(), 1);
+    assert_eq!(sql_entries[0].path.as_str(), "dump.sql");
+
+    let out_sql = dir.path().join("out_sql");
+    let unpack_sql = anvilzip(&[
+        "unpack",
+        sql_gz.to_str().unwrap(),
+        "-o",
+        out_sql.to_str().unwrap(),
+        "--quiet",
+    ]);
+    assert_ok(&unpack_sql, "unpack dump.sql.gz");
+    assert_eq!(fs::read(out_sql.join("dump.sql")).unwrap(), sql);
+
+    // 2. Renamed `.tar.gz` -> `archive.gz`: worker must detect TarGz, not single-stream Gz.
+    let src = dir.path().join("tar_src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("inside.txt"), b"from renamed tar.gz").unwrap();
+    let raw_tar = dir.path().join("raw.tar");
+    let pack_tar = anvilzip(&[
+        "pack",
+        raw_tar.to_str().unwrap(),
+        src.to_str().unwrap(),
+        "--quiet",
+    ]);
+    assert_ok(&pack_tar, "pack raw.tar");
+
+    let renamed_gz = dir.path().join("archive.gz");
+    fs::write(
+        &renamed_gz,
+        encode_stored_gzip(&fs::read(&raw_tar).unwrap()),
+    )
+    .unwrap();
+
+    let list_renamed = anvilzip(&["list", renamed_gz.to_str().unwrap(), "--json"]);
+    assert_ok(&list_renamed, "list renamed archive.gz");
+    let renamed_entries: Vec<EntryMetadata> = serde_json::from_slice(&list_renamed.stdout).unwrap();
+    assert!(
+        renamed_entries
+            .iter()
+            .any(|e| e.path.as_str() == "inside.txt")
+    );
+
+    let out_renamed = dir.path().join("out_renamed");
+    let unpack_renamed = anvilzip(&[
+        "unpack",
+        renamed_gz.to_str().unwrap(),
+        "-o",
+        out_renamed.to_str().unwrap(),
+        "--quiet",
+    ]);
+    assert_ok(&unpack_renamed, "unpack renamed archive.gz");
+    assert_eq!(
+        fs::read_to_string(out_renamed.join("inside.txt")).unwrap(),
+        "from renamed tar.gz"
+    );
+
+    // 3. ZIP compressed with BZip2 (method 12) lists CompressionMethod::Bzip2 and unpacks.
+    let bz_zip = dir.path().join("bzip2_method.zip");
+    {
+        let f = File::create(&bz_zip).unwrap();
+        let mut zw = ZipWriter::new(f);
+        let opts = SimpleFileOptions::default().compression_method(ZipMethod::Bzip2);
+        zw.start_file("doc.txt", opts).unwrap();
+        zw.write_all(b"zip bzip2 cli test").unwrap();
+        zw.finish().unwrap();
+    }
+    let list_bz = anvilzip(&["list", bz_zip.to_str().unwrap(), "--json"]);
+    assert_ok(&list_bz, "list bzip2 zip");
+    let bz_entries: Vec<EntryMetadata> = serde_json::from_slice(&list_bz.stdout).unwrap();
+    assert_eq!(bz_entries[0].method, CompressionMethod::Bzip2);
+
+    let out_bz = dir.path().join("out_bz_zip");
+    let unpack_bz = anvilzip(&[
+        "unpack",
+        bz_zip.to_str().unwrap(),
+        "-o",
+        out_bz.to_str().unwrap(),
+        "--quiet",
+    ]);
+    assert_ok(&unpack_bz, "unpack bzip2 zip");
+    assert_eq!(
+        fs::read_to_string(out_bz.join("doc.txt")).unwrap(),
+        "zip bzip2 cli test"
+    );
 }

@@ -92,13 +92,17 @@ impl AnvilZipApp {
         let mut dialog = rfd::FileDialog::new().set_title("Open Archive or Container");
         #[cfg(feature = "rar")]
         let exts: &[&str] = &[
-            "zip", "7z", "zst", "tzst", "gz", "tgz", "xz", "txz", "rar", "cbr", "exe", "dll",
-            "jar", "apk", "whl", "nupkg", "vsix", "docx", "xlsx", "pptx", "epub", "cbz",
+            "zip", "zipx", "7z", "cb7", "tar", "zst", "tzst", "gz", "tgz", "taz", "xz", "txz",
+            "bz2", "tbz2", "tbz", "tz2", "rar", "cbr", "r00", "exe", "dll", "jar", "war", "ear",
+            "apk", "aab", "ipa", "whl", "nupkg", "vsix", "xpi", "crx", "docx", "xlsx", "pptx",
+            "odt", "ods", "odp", "epub", "cbz", "love", "pk3", "pk4",
         ];
         #[cfg(not(feature = "rar"))]
         let exts: &[&str] = &[
-            "zip", "7z", "zst", "tzst", "gz", "tgz", "xz", "txz", "exe", "dll", "jar", "apk",
-            "whl", "nupkg", "vsix", "docx", "xlsx", "pptx", "epub", "cbz",
+            "zip", "zipx", "7z", "cb7", "tar", "zst", "tzst", "gz", "tgz", "taz", "xz", "txz",
+            "bz2", "tbz2", "tbz", "tz2", "exe", "dll", "jar", "war", "ear", "apk", "aab", "ipa",
+            "whl", "nupkg", "vsix", "xpi", "crx", "docx", "xlsx", "pptx", "odt", "ods", "odp",
+            "epub", "cbz", "love", "pk3", "pk4",
         ];
         dialog = dialog
             .add_filter("Archives & Executables", exts)
