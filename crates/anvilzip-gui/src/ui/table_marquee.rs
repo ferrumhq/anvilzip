@@ -8,6 +8,13 @@ use crate::theme::Theme;
 
 const DRAG_THRESHOLD_PX: f32 = 4.5;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableHit {
+    Empty,
+    UpRow,
+    DataRow(usize),
+}
+
 #[derive(Debug, Default)]
 pub struct TableMarqueeState {
     press_content: Option<Pos2>,
@@ -74,6 +81,7 @@ pub fn update_and_paint_marquee(
         && let Some(pos) = pointer_pos
         && geom.body_rect.contains(pos)
         && (pos.x - geom.columns_end_x).abs() > geom.resize_grab_radius
+        && hit_test_table_body(pos, geom, rows.len()) == TableHit::Empty
     {
         state.press_content = Some(screen_to_content(pos, geom.body_rect, geom.scroll_offset_y));
         state.active = false;
@@ -171,6 +179,46 @@ fn paint_marquee_rect(
             Stroke::new(1.0, theme.accent),
             StrokeKind::Inside,
         );
+    }
+}
+
+#[must_use]
+pub fn hit_test_table_body(pos: Pos2, geom: &MarqueeGeometry, data_row_count: usize) -> TableHit {
+    if !geom.body_rect.contains(pos)
+        || geom.row_stride <= 0.0
+        || geom.row_outer_height <= 0.0
+        || pos.x > geom.columns_end_x
+    {
+        return TableHit::Empty;
+    }
+
+    let content_y = pos.y - geom.body_rect.min.y + geom.scroll_offset_y;
+    if content_y < 0.0 {
+        return TableHit::Empty;
+    }
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    let (visual_idx, offset) = {
+        let idx = (content_y / geom.row_stride).floor() as usize;
+        (idx, content_y - idx as f32 * geom.row_stride)
+    };
+    if offset > geom.row_outer_height {
+        return TableHit::Empty;
+    }
+
+    let up_offset = usize::from(geom.has_up_row);
+    let total_visual = data_row_count + up_offset;
+    if visual_idx >= total_visual {
+        return TableHit::Empty;
+    }
+    if geom.has_up_row && visual_idx == 0 {
+        TableHit::UpRow
+    } else {
+        TableHit::DataRow(visual_idx - up_offset)
     }
 }
 
@@ -358,5 +406,82 @@ mod tests {
             dragged_left_into_columns,
             columns_end_x
         ));
+    }
+
+    #[test]
+    fn hit_test_table_body_distinguishes_rows_up_row_and_empty_zones() {
+        let geom = MarqueeGeometry {
+            body_rect: Rect::from_min_max(pos2(10.0, 40.0), pos2(900.0, 400.0)),
+            columns_end_x: 620.0,
+            resize_grab_radius: 5.0,
+            scroll_offset_y: 0.0,
+            row_outer_height: 30.0,
+            row_stride: 32.0,
+            has_up_row: true,
+        };
+
+        // Visual row 0 is the `..` UpRow; data rows 0..3 occupy visual rows 1..=3.
+        assert_eq!(
+            hit_test_table_body(pos2(120.0, 50.0), &geom, 3),
+            TableHit::UpRow
+        );
+        assert_eq!(
+            hit_test_table_body(pos2(120.0, 80.0), &geom, 3),
+            TableHit::DataRow(0)
+        );
+        assert_eq!(
+            hit_test_table_body(pos2(620.0, 140.0), &geom, 3),
+            TableHit::DataRow(2)
+        );
+
+        // Inter-row 2px gap between visual row 0 (y 40..70) and visual row 1 (y 72..102).
+        assert_eq!(
+            hit_test_table_body(pos2(120.0, 71.0), &geom, 3),
+            TableHit::Empty
+        );
+
+        // Empty tail below the last row (4 visual rows end at y = 40 + 4 * 32 = 168).
+        assert_eq!(
+            hit_test_table_body(pos2(120.0, 180.0), &geom, 3),
+            TableHit::Empty
+        );
+
+        // Resize zone just past `columns_end_x` and right empty zone.
+        assert_eq!(
+            hit_test_table_body(pos2(622.0, 80.0), &geom, 3),
+            TableHit::Empty
+        );
+        assert_eq!(
+            hit_test_table_body(pos2(750.0, 80.0), &geom, 3),
+            TableHit::Empty
+        );
+
+        // Outside body_rect.
+        assert_eq!(
+            hit_test_table_body(pos2(120.0, 20.0), &geom, 3),
+            TableHit::Empty
+        );
+        assert_eq!(
+            hit_test_table_body(pos2(5.0, 80.0), &geom, 3),
+            TableHit::Empty
+        );
+    }
+
+    #[test]
+    fn hit_test_table_body_handles_scroll_and_no_up_row() {
+        let geom = MarqueeGeometry {
+            body_rect: Rect::from_min_max(pos2(0.0, 100.0), pos2(800.0, 400.0)),
+            columns_end_x: 600.0,
+            resize_grab_radius: 4.0,
+            scroll_offset_y: 64.0,
+            row_outer_height: 32.0,
+            row_stride: 32.0,
+            has_up_row: false,
+        };
+        // Screen y = 110 -> content_y = 74 -> visual row 2 -> DataRow(2).
+        assert_eq!(
+            hit_test_table_body(pos2(50.0, 110.0), &geom, 5),
+            TableHit::DataRow(2)
+        );
     }
 }
