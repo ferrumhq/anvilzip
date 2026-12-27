@@ -101,8 +101,13 @@ EOF
 
   APPIMAGE_OUT="${OUT_DIR}/AnvilZip-${VERSION}-x86_64.AppImage"
   rm -f "${APPIMAGE_OUT}"
+  # Without an explicit runtime, appimagetool downloads one from a moving release.
+  RUNTIME_ARGS=()
+  if [ -n "${APPIMAGE_RUNTIME_FILE:-}" ]; then
+    RUNTIME_ARGS=(--runtime-file "${APPIMAGE_RUNTIME_FILE}")
+  fi
   ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 appimagetool \
-    "${APPDIR}" "${APPIMAGE_OUT}"
+    "${RUNTIME_ARGS[@]}" "${APPDIR}" "${APPIMAGE_OUT}"
   chmod 0755 "${APPIMAGE_OUT}"
 fi
 
