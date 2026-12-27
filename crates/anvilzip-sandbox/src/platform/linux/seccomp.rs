@@ -12,6 +12,11 @@ const BPF_W: u16 = 0x00;
 const BPF_ABS: u16 = 0x20;
 const BPF_JEQ: u16 = 0x10;
 const BPF_K: u16 = 0x00;
+#[cfg(target_arch = "x86_64")]
+const BPF_JGE: u16 = 0x30;
+
+#[cfg(target_arch = "x86_64")]
+const X32_SYSCALL_BIT: u32 = 0x4000_0000;
 
 const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
 const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
@@ -55,61 +60,7 @@ pub fn apply_seccomp(policy: &SandboxPolicy) -> Result<(bool, Option<String>)> {
         return Ok((false, detail));
     };
 
-    let blocked = blocked_syscalls(policy.allow_network);
-    let eperm = u32::try_from(libc::EPERM).unwrap_or(1);
-
-    let mut filter = Vec::with_capacity(blocked.len() + 6);
-    filter.push(SockFilter {
-        code: BPF_LD | BPF_W | BPF_ABS,
-        jt: 0,
-        jf: 0,
-        k: SECCOMP_DATA_ARCH_OFFSET,
-    });
-    filter.push(SockFilter {
-        code: BPF_JMP | BPF_JEQ | BPF_K,
-        jt: 1,
-        jf: 0,
-        k: audit_arch,
-    });
-    filter.push(SockFilter {
-        code: BPF_RET | BPF_K,
-        jt: 0,
-        jf: 0,
-        k: SECCOMP_RET_KILL_PROCESS,
-    });
-    filter.push(SockFilter {
-        code: BPF_LD | BPF_W | BPF_ABS,
-        jt: 0,
-        jf: 0,
-        k: SECCOMP_DATA_NR_OFFSET,
-    });
-
-    let total = blocked.len();
-    for (idx, nr) in blocked.into_iter().enumerate() {
-        let jump_to_deny = u8::try_from(total - idx).map_err(|_| {
-            AnvilZipError::Io(io::Error::other("seccomp filter exceeds BPF jump range"))
-        })?;
-        filter.push(SockFilter {
-            code: BPF_JMP | BPF_JEQ | BPF_K,
-            jt: jump_to_deny,
-            jf: 0,
-            k: nr,
-        });
-    }
-
-    filter.push(SockFilter {
-        code: BPF_RET | BPF_K,
-        jt: 0,
-        jf: 0,
-        k: SECCOMP_RET_ALLOW,
-    });
-    filter.push(SockFilter {
-        code: BPF_RET | BPF_K,
-        jt: 0,
-        jf: 0,
-        k: SECCOMP_RET_ERRNO | eperm,
-    });
-
+    let filter = build_filter(audit_arch, &blocked_syscalls(policy.allow_network))?;
     let prog_len = u16::try_from(filter.len())
         .map_err(|_| AnvilZipError::Io(io::Error::other("seccomp program too large")))?;
     let prog = SockFprog {
@@ -148,6 +99,55 @@ pub fn apply_seccomp(policy: &SandboxPolicy) -> Result<(bool, Option<String>)> {
         return Err(AnvilZipError::Io(err));
     }
     Ok((true, None))
+}
+
+fn stmt(code: u16, k: u32) -> SockFilter {
+    SockFilter {
+        code,
+        jt: 0,
+        jf: 0,
+        k,
+    }
+}
+
+fn jump(test: u16, k: u32, jt: u8, jf: u8) -> SockFilter {
+    SockFilter {
+        code: BPF_JMP | test | BPF_K,
+        jt,
+        jf,
+        k,
+    }
+}
+
+fn build_filter(audit_arch: u32, blocked: &[u32]) -> Result<Vec<SockFilter>> {
+    let eperm = u32::try_from(libc::EPERM).unwrap_or(1);
+    let load = BPF_LD | BPF_W | BPF_ABS;
+    let ret = BPF_RET | BPF_K;
+
+    let mut filter = vec![
+        stmt(load, SECCOMP_DATA_ARCH_OFFSET),
+        jump(BPF_JEQ, audit_arch, 1, 0),
+        stmt(ret, SECCOMP_RET_KILL_PROCESS),
+        stmt(load, SECCOMP_DATA_NR_OFFSET),
+    ];
+
+    // x32 calls report AUDIT_ARCH_X86_64, so the denylist numbers below would never match them.
+    #[cfg(target_arch = "x86_64")]
+    filter.extend([
+        jump(BPF_JGE, X32_SYSCALL_BIT, 0, 1),
+        stmt(ret, SECCOMP_RET_KILL_PROCESS),
+    ]);
+
+    for (idx, &nr) in blocked.iter().enumerate() {
+        let jump_to_deny = u8::try_from(blocked.len() - idx).map_err(|_| {
+            AnvilZipError::Io(io::Error::other("seccomp filter exceeds BPF jump range"))
+        })?;
+        filter.push(jump(BPF_JEQ, nr, jump_to_deny, 0));
+    }
+
+    filter.push(stmt(ret, SECCOMP_RET_ALLOW));
+    filter.push(stmt(ret, SECCOMP_RET_ERRNO | eperm));
+    Ok(filter)
 }
 
 fn blocked_syscalls(allow_network: bool) -> Vec<u32> {
@@ -198,4 +198,58 @@ fn blocked_syscalls(allow_network: bool) -> Vec<u32> {
     raw.into_iter()
         .filter_map(|nr| u32::try_from(nr).ok())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(not(target_arch = "x86_64"))]
+    const BPF_JGE: u16 = 0x30;
+    const BPF_JSET: u16 = 0x40;
+    const ARCH: u32 = AUDIT_ARCH_CURRENT.expect("tests run on a supported architecture");
+
+    fn run(filter: &[SockFilter], arch: u32, nr: u32, args: [u64; 6]) -> u32 {
+        let mut data = Vec::with_capacity(64);
+        data.extend_from_slice(&nr.to_le_bytes());
+        data.extend_from_slice(&arch.to_le_bytes());
+        data.extend_from_slice(&0_u64.to_le_bytes());
+        data.extend(args.iter().flat_map(|arg| arg.to_le_bytes()));
+
+        let mut acc = 0_u32;
+        let mut pc = 0_usize;
+        loop {
+            let insn = &filter[pc];
+            pc += 1;
+            let taken = match insn.code {
+                code if code == BPF_LD | BPF_W | BPF_ABS => {
+                    let at = insn.k as usize;
+                    acc = u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+                    continue;
+                }
+                code if code == BPF_RET | BPF_K => return insn.k,
+                code if code == BPF_JMP | BPF_JEQ | BPF_K => acc == insn.k,
+                code if code == BPF_JMP | BPF_JGE | BPF_K => acc >= insn.k,
+                code if code == BPF_JMP | BPF_JSET | BPF_K => acc & insn.k != 0,
+                code => panic!("unsupported BPF opcode {code:#x}"),
+            };
+            pc += usize::from(if taken { insn.jt } else { insn.jf });
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn x32_syscall_numbers_kill_the_process() {
+        let filter = build_filter(ARCH, &blocked_syscalls(false)).unwrap();
+        let socket = u32::try_from(libc::SYS_socket).unwrap();
+        let read = u32::try_from(libc::SYS_read).unwrap();
+        let denied = SECCOMP_RET_ERRNO | u32::try_from(libc::EPERM).unwrap();
+
+        assert_eq!(run(&filter, ARCH, read, [0; 6]), SECCOMP_RET_ALLOW);
+        assert_eq!(run(&filter, ARCH, socket, [0; 6]), denied);
+        assert_eq!(
+            run(&filter, ARCH, 0x4000_0000 | socket, [0; 6]),
+            SECCOMP_RET_KILL_PROCESS
+        );
+    }
 }
