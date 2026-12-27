@@ -372,7 +372,7 @@ fn parse_multi_path_args(
     Ok(rest.iter().map(PathBuf::from).collect())
 }
 
-fn is_unfollowed_link(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_unfollowed_link(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
