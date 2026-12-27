@@ -7,6 +7,7 @@ use anvilzip_guard::MotwTag;
 use anvilzip_types::{AnvilZipError, Result};
 use tracing::warn;
 
+use crate::broker::staging_names::ensure_staged_name_safe;
 use crate::qos::{DirEntryKind, visit_dir_entries};
 
 pub(super) fn remove_staged_file(path: &Path) -> Result<()> {
@@ -101,7 +102,7 @@ pub(super) fn verify_clean_staging_tree(
         let mut validation_err: Option<AnvilZipError> = None;
         visit_dir_entries(&dir, |entry| {
             let path = dir.join(entry.name);
-            if let Err(err) = ensure_single_normal_component(entry.name, &path, dest_root) {
+            if let Err(err) = ensure_staged_name_safe(entry.name, &path, dest_root) {
                 validation_err = Some(err);
                 return Ok(false);
             }
