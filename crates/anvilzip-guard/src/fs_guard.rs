@@ -227,11 +227,13 @@ pub fn resolve_within_root(canonical_root: &Path, rel: &SafeRelativePath) -> Res
 /// Creates missing parent directories for `rel` beneath `canonical_root`, skipping
 /// filesystem checks for ancestor directories already verified in `verified_dirs`, and
 /// returns the destination path including the final component (which the caller validates).
+/// `on_created` runs for every parent this call actually created, after its link check.
 pub(crate) fn ensure_parent_dirs_cached(
     canonical_root: &Path,
     rel: &SafeRelativePath,
     verified_dirs: &mut HashSet<PathBuf>,
     canonicalize_restricted: &mut bool,
+    on_created: &mut dyn FnMut(&Path) -> Result<()>,
 ) -> Result<PathBuf> {
     let components: Vec<&str> = rel.components().collect();
     let mut current = canonical_root.to_path_buf();
@@ -242,28 +244,16 @@ pub(crate) fn ensure_parent_dirs_cached(
             if verified_dirs.contains(&current) {
                 continue;
             }
-            if create_verified_dir(&current, canonical_root, canonicalize_restricted)?.is_dir {
+            let state = create_verified_dir(&current, canonical_root, canonicalize_restricted)?;
+            if state.is_dir {
                 verified_dirs.insert(current.clone());
+            }
+            if state.created {
+                on_created(&current)?;
             }
         }
         current.push(final_component);
     }
 
     Ok(current)
-}
-
-/// Creates any missing parent directories for `rel` beneath `canonical_root` while
-/// verifying every directory component and the final target against symlink escapes.
-///
-/// # Errors
-///
-/// Returns [`AnvilZipError::RootEscape`] if any existing component escapes `canonical_root`,
-/// or [`AnvilZipError::Io`] if directory creation fails.
-pub fn ensure_parent_dirs(canonical_root: &Path, rel: &SafeRelativePath) -> Result<PathBuf> {
-    let mut verified_dirs = HashSet::new();
-    let mut restricted = false;
-    let target =
-        ensure_parent_dirs_cached(canonical_root, rel, &mut verified_dirs, &mut restricted)?;
-    ensure_contained_and_no_link(&target, canonical_root, &mut restricted)?;
-    Ok(target)
 }
