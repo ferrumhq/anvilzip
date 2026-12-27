@@ -1,4 +1,3 @@
-use std::ffi::c_void;
 use std::io;
 use std::ptr;
 
@@ -12,6 +11,7 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Ole::{
     DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE,
 };
+use windows_sys::Win32::UI::Shell::{DROPIMAGE_COPY, DROPIMAGE_INVALID, DROPIMAGE_MOVE};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GA_ROOT, GetAncestor, LWA_ALPHA,
     RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER,
@@ -22,7 +22,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use windows_sys::core::PCWSTR;
 use windows_sys::w;
 
-use super::shell::DropTargetHelper;
+use super::register_format;
+use super::shell::{DataObject, DropTargetHelper, drop_description};
 use crate::drag_out::{DragZone, DragZoneAction, hit_zone};
 
 const CLASS_NAME: PCWSTR = w!("AnvilZipDragHighlight");
@@ -143,9 +144,12 @@ const fn zone_effect(action: DragZoneAction, ctrl: bool) -> DROPEFFECT {
 }
 
 /// Everything shown while the pointer is over the source window.
-pub(super) struct SelfHover {
+pub(super) struct SelfHover<'d> {
     window: HWND,
-    data: *mut c_void,
+    data: &'d DataObject,
+    description_format: Option<u16>,
+    /// Zone and Ctrl state the drag text currently describes.
+    described: Option<(usize, bool)>,
     zones: Vec<DragZone>,
     highlight: Option<HighlightOverlay>,
     helper: Option<DropTargetHelper>,
@@ -153,11 +157,10 @@ pub(super) struct SelfHover {
     zone: Option<usize>,
 }
 
-impl SelfHover {
-    /// `data` must stay a live `IDataObject` for as long as the returned value is used.
+impl<'d> SelfHover<'d> {
     pub(super) fn new(
         window: HWND,
-        data: *mut c_void,
+        data: &'d DataObject,
         zones: Vec<DragZone>,
         highlight_rgb: [u8; 3],
     ) -> Self {
@@ -171,9 +174,14 @@ impl SelfHover {
                 warn!(error = %err, "dragging without a target highlight");
                 None
             });
+        let description_format = register_format(w!("DropDescription"))
+            .map_err(|err| warn!(error = %err, "dragging without a description"))
+            .ok();
         Self {
             window,
             data,
+            description_format,
+            described: None,
             zones,
             highlight,
             helper,
@@ -201,6 +209,7 @@ impl SelfHover {
     pub(super) fn update(&mut self, screen: POINT, client: POINT, ctrl: bool) {
         let zone = self.zone_at(client);
         self.mark(zone);
+        self.describe(zone.map(|idx| (idx, ctrl)));
         let effect = zone
             .and_then(|idx| self.zones.get(idx))
             .map_or(DROPEFFECT_NONE, |z| zone_effect(z.action, ctrl));
@@ -209,6 +218,7 @@ impl SelfHover {
 
     pub(super) fn leave(&mut self) {
         self.mark(None);
+        self.describe(None);
         if std::mem::take(&mut self.image_shown)
             && let Some(helper) = &self.helper
             && let Err(err) = helper.drag_leave()
@@ -227,6 +237,32 @@ impl SelfHover {
         }
     }
 
+    fn describe(&mut self, hovered: Option<(usize, bool)>) {
+        let Some(format) = self.description_format else {
+            return;
+        };
+        if hovered == self.described {
+            return;
+        }
+        self.described = hovered;
+        let target = hovered.and_then(|(idx, ctrl)| Some((self.zones.get(idx)?, ctrl)));
+        let bytes = match target {
+            Some((zone, ctrl)) => {
+                let (image, message) = match zone.action {
+                    DragZoneAction::MoveOrCopy if !ctrl => (DROPIMAGE_MOVE, "Move to %1"),
+                    DragZoneAction::MoveOrCopy => (DROPIMAGE_COPY, "Copy to %1"),
+                    DragZoneAction::Add => (DROPIMAGE_COPY, "Add to %1"),
+                };
+                drop_description(image, message, &zone.name)
+            }
+            None => drop_description(DROPIMAGE_INVALID, "", ""),
+        };
+        if let Err(err) = self.data.set_bytes(format, &bytes) {
+            warn!(error = %err, "failed to update the drag description");
+            self.description_format = None;
+        }
+    }
+
     fn show_image(&mut self, screen: POINT, effect: DROPEFFECT) {
         let Some(helper) = &self.helper else {
             return;
@@ -234,7 +270,7 @@ impl SelfHover {
         let result = if self.image_shown {
             helper.drag_over(screen, effect)
         } else {
-            helper.drag_enter(self.window, self.data, screen, effect)
+            helper.drag_enter(self.window, self.data.as_ptr(), screen, effect)
         };
         match result {
             Ok(()) => self.image_shown = true,

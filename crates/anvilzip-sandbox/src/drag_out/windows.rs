@@ -193,7 +193,7 @@ enum Step<'a> {
 /// State of one drag, owned by the `start_os_file_drag` stack frame and reached by the drop
 /// source callbacks on the same thread.
 struct DragSession<'a> {
-    hover: SelfHover,
+    hover: SelfHover<'a>,
     materialize: Option<Materialize<'a>>,
     materializing: bool,
     last_effect: DROPEFFECT,
@@ -442,7 +442,7 @@ pub(super) fn start_os_file_drag(request: DragRequest<'_>) -> Result<DragOutOutc
         warn!(error = %err, "dragging without an image");
     }
     let session = RefCell::new(DragSession {
-        hover: SelfHover::new(window, data.as_ptr(), zones, highlight_rgb),
+        hover: SelfHover::new(window, &data, zones, highlight_rgb),
         materialize,
         materializing: false,
         last_effect: DROPEFFECT_NONE,
