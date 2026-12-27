@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -138,19 +138,32 @@ pub(crate) fn sanitize_component(raw: &str, fallback: &str) -> String {
     fallback.to_owned()
 }
 
+/// Virtual paths already handed out, with the next suffix to try for each repeated name.
+#[derive(Default)]
+pub(crate) struct UsedPaths {
+    taken: BTreeSet<String>,
+    next_suffix: BTreeMap<String, u32>,
+}
+
 pub(crate) fn unique_safe_path(
     candidate: &str,
-    used_paths: &mut BTreeSet<String>,
+    used_paths: &mut UsedPaths,
 ) -> Result<SafeRelativePath> {
     let base = SafeRelativePath::parse(candidate)?;
-    if used_paths.insert(base.as_str().to_owned()) {
+    if used_paths.taken.insert(base.as_str().to_owned()) {
         return Ok(base);
     }
-    for suffix in 1u32..=10_000 {
+    // Names are never released, so suffixes below the remembered one stay unavailable.
+    let next = used_paths
+        .next_suffix
+        .entry(base.as_str().to_owned())
+        .or_insert(1);
+    for suffix in *next..=10_000 {
         let alt = format!("{}_{suffix}", base.as_str());
         if let Ok(parsed) = SafeRelativePath::parse(&alt)
-            && used_paths.insert(parsed.as_str().to_owned())
+            && used_paths.taken.insert(parsed.as_str().to_owned())
         {
+            *next = suffix + 1;
             return Ok(parsed);
         }
     }
@@ -351,7 +364,7 @@ pub fn inspect_pe_bounds<R: Read + Seek>(reader: &mut R) -> Result<Option<PeBoun
 
 fn collect_pe_entries<R: Read + Seek>(reader: &mut R) -> Result<Vec<PeSliceEntry>> {
     let parsed = parse_pe_headers(reader)?;
-    let mut used_paths = BTreeSet::new();
+    let mut used_paths = UsedPaths::default();
 
     let rsrc_entries = parse_resource_tree(
         reader,
