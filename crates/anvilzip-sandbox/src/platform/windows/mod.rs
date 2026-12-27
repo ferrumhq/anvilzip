@@ -10,11 +10,12 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::FromRawHandle;
 use std::ptr::null_mut;
 use std::rc::Rc;
+use std::time::Duration;
 
 use anvilzip_types::{AnvilZipError, Result};
 use tracing::warn;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_ACCESS_DENIED, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_READONLY, GetDiskFreeSpaceExW, MOVEFILE_REPLACE_EXISTING, MoveFileExW,
@@ -88,12 +89,25 @@ impl WindowsWorkerHandle {
         })
     }
 
-    pub fn wait(self) -> Result<i32> {
+    pub fn wait_timeout(self, grace: Duration) -> Result<i32> {
+        // `INFINITE` is `u32::MAX`, so the grace period is clamped below it.
+        let millis = u32::try_from(grace.as_millis())
+            .unwrap_or(u32::MAX)
+            .min(INFINITE - 1);
         // SAFETY: `self.process` is a valid Win32 process handle owned by `self`.
-        let wait_res = unsafe { WaitForSingleObject(self.process.raw(), INFINITE) };
-        if wait_res != 0 {
-            return Err(AnvilZipError::Io(io::Error::last_os_error()));
+        match unsafe { WaitForSingleObject(self.process.raw(), millis) } {
+            WAIT_OBJECT_0 => self.exit_code(),
+            WAIT_TIMEOUT => {
+                if let Err(err) = self.terminate_and_wait() {
+                    warn!(error = %err, "failed to reap sandbox worker that did not exit");
+                }
+                Err(super::worker_exit_timeout_error(grace))
+            }
+            _ => Err(AnvilZipError::Io(io::Error::last_os_error())),
         }
+    }
+
+    fn exit_code(&self) -> Result<i32> {
         let mut exit_code: u32 = 0;
         // SAFETY: `exit_code` is a valid out-pointer and `self.process` is valid.
         let ok = unsafe { GetExitCodeProcess(self.process.raw(), &raw mut exit_code) };
@@ -113,7 +127,12 @@ impl WindowsWorkerHandle {
                 warn!(error = %err, "TerminateProcess failed on sandbox worker");
             }
         }
-        self.wait()
+        // SAFETY: `self.process` is a valid Win32 process handle owned by `self`.
+        let wait_res = unsafe { WaitForSingleObject(self.process.raw(), INFINITE) };
+        if wait_res != WAIT_OBJECT_0 {
+            return Err(AnvilZipError::Io(io::Error::last_os_error()));
+        }
+        self.exit_code()
     }
 }
 

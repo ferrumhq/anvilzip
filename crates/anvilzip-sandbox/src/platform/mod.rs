@@ -6,6 +6,7 @@ pub(crate) mod windows;
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anvilzip_types::Result;
 
@@ -54,15 +55,16 @@ impl SpawnedWorker {
         self.inner.killer()
     }
 
-    /// Waits for the sandboxed worker process to terminate and returns its exit code.
+    /// Closes the IPC pipes, waits up to `grace` for the worker to exit and returns its exit code.
     ///
     /// # Errors
     ///
-    /// Returns [`anvilzip_types::AnvilZipError::Io`] if waiting on the process fails.
-    pub fn wait(self) -> Result<i32> {
+    /// Returns [`anvilzip_types::AnvilZipError::Io`] if waiting on the process fails, or with
+    /// [`io::ErrorKind::TimedOut`] after killing and reaping a worker that outlived `grace`.
+    pub fn wait_timeout(self, grace: Duration) -> Result<i32> {
         drop(self.stdin);
         drop(self.stdout);
-        self.inner.wait()
+        self.inner.wait_timeout(grace)
     }
 
     /// Forcefully terminates the sandboxed worker process and waits for it to exit,
@@ -76,6 +78,14 @@ impl SpawnedWorker {
         drop(self.stdout);
         self.inner.terminate_and_wait()
     }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn worker_exit_timeout_error(grace: Duration) -> anvilzip_types::AnvilZipError {
+    anvilzip_types::AnvilZipError::Io(io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!("sandbox worker did not exit within {grace:?} after replying and was killed"),
+    ))
 }
 
 /// Spawns `executable` with `args` under OS-level process isolation configured by `policy`.
@@ -157,7 +167,7 @@ impl PlatformWorker {
         None
     }
 
-    fn wait(self) -> Result<i32> {
+    fn wait_timeout(self, _grace: Duration) -> Result<i32> {
         Ok(0)
     }
 

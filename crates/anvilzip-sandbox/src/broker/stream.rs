@@ -1,4 +1,5 @@
 use std::io;
+use std::time::Duration;
 
 use anvilzip_types::{AnvilZipError, ArchiveFormat, EntryMetadata, Result};
 use tracing::warn;
@@ -6,6 +7,9 @@ use tracing::warn;
 use crate::cancel::cancelled_error;
 use crate::ipc::{ExtractSummary, WorkerErrorKind, WorkerResponse, read_frame};
 use crate::platform::SpawnedWorker;
+
+/// How long a worker that has already sent its final reply may take to exit.
+const WORKER_EXIT_GRACE: Duration = Duration::from_secs(10);
 
 pub(crate) enum WorkerOutcome<T> {
     Ok(T),
@@ -119,7 +123,7 @@ pub(crate) fn finalize_worker_outcome<T>(
 ) -> Result<T> {
     match response_res {
         Ok(WorkerOutcome::WorkerError { kind, message }) => {
-            if let Err(wait_err) = worker.wait() {
+            if let Err(wait_err) = worker.wait_timeout(WORKER_EXIT_GRACE) {
                 warn!(error = %wait_err, "failed to reap worker after error response");
             }
             Err(WorkerResponse::into_anvilzip_error(kind, message))
@@ -131,7 +135,7 @@ pub(crate) fn finalize_worker_outcome<T>(
             Err(err)
         }
         Ok(WorkerOutcome::Ok(value)) => {
-            let exit_code = worker.wait()?;
+            let exit_code = worker.wait_timeout(WORKER_EXIT_GRACE)?;
             if exit_code != 0 {
                 return Err(AnvilZipError::Io(io::Error::other(format!(
                     "sandbox worker exited with status {exit_code}"

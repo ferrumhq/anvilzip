@@ -6,6 +6,8 @@ use std::io;
 use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use anvilzip_types::{AnvilZipError, Result};
 use tracing::warn;
@@ -30,12 +32,33 @@ impl LinuxWorkerHandle {
             .map(|pid| WorkerKiller { pid })
     }
 
-    pub fn wait(mut self) -> Result<i32> {
-        let Some(mut child) = self.child.take() else {
+    pub fn wait_timeout(mut self, grace: Duration) -> Result<i32> {
+        // The child stays in `self.child` until reaped so that `Drop` covers every error path.
+        let Some(child) = self.child.as_mut() else {
             return Ok(0);
         };
-        let status = child.wait()?;
-        Ok(status.code().unwrap_or(-1))
+        let started = Instant::now();
+        let mut pause = Duration::from_millis(1);
+        loop {
+            if let Some(status) = child.try_wait()? {
+                self.child = None;
+                return Ok(status.code().unwrap_or(-1));
+            }
+            let remaining = grace.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            thread::sleep(pause.min(remaining));
+            pause = (pause * 2).min(Duration::from_millis(50));
+        }
+        if let Err(err) = child.kill()
+            && err.kind() != io::ErrorKind::InvalidInput
+        {
+            warn!(error = %err, "failed to terminate sandbox worker that did not exit");
+        }
+        child.wait()?;
+        self.child = None;
+        Err(super::worker_exit_timeout_error(grace))
     }
 
     pub fn terminate_and_wait(mut self) -> Result<i32> {
