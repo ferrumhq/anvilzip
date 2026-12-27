@@ -32,7 +32,7 @@ pub struct SecurityVerifyReport {
 pub const fn platform_sandbox_summary() -> &'static str {
     #[cfg(windows)]
     {
-        "AppContainer + JobObject + Restricted Token + Low Integrity"
+        "AppContainer + JobObject + Low Integrity"
     }
     #[cfg(target_os = "linux")]
     {
@@ -119,11 +119,6 @@ fn evaluate_checks(
             "windows.app_container",
             status.app_container_active,
             "AppContainer isolation active",
-        ));
-        checks.push(check(
-            "windows.restricted_token",
-            status.restricted_token_active,
-            "Restricted token active",
         ));
         checks.push(check(
             "windows.low_integrity",

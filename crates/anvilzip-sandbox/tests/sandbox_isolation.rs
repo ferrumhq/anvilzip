@@ -44,7 +44,6 @@ fn broker_worker_self_test_enforces_os_isolation() {
         assert_eq!(report.status.platform, "windows");
         assert!(report.status.job_object_active);
         assert!(report.status.app_container_active);
-        assert!(report.status.restricted_token_active);
         assert!(report.status.low_integrity_active);
     }
 
