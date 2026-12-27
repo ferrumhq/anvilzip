@@ -1,7 +1,7 @@
 #[cfg(windows)]
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 #[cfg(windows)]
-use std::io::Write;
+use std::io::{Read, Write};
 #[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
@@ -15,6 +15,8 @@ use tracing::warn;
 const FILE_WRITE_DATA: u32 = 0x0000_0002;
 #[cfg(windows)]
 const FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
+#[cfg(windows)]
+const MAX_ZONE_IDENTIFIER_BYTES: u64 = 64 * 1024;
 
 const DANGEROUS_EXTENSIONS: &[&str] = &[
     "7z",
@@ -168,6 +170,9 @@ fn is_unsupported_ads_fs_error(_err: &std::io::Error) -> bool {
 
 /// Reads the Windows `Zone.Identifier` NTFS Alternate Data Stream if present.
 ///
+/// A stream that is oversized or not valid UTF-8 still proves the file was tagged, so it
+/// is reported as [`MotwTag::internet`] rather than as a missing tag.
+///
 /// # Errors
 ///
 /// Returns an I/O error if reading the stream fails for a reason other than the
@@ -175,8 +180,32 @@ fn is_unsupported_ads_fs_error(_err: &std::io::Error) -> bool {
 #[cfg(windows)]
 pub fn read_motw(path: &Path) -> Result<Option<MotwTag>> {
     let ads_path = zone_identifier_path(path);
-    match std::fs::read_to_string(&ads_path) {
-        Ok(content) => Ok(MotwTag::from_raw(content)),
+    let mut raw = Vec::new();
+    let outcome = File::open(&ads_path).and_then(|stream| {
+        stream
+            .take(MAX_ZONE_IDENTIFIER_BYTES + 1)
+            .read_to_end(&mut raw)
+    });
+    match outcome {
+        Ok(len) if len as u64 > MAX_ZONE_IDENTIFIER_BYTES => {
+            warn!(
+                path = %path.display(),
+                limit = MAX_ZONE_IDENTIFIER_BYTES,
+                "Zone.Identifier exceeds the size limit; treating file as internet-sourced"
+            );
+            Ok(Some(MotwTag::internet()))
+        }
+        Ok(_) => match String::from_utf8(raw) {
+            Ok(content) => Ok(MotwTag::from_raw(content)),
+            Err(err) => {
+                warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "Zone.Identifier is not valid UTF-8; treating file as internet-sourced"
+                );
+                Ok(Some(MotwTag::internet()))
+            }
+        },
         Err(err)
             if err.kind() == std::io::ErrorKind::NotFound || is_unsupported_ads_fs_error(&err) =>
         {
@@ -401,6 +430,60 @@ mod tests {
         assert!(
             !fail_path.exists(),
             "primary handle must be closed before removing dangerous file"
+        );
+    }
+
+    fn file_with_zone_stream(
+        dir: &tempfile::TempDir,
+        stream: Option<&[u8]>,
+    ) -> std::io::Result<std::path::PathBuf> {
+        let path = dir.path().join("download.zip");
+        std::fs::write(&path, b"PK")?;
+        if let Some(bytes) = stream {
+            std::fs::write(zone_identifier_path(&path), bytes)?;
+        }
+        Ok(path)
+    }
+
+    #[test]
+    fn read_motw_preserves_valid_tags_and_reports_missing_or_empty_streams_as_none() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let raw = "[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=https://example.com/a.zip\r\n";
+        let path = file_with_zone_stream(&dir, Some(raw.as_bytes())).expect("fixture");
+        let tag = read_motw(&path).expect("read tag").expect("tag present");
+        assert_eq!(tag.as_str(), raw);
+
+        let at_limit = "a".repeat(64 * 1024);
+        let path = file_with_zone_stream(&dir, Some(at_limit.as_bytes())).expect("fixture");
+        let tag = read_motw(&path).expect("read tag").expect("tag present");
+        assert_eq!(tag.as_str(), at_limit);
+
+        let path = file_with_zone_stream(&dir, Some(b"")).expect("fixture");
+        assert_eq!(read_motw(&path).expect("read empty stream"), None);
+
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = file_with_zone_stream(&dir, None).expect("fixture");
+        assert_eq!(read_motw(&path).expect("read missing stream"), None);
+    }
+
+    #[test]
+    fn read_motw_treats_non_utf8_stream_as_internet() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = file_with_zone_stream(&dir, Some(b"[ZoneTransfer]\r\nZoneId=3\r\n\xFF\xFE"))
+            .expect("fixture");
+        assert_eq!(
+            read_motw(&path).expect("malformed tag must not fail"),
+            Some(MotwTag::internet())
+        );
+    }
+
+    #[test]
+    fn read_motw_treats_oversized_stream_as_internet() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = file_with_zone_stream(&dir, Some(&vec![b'a'; 64 * 1024 + 1])).expect("fixture");
+        assert_eq!(
+            read_motw(&path).expect("oversized tag must not fail"),
+            Some(MotwTag::internet())
         );
     }
 }
