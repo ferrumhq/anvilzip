@@ -88,11 +88,38 @@ pub fn rename_local_item(source: &Path, new_name: &str) -> Result<PathBuf, Strin
     let same_case_insensitive = source
         .file_name()
         .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(clean));
-    if target.exists() && !same_case_insensitive {
+    if !(is_path_free(&target)? || same_case_insensitive && is_same_entry(source, &target)?) {
         return Err(format!("An item named \"{clean}\" already exists."));
     }
     fs::rename(source, &target).map_err(|err| format!("Could not rename: {err}"))?;
     Ok(target)
+}
+
+/// Tells a case-only rename apart from a second item whose name differs only in case.
+fn is_same_entry(source: &Path, target: &Path) -> Result<bool, String> {
+    let fail = |err: io::Error| {
+        format!(
+            "Cannot compare `{}` with `{}`: {err}",
+            source.display(),
+            target.display()
+        )
+    };
+    let first = fs::symlink_metadata(source).map_err(fail)?;
+    let second = fs::symlink_metadata(target).map_err(fail)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(first.dev() == second.dev() && first.ino() == second.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        // `canonicalize` follows links, so a link and its own destination must not match.
+        Ok(
+            first.file_type().is_symlink() == second.file_type().is_symlink()
+                && fs::canonicalize(source).map_err(fail)?
+                    == fs::canonicalize(target).map_err(fail)?,
+        )
+    }
 }
 
 /// Creates a new subdirectory inside `parent_dir`.

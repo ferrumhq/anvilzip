@@ -221,3 +221,34 @@ fn cross_volume_move_keeps_source_when_an_entry_cannot_be_copied() {
     assert!(outside.join("shared.txt").is_file());
     assert!(fs::symlink_metadata(&target).is_err());
 }
+
+#[test]
+fn case_only_rename_of_a_single_file_succeeds() {
+    let tmp = TempDir::new().expect("temp dir");
+    let source = tmp.path().join("a.txt");
+    fs::write(&source, b"lower").expect("write");
+
+    let renamed = rename_local_item(&source, "A.txt").expect("case-only rename");
+
+    assert_eq!(fs::read(&renamed).expect("read"), b"lower");
+    let names: Vec<_> = fs::read_dir(tmp.path())
+        .expect("read dir")
+        .map(|entry| entry.expect("entry").file_name())
+        .collect();
+    assert_eq!(names, ["A.txt"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn case_only_rename_never_overwrites_another_file() {
+    let tmp = TempDir::new().expect("temp dir");
+    let lower = tmp.path().join("a.txt");
+    let upper = tmp.path().join("A.txt");
+    fs::write(&lower, b"lower").expect("write lower");
+    fs::write(&upper, b"upper").expect("write upper");
+
+    assert!(rename_local_item(&lower, "A.txt").is_err());
+
+    assert_eq!(fs::read(&lower).expect("read lower"), b"lower");
+    assert_eq!(fs::read(&upper).expect("read upper"), b"upper");
+}
