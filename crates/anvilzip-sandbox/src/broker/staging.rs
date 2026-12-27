@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anvilzip_guard::{ConflictPolicy, MotwTag};
 use anvilzip_types::{AnvilZipError, Result};
 
+use crate::broker::staging_names::ensure_staged_name_safe;
 use crate::qos::{DirEntryKind, visit_dir_entries};
 
 #[path = "staging_fs.rs"]
@@ -144,6 +145,9 @@ impl StagingDir {
             });
         }
 
+        // Reject the whole tree before the first entry reaches the destination.
+        verify_clean_staging_tree(&self.path, canonical_dest, None)?;
+
         if conflict_policy == ConflictPolicy::Fail {
             prescan_conflicts(&self.path, canonical_dest, &self.path, canonical_dest)?;
         }
@@ -193,7 +197,7 @@ fn prescan_conflicts(
 
     for (file_name, kind) in entries {
         let src_path = src_dir.join(&file_name);
-        ensure_single_normal_component(&file_name, &src_path, dest_root)?;
+        ensure_staged_name_safe(&file_name, &src_path, dest_root)?;
 
         let dst_path = dst_dir.join(&file_name);
         if dst_path == staging_root {
@@ -250,7 +254,7 @@ fn move_dir_contents(
 
     for (file_name, kind) in entries {
         let src_path = src_dir.join(&file_name);
-        ensure_single_normal_component(&file_name, &src_path, dest_root)?;
+        ensure_staged_name_safe(&file_name, &src_path, dest_root)?;
 
         let dst_path = dst_dir.join(&file_name);
         if dst_path == staging_root {
