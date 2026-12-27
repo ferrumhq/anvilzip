@@ -11,6 +11,7 @@ const BPF_RET: u16 = 0x06;
 const BPF_W: u16 = 0x00;
 const BPF_ABS: u16 = 0x20;
 const BPF_JEQ: u16 = 0x10;
+const BPF_JSET: u16 = 0x40;
 const BPF_K: u16 = 0x00;
 #[cfg(target_arch = "x86_64")]
 const BPF_JGE: u16 = 0x30;
@@ -24,6 +25,8 @@ const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
 
 const SECCOMP_DATA_NR_OFFSET: u32 = 0;
 const SECCOMP_DATA_ARCH_OFFSET: u32 = 4;
+// Low word of `args[0]`; both supported architectures are little-endian.
+const SECCOMP_DATA_ARG0_OFFSET: u32 = 16;
 
 #[cfg(target_arch = "x86_64")]
 const AUDIT_ARCH_CURRENT: Option<u32> = Some(0xC000_003E);
@@ -121,6 +124,10 @@ fn jump(test: u16, k: u32, jt: u8, jf: u8) -> SockFilter {
 
 fn build_filter(audit_arch: u32, blocked: &[u32]) -> Result<Vec<SockFilter>> {
     let eperm = u32::try_from(libc::EPERM).unwrap_or(1);
+    let enosys = u32::try_from(libc::ENOSYS).unwrap_or(38);
+    let clone3 = syscall_number(libc::SYS_clone3)?;
+    let clone = syscall_number(libc::SYS_clone)?;
+    let clone_thread = syscall_number(libc::c_long::from(libc::CLONE_THREAD))?;
     let load = BPF_LD | BPF_W | BPF_ABS;
     let ret = BPF_RET | BPF_K;
 
@@ -138,6 +145,18 @@ fn build_filter(audit_arch: u32, blocked: &[u32]) -> Result<Vec<SockFilter>> {
         stmt(ret, SECCOMP_RET_KILL_PROCESS),
     ]);
 
+    filter.extend([
+        // `clone3` flags live in user memory; `ENOSYS` makes libc fall back to `clone`.
+        jump(BPF_JEQ, clone3, 0, 1),
+        stmt(ret, SECCOMP_RET_ERRNO | enosys),
+        // Only threads: a child process would outlive the worker and keep its staging access.
+        jump(BPF_JEQ, clone, 0, 4),
+        stmt(load, SECCOMP_DATA_ARG0_OFFSET),
+        jump(BPF_JSET, clone_thread, 0, 1),
+        stmt(ret, SECCOMP_RET_ALLOW),
+        stmt(ret, SECCOMP_RET_ERRNO | eperm),
+    ]);
+
     for (idx, &nr) in blocked.iter().enumerate() {
         let jump_to_deny = u8::try_from(blocked.len() - idx).map_err(|_| {
             AnvilZipError::Io(io::Error::other("seccomp filter exceeds BPF jump range"))
@@ -150,9 +169,13 @@ fn build_filter(audit_arch: u32, blocked: &[u32]) -> Result<Vec<SockFilter>> {
     Ok(filter)
 }
 
+fn syscall_number(value: libc::c_long) -> Result<u32> {
+    u32::try_from(value)
+        .map_err(|_| AnvilZipError::Io(io::Error::other("seccomp operand does not fit in 32 bits")))
+}
+
 fn blocked_syscalls(allow_network: bool) -> Vec<u32> {
-    // Keep `clone`/`clone3` allowed so multithreaded decoders (`sevenz-rust2`) can spawn threads;
-    // block `execve`/`execveat` (+ `fork`/`vfork` on x86_64) to forbid external child processes.
+    // `clone`/`clone3` are gated by argument in `build_filter`; `fork`/`vfork` exist only on x86_64.
     let mut raw: Vec<libc::c_long> = vec![
         libc::SYS_execve,
         libc::SYS_execveat,
@@ -206,7 +229,6 @@ mod tests {
 
     #[cfg(not(target_arch = "x86_64"))]
     const BPF_JGE: u16 = 0x30;
-    const BPF_JSET: u16 = 0x40;
     const ARCH: u32 = AUDIT_ARCH_CURRENT.expect("tests run on a supported architecture");
 
     fn run(filter: &[SockFilter], arch: u32, nr: u32, args: [u64; 6]) -> u32 {
@@ -251,5 +273,57 @@ mod tests {
             run(&filter, ARCH, 0x4000_0000 | socket, [0; 6]),
             SECCOMP_RET_KILL_PROCESS
         );
+    }
+
+    /// Filters only a fresh thread and its descendants, leaving the test harness unrestricted.
+    fn under_filter(probe: impl FnOnce() + Send + 'static) {
+        std::thread::spawn(move || {
+            super::super::set_no_new_privs().unwrap();
+            let policy = SandboxPolicy {
+                memory_limit_bytes: 0,
+                read_paths: Vec::new(),
+                write_paths: Vec::new(),
+                allow_network: false,
+                allow_degraded_sandbox: false,
+            };
+            assert!(apply_seccomp(&policy).unwrap().0);
+            probe();
+        })
+        .join()
+        .unwrap();
+    }
+
+    fn errno_of(rc: libc::c_long) -> Option<i32> {
+        (rc == -1)
+            .then(io::Error::last_os_error)
+            .and_then(|err| err.raw_os_error())
+    }
+
+    #[test]
+    fn clone_cannot_create_processes_but_threads_still_start() {
+        under_filter(|| {
+            let zero: libc::c_long = 0;
+            let flags = libc::c_long::from(libc::SIGCHLD);
+            // SAFETY: a null stack without `CLONE_VM` gives a child its own stack copy, like `fork`.
+            let pid = unsafe { libc::syscall(libc::SYS_clone, flags, zero, zero, zero, zero) };
+            if pid == 0 {
+                // SAFETY: `_exit` is async-signal-safe and never returns into the copied harness.
+                unsafe { libc::_exit(0) };
+            }
+            let clone_errno = errno_of(pid);
+            if pid > 0 {
+                let child = libc::pid_t::try_from(pid).unwrap();
+                // SAFETY: `child` is our own child and a null status pointer is allowed.
+                unsafe { libc::waitpid(child, std::ptr::null_mut(), 0) };
+            }
+            assert_eq!(clone_errno, Some(libc::EPERM));
+
+            let null = std::ptr::null::<libc::c_void>();
+            // SAFETY: the kernel rejects a null `clone_args` of size 0 without creating anything.
+            let rc = unsafe { libc::syscall(libc::SYS_clone3, null, zero) };
+            assert_eq!(errno_of(rc), Some(libc::ENOSYS));
+
+            assert_eq!(std::thread::spawn(|| 7).join().unwrap(), 7);
+        });
     }
 }
