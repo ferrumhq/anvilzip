@@ -176,11 +176,25 @@ fn detects_dangerous_extensions_case_insensitively() {
         "nested/inner.zip",
         "dropper.HTA",
         "archive.tar.zst",
+        "addin.XLL",
+        "disk.vhdx",
+        "app.msix",
+        "report.docm",
+        "backup.tar.bz2",
+        "link.url",
     ] {
         let p = SafeRelativePath::parse(raw).unwrap();
         assert!(is_dangerous_extension(&p), "expected dangerous for {raw}");
     }
-    for raw in ["readme.md", "photo.png", "data.json", ".gitignore"] {
+    for raw in [
+        "readme.md",
+        "photo.png",
+        "data.json",
+        ".gitignore",
+        "report.docx",
+        "table.xlsx",
+        "manual.pdf",
+    ] {
         let p = SafeRelativePath::parse(raw).unwrap();
         assert!(!is_dangerous_extension(&p), "expected benign for {raw}");
     }
