@@ -416,7 +416,7 @@ procedure LaunchAppClick(Sender: TObject);
 var
   ErrorCode: Integer;
 begin
-  ShellExec(
+  ShellExecAsOriginalUser(
     'open',
     ExpandConstant('{app}\anvilzip.exe'),
     '',
@@ -432,14 +432,14 @@ procedure OpenFolderClick(Sender: TObject);
 var
   ErrorCode: Integer;
 begin
-  ShellExec('open', ExpandConstant('{app}'), '', '', SW_SHOWNORMAL, ewNoWait, ErrorCode);
+  ShellExecAsOriginalUser('open', ExpandConstant('{app}'), '', '', SW_SHOWNORMAL, ewNoWait, ErrorCode);
 end;
 
 procedure OpenGitHubClick(Sender: TObject);
 var
   ErrorCode: Integer;
 begin
-  ShellExec(
+  ShellExecAsOriginalUser(
     'open',
     'https://github.com/ferrumhq/anvilzip',
     '',
@@ -631,7 +631,7 @@ begin
   if CurPageID = IntegrationPage.ID then
   begin
     Params := BuildApplyIntegrationParams;
-    ExecOk := Exec(
+    ExecOk := ExecAsOriginalUser(
       ExpandConstant('{app}\anvilzip.exe'),
       Params,
       '',
@@ -660,7 +660,7 @@ begin
   begin
     if not HasCmdSwitch('/NOINTEGRATION') then
     begin
-      Exec(
+      ExecAsOriginalUser(
         ExpandConstant('{app}\anvilzip.exe'),
         '--apply-integration --defaults',
         '',
