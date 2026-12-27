@@ -1,12 +1,11 @@
 use std::borrow::Cow;
-use std::collections::BTreeSet;
 use std::io::{Read, Seek};
 
 use anvilzip_types::{CompressionMethod, EntryKind, EntryMetadata, Result, SafeRelativePath};
 
 use crate::pe::{
-    PeSection, PeSliceEntry, corrupt, read_exact_at, rva_to_file_offset, sanitize_component,
-    unique_safe_path,
+    PeSection, PeSliceEntry, UsedPaths, corrupt, read_exact_at, rva_to_file_offset,
+    sanitize_component, unique_safe_path,
 };
 
 const MAX_RSRC_DEPTH: usize = 8;
@@ -26,7 +25,7 @@ struct RsrcWalker<'a> {
     active_dirs: Vec<u32>,
     path_parts: Vec<String>,
     entries: Vec<PeSliceEntry>,
-    used_paths: &'a mut BTreeSet<String>,
+    used_paths: &'a mut UsedPaths,
 }
 
 pub(crate) fn parse_resource_tree<R: Read + Seek>(
@@ -36,7 +35,7 @@ pub(crate) fn parse_resource_tree<R: Read + Seek>(
     rsrc_size: u32,
     file_len: u64,
     modified_unix_secs: Option<i64>,
-    used_paths: &mut BTreeSet<String>,
+    used_paths: &mut UsedPaths,
 ) -> Result<Vec<PeSliceEntry>> {
     if rsrc_rva == 0 || rsrc_size == 0 {
         return Ok(Vec::new());

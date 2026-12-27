@@ -742,3 +742,87 @@ fn probe_reader_distinguishes_raw_tar_inner_tar_streams_and_single_streams() {
         assert_eq!(cur.position(), 0, "cursor not rewound for {label}");
     }
 }
+
+/// PE32 whose `.rsrc/<250 chars>/<250 chars>` directory holds `count` entries with one language id.
+fn build_pe_with_duplicate_resources(count: u16) -> Vec<u8> {
+    const HIGH: u32 = 0x8000_0000;
+    const RSRC_RVA: u32 = 0x2000;
+    let mut img = build_synthetic_pe(&SyntheticPeOptions {
+        pe32_plus: false,
+        timestamp: 0,
+        text_bytes: b"code",
+        manifest_xml: None,
+        named_rcdata: None,
+        certificate: None,
+        overlay: None,
+    });
+
+    let mut rsrc = Vec::new();
+    let mut slots = Vec::new();
+    for _ in 0..2 {
+        let dir = write_rsrc_dir(&mut rsrc, 1, 0);
+        if let Some(&parent) = slots.last() {
+            let link = to_u32(dir) | HIGH;
+            let parent: usize = parent;
+            rsrc[parent + 4..parent + 8].copy_from_slice(&link.to_le_bytes());
+        }
+        slots.push(rsrc.len());
+        rsrc.extend_from_slice(&[0u8; 8]);
+    }
+    let lang_dir = write_rsrc_dir(&mut rsrc, 0, count);
+    let last = slots[1];
+    rsrc[last + 4..last + 8].copy_from_slice(&(to_u32(lang_dir) | HIGH).to_le_bytes());
+
+    let data_entry = to_u32(rsrc.len() + usize::from(count) * 8);
+    for _ in 0..count {
+        rsrc.extend_from_slice(&1033u32.to_le_bytes());
+        rsrc.extend_from_slice(&data_entry.to_le_bytes());
+    }
+    for field in [RSRC_RVA + data_entry + 16, 4, 0, 0] {
+        rsrc.extend_from_slice(&field.to_le_bytes());
+    }
+    rsrc.extend_from_slice(b"data");
+
+    let name = to_u32(rsrc.len()) | HIGH;
+    rsrc.extend_from_slice(&250u16.to_le_bytes());
+    rsrc.extend_from_slice(&[b'a', 0].repeat(250));
+    for slot in slots {
+        rsrc[slot..slot + 4].copy_from_slice(&name.to_le_bytes());
+    }
+
+    while !img.len().is_multiple_of(0x200) {
+        img.push(0);
+    }
+    let (raw_off, raw_len) = (to_u32(img.len()), to_u32(rsrc.len()));
+    write_section_hdr(
+        &mut img[0x1A0..0x1C8],
+        *b".rsrc\0\0\0",
+        raw_len,
+        RSRC_RVA,
+        raw_len,
+        raw_off,
+    );
+    img[0x86..0x88].copy_from_slice(&2u16.to_le_bytes());
+    img[0x108..0x10C].copy_from_slice(&RSRC_RVA.to_le_bytes());
+    img[0x10C..0x110].copy_from_slice(&raw_len.to_le_bytes());
+    img.extend_from_slice(&rsrc);
+    img
+}
+
+#[test]
+fn pe_list_names_thousands_of_duplicate_resources_quickly_and_uniquely() {
+    let image = build_pe_with_duplicate_resources(4000);
+
+    let started = std::time::Instant::now();
+    let entries = pe::list_reader(Cursor::new(image)).unwrap();
+    let elapsed = started.elapsed();
+
+    let names: std::collections::BTreeSet<&str> =
+        entries.iter().map(|entry| entry.path.as_str()).collect();
+    assert_eq!(names.len(), entries.len());
+    let base = format!(".rsrc/{0}/{0}/1033", "a".repeat(250));
+    for suffix in ["", "_1", "_2", "_3999"] {
+        assert!(names.contains(format!("{base}{suffix}").as_str()));
+    }
+    assert!(elapsed < std::time::Duration::from_secs(5), "{elapsed:?}");
+}
