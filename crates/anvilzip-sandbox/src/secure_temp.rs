@@ -9,7 +9,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anvilzip_types::{AnvilZipError, Result, SafeRelativePath};
 use tracing::warn;
 
+mod sweep;
 mod wipe;
+pub use self::sweep::spawn_stale_temp_sweep;
 pub use self::wipe::zeroize_and_remove_file;
 use self::wipe::{create_private_dir, create_private_file, is_reparse_point, zeroize_dir_files};
 
