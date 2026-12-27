@@ -15,6 +15,7 @@ mod mutate;
 mod pack;
 mod security;
 mod settings;
+mod shell_coalesce;
 mod system_icons;
 mod theme;
 mod ui;
@@ -92,6 +93,20 @@ fn main() -> ExitCode {
         }
     };
 
+    let from_args_file = args.get(1).is_some_and(|arg| arg == "--args-file");
+    let launch_action = if from_args_file {
+        launch_action
+    } else {
+        match shell_coalesce::coalesce_launch_action(launch_action) {
+            shell_coalesce::CoalesceOutcome::Proceed(action) => action,
+            shell_coalesce::CoalesceOutcome::DelegatedToLeader => return ExitCode::SUCCESS,
+        }
+    };
+
+    run_gui(launch_action)
+}
+
+fn run_gui(launch_action: launch::GuiLaunchAction) -> ExitCode {
     #[cfg(windows)]
     let wgpu_options = {
         let mut cfg = eframe::egui_wgpu::WgpuConfiguration::default();
