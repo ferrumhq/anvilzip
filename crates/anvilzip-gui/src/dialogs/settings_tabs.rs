@@ -140,6 +140,7 @@ pub(super) fn render_archiving_tab(ui: &mut Ui, theme: &Theme, settings: &mut Gu
             (DefaultArchiveFormat::Zip, ".zip"),
             (DefaultArchiveFormat::SevenZ, ".7z"),
             (DefaultArchiveFormat::TarZst, ".tar.zst"),
+            (DefaultArchiveFormat::Tar, ".tar"),
         ],
     );
     ui.add_space(8.0);

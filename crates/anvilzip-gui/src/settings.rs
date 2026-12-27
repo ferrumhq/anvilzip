@@ -36,6 +36,7 @@ pub enum DefaultArchiveFormat {
     Zip,
     SevenZ,
     TarZst,
+    Tar,
 }
 
 impl DefaultArchiveFormat {
@@ -45,6 +46,7 @@ impl DefaultArchiveFormat {
             Self::Zip => ArchiveFormat::Zip,
             Self::SevenZ => ArchiveFormat::SevenZ,
             Self::TarZst => ArchiveFormat::TarZst,
+            Self::Tar => ArchiveFormat::Tar,
         }
     }
 }
@@ -274,6 +276,13 @@ mod tests {
         assert_eq!(loaded.theme_mode, ThemeMode::Dark);
         assert!(loaded.compact_rows);
         assert_eq!(loaded.extract_history, Vec::<String>::new());
+
+        let tar_json = serde_json::to_string(&DefaultArchiveFormat::Tar).expect("serialize tar");
+        assert_eq!(tar_json, "\"tar\"");
+        let parsed_tar: DefaultArchiveFormat =
+            serde_json::from_str(&tar_json).expect("deserialize tar");
+        assert_eq!(parsed_tar, DefaultArchiveFormat::Tar);
+        assert_eq!(parsed_tar.to_archive_format(), ArchiveFormat::Tar);
     }
 
     #[test]

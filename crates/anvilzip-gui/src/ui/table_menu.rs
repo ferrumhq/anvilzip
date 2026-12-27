@@ -25,6 +25,7 @@ pub enum RowContextCommand {
     AddArchive,
     ExtractDialog,
     ExtractHere,
+    ExtractToSubdir,
     TestArchive,
     Rename,
     Delete,
@@ -63,8 +64,6 @@ pub(super) fn render_row_context_menu(
         && (matches!(item.kind, RowKind::Folder | RowKind::File)
             || (!in_archive && matches!(item.kind, RowKind::Archive(_))));
     let can_view = !multi && matches!(item.kind, RowKind::File);
-    let is_archive_item = matches!(item.kind, RowKind::Archive(_));
-    let can_archive_ops = in_archive || (!multi && is_archive_item);
 
     if can_open && menu_row(ui, theme, "Open", "Enter", true) {
         chosen = Some(RowContextCommand::Open);
@@ -94,22 +93,8 @@ pub(super) fn render_row_context_menu(
     }
 
     ui.separator();
-    if !in_archive && menu_row(ui, theme, "Add to archive...", "Alt+A", !view.busy) {
-        chosen = Some(RowContextCommand::AddArchive);
-    }
-    if can_mutate && menu_row(ui, theme, "Add files...", "Alt+A", !view.busy) {
-        chosen = Some(RowContextCommand::AddArchive);
-    }
-    if can_archive_ops {
-        if menu_row(ui, theme, "Extract here", "Alt+W", !view.busy) {
-            chosen = Some(RowContextCommand::ExtractHere);
-        }
-        if menu_row(ui, theme, "Extract to...", "Alt+E", !view.busy) {
-            chosen = Some(RowContextCommand::ExtractDialog);
-        }
-        if menu_row(ui, theme, "Test archive", "Alt+T", !view.busy) {
-            chosen = Some(RowContextCommand::TestArchive);
-        }
+    if let Some(cmd) = render_archive_context_section(ui, theme, item, view, multi) {
+        chosen = Some(cmd);
     }
 
     if !in_archive || can_mutate {
@@ -144,6 +129,51 @@ pub(super) fn render_row_context_menu(
         });
         ui.close();
     }
+}
+
+fn render_archive_context_section(
+    ui: &mut Ui,
+    theme: &Theme,
+    item: &BrowserRow,
+    view: &TableView<'_>,
+    multi: bool,
+) -> Option<RowContextCommand> {
+    let in_archive = view.flags.in_archive;
+    let can_mutate = in_archive && view.flags.can_mutate_archive;
+    let is_archive_item = matches!(item.kind, RowKind::Archive(_));
+    let can_archive_ops = in_archive || (!multi && is_archive_item);
+    let mut selected_rows = view
+        .rows
+        .iter()
+        .filter(|r| view.selected.contains(&r.key))
+        .peekable();
+    let all_selected_archives = !in_archive
+        && multi
+        && selected_rows.peek().is_some()
+        && selected_rows.all(|r| matches!(r.kind, RowKind::Archive(_)));
+
+    let mut chosen = None;
+    if !in_archive && menu_row(ui, theme, "Add to archive...", "Alt+A", !view.busy) {
+        chosen = Some(RowContextCommand::AddArchive);
+    }
+    if can_mutate && menu_row(ui, theme, "Add files...", "Alt+A", !view.busy) {
+        chosen = Some(RowContextCommand::AddArchive);
+    }
+    if can_archive_ops || all_selected_archives {
+        if menu_row(ui, theme, "Extract here", "Alt+W", !view.busy) {
+            chosen = Some(RowContextCommand::ExtractHere);
+        }
+        if menu_row(ui, theme, "Extract to subfolder", "", !view.busy) {
+            chosen = Some(RowContextCommand::ExtractToSubdir);
+        }
+        if can_archive_ops && menu_row(ui, theme, "Extract to...", "Alt+E", !view.busy) {
+            chosen = Some(RowContextCommand::ExtractDialog);
+        }
+        if menu_row(ui, theme, "Test archive", "Alt+T", !view.busy) {
+            chosen = Some(RowContextCommand::TestArchive);
+        }
+    }
+    chosen
 }
 
 fn render_computer_row_context_menu(

@@ -188,8 +188,11 @@ impl AnvilZipApp {
                     self.open_archive_picker(ctx);
                 }
             }
-            ToolbarAction::ExtractDialog => self.open_extract_dialog(),
+            ToolbarAction::ExtractDialog => self.open_extract_dialog(ctx),
             ToolbarAction::ExtractHere => self.start_extract_here(ctx),
+            ToolbarAction::ExtractToSubdir => self.start_extract_to_subdir(ctx),
+            ToolbarAction::TestArchive => self.start_test_archive(ctx),
+            ToolbarAction::DeleteSelected => self.request_delete_selected(false, ctx),
             ToolbarAction::ViewFile => self.start_view_selected(ctx),
             ToolbarAction::OpenInfo => self.open_info_dialog(ctx),
             ToolbarAction::FocusFind => self.focus_search = true,
@@ -287,8 +290,9 @@ impl AnvilZipApp {
             RowContextCommand::CopyPaths => self.copy_selected_paths(),
             RowContextCommand::PasteFiles => self.paste_clipboard_files(ctx),
             RowContextCommand::AddArchive => self.open_add_dialog(ctx),
-            RowContextCommand::ExtractDialog => self.open_extract_dialog(),
+            RowContextCommand::ExtractDialog => self.open_extract_dialog(ctx),
             RowContextCommand::ExtractHere => self.start_extract_here(ctx),
+            RowContextCommand::ExtractToSubdir => self.start_extract_to_subdir(ctx),
             RowContextCommand::TestArchive => self.start_test_archive(ctx),
             RowContextCommand::Rename => self.start_inline_rename(),
             RowContextCommand::Delete => self.request_delete_selected(false, ctx),
@@ -305,6 +309,11 @@ impl AnvilZipApp {
         let is_computer = self.location.is_computer();
         let can_add = !busy && !is_computer && (!in_archive || self.can_mutate_open_archive());
         let can_extract = !busy && self.can_extract_current();
+        let can_test = !busy && self.can_test_current();
+        let can_delete = !busy
+            && !is_computer
+            && !self.selected.is_empty()
+            && (!in_archive || self.can_mutate_open_archive());
         let can_view = self.can_view_selected();
         let accent = if busy {
             None
@@ -320,6 +329,8 @@ impl AnvilZipApp {
             commands: CommandCaps {
                 can_add,
                 can_extract,
+                can_test,
+                can_delete,
             },
             accent,
         };
