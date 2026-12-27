@@ -22,7 +22,7 @@ pub use ipc::{
     ExtractSummary, ExtractionPolicyDto, SandboxSelfTestReport, SandboxStatus, WorkerErrorKind,
     WorkerRequest, WorkerResponse,
 };
-pub use secure_temp::{SecureTempDir, SecureTempFile, ViewerWatchOptions};
+pub use secure_temp::{SecureTempDir, SecureTempFile, ViewerWatchOptions, spawn_stale_temp_sweep};
 pub use volumes::{SystemVolume, VolumeKind, list_system_volumes};
 pub use worker::run_worker_stdio;
 

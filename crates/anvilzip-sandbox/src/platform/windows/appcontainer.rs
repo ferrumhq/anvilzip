@@ -25,6 +25,7 @@ use super::{OwnedHandle, to_wide_null};
 
 mod sweep;
 pub(crate) use self::sweep::sweep_orphaned_profiles;
+pub(crate) use sweep::is_process_dead;
 
 pub(super) const APPCONTAINER_PREFIX: &str = "FerrumHQ.AnvilZip.S";
 const APPCONTAINER_DISPLAY: &str = "AnvilZip Sandbox Worker";

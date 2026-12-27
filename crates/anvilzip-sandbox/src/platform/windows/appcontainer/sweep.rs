@@ -219,7 +219,7 @@ fn parse_ephemeral_moniker_pid(moniker: &str) -> Option<u32> {
     Some(pid)
 }
 
-fn is_process_dead(pid: u32) -> bool {
+pub(crate) fn is_process_dead(pid: u32) -> bool {
     if pid == std::process::id() {
         return false;
     }
