@@ -955,28 +955,18 @@ impl AnvilZipApp {
     }
 
     fn is_self_drop(&self, dropped: &[PathBuf]) -> bool {
-        if let Some(staging) = &self.drag_out_staging {
-            let root = normalize_compare_path(staging.path());
-            if dropped
-                .iter()
-                .any(|path| normalize_compare_path(path).starts_with(&root))
-            {
-                return true;
-            }
-        }
-        if let Some((recent_paths, timestamp)) = &self.last_outbound_drag
-            && timestamp.elapsed() <= SELF_DROP_SUPPRESS_WINDOW
-            && !recent_paths.is_empty()
-            && dropped.iter().all(|path| {
-                let norm = normalize_compare_path(path);
-                recent_paths
-                    .iter()
-                    .any(|recent| normalize_compare_path(recent) == norm)
+        self.last_outbound_drag
+            .as_ref()
+            .is_some_and(|(recent_paths, timestamp)| {
+                timestamp.elapsed() <= SELF_DROP_SUPPRESS_WINDOW
+                    && !recent_paths.is_empty()
+                    && dropped.iter().all(|path| {
+                        let norm = normalize_compare_path(path);
+                        recent_paths
+                            .iter()
+                            .any(|recent| normalize_compare_path(recent) == norm)
+                    })
             })
-        {
-            return true;
-        }
-        false
     }
 }
 
@@ -1093,7 +1083,12 @@ impl AnvilZipApp {
 
         let outcome = start_os_file_drag(lazy_source, DragOutEffects::CopyOnly);
         if let Some(staging_dir) = staging_slot.borrow_mut().take() {
-            self.drag_out_staging = Some(staging_dir);
+            // Zeroizing large files takes long enough to freeze the UI. If the spawn fails,
+            // the dropped closure wipes the directory on this thread instead.
+            let wipe = std::thread::Builder::new().name("anvilzip-drag-wipe".to_owned());
+            if let Err(err) = wipe.spawn(move || drop(staging_dir)) {
+                warn!(error = %err, "failed to spawn drag-out wipe thread");
+            }
             let staged = std::mem::take(&mut *paths_slot.borrow_mut());
             if !staged.is_empty() {
                 self.last_outbound_drag = Some((staged, Instant::now()));
