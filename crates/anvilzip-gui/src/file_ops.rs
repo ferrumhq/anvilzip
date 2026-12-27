@@ -249,17 +249,20 @@ fn is_unfollowed_link(meta: &fs::Metadata) -> bool {
 
 fn copy_then_remove(src: &Path, target: &Path, is_dir: bool) -> Result<(), String> {
     if is_dir {
-        if let Err(err) = copy_dir_recursive(src, target) {
-            if let Err(clean_err) = fs::remove_dir_all(target)
-                && clean_err.kind() != io::ErrorKind::NotFound
-            {
-                warn!(
-                    path = %target.display(),
-                    error = %clean_err,
-                    "failed to remove partial target directory after cross-device copy error"
-                );
+        match copy_dir_recursive(src, target) {
+            Ok(None) => {}
+            Ok(Some(skipped)) => {
+                remove_partial_copy(target);
+                return Err(format!(
+                    "Cannot move folder `{}`: `{}` is a link or special file that cannot be copied to another drive.",
+                    src.display(),
+                    skipped.display()
+                ));
             }
-            return Err(format!("Failed to copy folder `{}`: {err}", src.display()));
+            Err(err) => {
+                remove_partial_copy(target);
+                return Err(format!("Failed to copy folder `{}`: {err}", src.display()));
+            }
         }
         fs::remove_dir_all(src).map_err(|err| {
             format!(
@@ -276,6 +279,18 @@ fn copy_then_remove(src: &Path, target: &Path, is_dir: bool) -> Result<(), Strin
                 src.display()
             )
         })
+    }
+}
+
+fn remove_partial_copy(target: &Path) {
+    if let Err(err) = fs::remove_dir_all(target)
+        && err.kind() != io::ErrorKind::NotFound
+    {
+        warn!(
+            path = %target.display(),
+            error = %err,
+            "failed to remove partial target directory after cross-device copy error"
+        );
     }
 }
 
@@ -418,23 +433,26 @@ fn unique_destination_path(dest_dir: &Path, name: &str) -> PathBuf {
     candidate
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
+/// Returns the first entry left out because it is a link or not a regular file.
+fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<Option<PathBuf>> {
     fs::create_dir_all(dst)?;
+    let mut skipped = None;
     for entry_res in fs::read_dir(src)? {
         let entry = entry_res?;
         let path = entry.path();
         let meta = fs::symlink_metadata(&path)?;
-        if is_unfollowed_link(&meta) {
-            continue;
-        }
         let target = dst.join(entry.file_name());
-        if meta.is_dir() {
-            copy_dir_recursive(&path, &target)?;
-        } else if meta.is_file() {
+        if !is_unfollowed_link(&meta) && meta.is_dir() {
+            let nested = copy_dir_recursive(&path, &target)?;
+            skipped = skipped.or(nested);
+        } else if !is_unfollowed_link(&meta) && meta.is_file() {
             fs::copy(&path, target)?;
+        } else {
+            warn!(path = %path.display(), "skipped a link or special file while copying");
+            skipped.get_or_insert(path);
         }
     }
-    Ok(())
+    Ok(skipped)
 }
 
 #[cfg(test)]

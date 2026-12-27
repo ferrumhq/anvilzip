@@ -185,3 +185,39 @@ fn suggest_quick_zip_destination_handles_single_file_dir_and_multi_inputs() {
 
     assert!(suggest_quick_zip_destination(&[]).is_err());
 }
+
+fn make_dir_link(link: &Path, target: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).expect("symlink");
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .status()
+            .expect("run mklink");
+        assert!(status.success(), "mklink /J failed");
+    }
+}
+
+#[test]
+fn cross_volume_move_keeps_source_when_an_entry_cannot_be_copied() {
+    let tmp = TempDir::new().expect("temp dir");
+    let outside = create_local_folder(tmp.path(), "Outside").expect("outside");
+    fs::write(outside.join("shared.txt"), b"shared").expect("write shared");
+    let source = create_local_folder(tmp.path(), "Source").expect("source");
+    fs::write(source.join("keep.txt"), b"keep").expect("write keep");
+    let nested = create_local_folder(&source, "Nested").expect("nested");
+    let link = nested.join("link");
+    make_dir_link(&link, &outside);
+    let target = tmp.path().join("Moved");
+
+    let err = copy_then_remove(&source, &target, true).expect_err("link must block the move");
+
+    assert!(err.contains(&link.display().to_string()), "{err}");
+    assert_eq!(fs::read(source.join("keep.txt")).expect("keep"), b"keep");
+    assert!(fs::symlink_metadata(&link).is_ok());
+    assert!(outside.join("shared.txt").is_file());
+    assert!(fs::symlink_metadata(&target).is_err());
+}
