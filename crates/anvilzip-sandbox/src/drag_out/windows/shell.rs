@@ -20,8 +20,8 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::Win32::System::Ole::DROPEFFECT;
 use windows_sys::Win32::UI::Shell::{
-    CLSID_DragDropHelper, DSH_ALLOWDROPDESCRIPTIONTEXT, SHCreateDataObject, SHDRAGIMAGE,
-    SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW,
+    CLSID_DragDropHelper, DROPIMAGETYPE, DSH_ALLOWDROPDESCRIPTIONTEXT, SHCreateDataObject,
+    SHDRAGIMAGE, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DI_NORMAL, DestroyIcon, DrawIconEx, GetSystemMetrics, HICON, SM_CXICON, SM_CYICON,
@@ -34,6 +34,25 @@ const IID_IDATAOBJECT: GUID = GUID::from_u128(0x0000_010E_0000_0000_C000_0000_00
 const IID_IDRAGSOURCEHELPER2: GUID = GUID::from_u128(0x83E0_7D0D_0C5F_4163_BF1A_60B2_7405_1E40);
 const IID_IDROPTARGETHELPER: GUID = GUID::from_u128(0x4657_278B_411B_11D2_839A_00C0_4FD9_18D0);
 const CLR_NONE: u32 = u32::MAX;
+/// Capacity of each `DROPDESCRIPTION` string, including the terminating NUL.
+const DESCRIPTION_UNITS: usize = 260;
+
+/// Bytes of a `DROPDESCRIPTION`: the image next to the drag text, the text and its `%1` insert.
+pub(super) fn drop_description(image: DROPIMAGETYPE, message: &str, insert: &str) -> Vec<u8> {
+    let mut bytes = image.to_le_bytes().to_vec();
+    for text in [message, insert] {
+        let mut units = Vec::with_capacity(DESCRIPTION_UNITS);
+        for ch in text.chars() {
+            if units.len() + ch.len_utf16() >= DESCRIPTION_UNITS {
+                break;
+            }
+            units.extend_from_slice(ch.encode_utf16(&mut [0; 2]));
+        }
+        units.resize(DESCRIPTION_UNITS, 0);
+        bytes.extend(units.into_iter().flat_map(u16::to_le_bytes));
+    }
+    bytes
+}
 
 /// Prefix of the `IDataObject` vtable up to `SetData`, the only method called from here.
 #[repr(C)]
@@ -367,6 +386,7 @@ mod tests {
 
     use windows_sys::Win32::System::Memory::GlobalSize;
     use windows_sys::Win32::System::Ole::{CF_HDROP, ReleaseStgMedium};
+    use windows_sys::Win32::UI::Shell::{DROPDESCRIPTION, DROPIMAGE_MOVE};
 
     use super::super::OleGuard;
     use super::*;
@@ -408,5 +428,25 @@ mod tests {
         data.set_bytes(CF_HDROP, &payload).unwrap();
 
         assert_eq!(read_back(&data, CF_HDROP, payload.len()), payload);
+    }
+
+    #[test]
+    fn drop_description_fills_the_struct_and_truncates_between_characters() {
+        let name = format!("{}\u{1F600}tail", "a".repeat(258));
+
+        let bytes = drop_description(DROPIMAGE_MOVE, "Move to %1", &name);
+
+        assert_eq!(bytes.len(), size_of::<DROPDESCRIPTION>());
+        let units: Vec<u16> = bytes[4..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| u16::from_le_bytes(pair))
+            .collect();
+        let (message, insert) = units.split_at(DESCRIPTION_UNITS);
+        assert_eq!(String::from_utf16_lossy(&message[..10]), "Move to %1");
+        assert_eq!(message[10], 0);
+        assert_eq!(String::from_utf16(&insert[..258]).unwrap(), "a".repeat(258));
+        assert_eq!(&insert[258..], &[0, 0]);
     }
 }
