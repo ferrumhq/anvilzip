@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Instant, UNIX_EPOCH};
 
-use anvilzip_sandbox::{SecureTempDir, SystemVolume, list_system_volumes};
+use anvilzip_sandbox::{SecureTempDir, SystemVolume, list_system_volumes, spawn_stale_temp_sweep};
 use anvilzip_types::ArchiveFormat;
 use egui::Context;
 use zeroize::Zeroizing;
@@ -118,7 +118,6 @@ pub struct AnvilZipApp {
     active_job: Option<ActiveJob>,
     batch_queue: Option<BatchJobQueue>,
     clipboard_staging: Option<SecureTempDir>,
-    drag_out_staging: Option<SecureTempDir>,
     last_outbound_drag: Option<(Vec<PathBuf>, Instant)>,
     toast: Option<Toast>,
     settings_dialog: SettingsDialogState,
@@ -130,6 +129,7 @@ impl AnvilZipApp {
     #[must_use]
     pub fn new(cc: &eframe::CreationContext<'_>, launch: GuiLaunchAction) -> Self {
         crate::fs_model::init_local_utc_offset();
+        spawn_stale_temp_sweep();
         egui_extras::install_image_loaders(&cc.egui_ctx);
         crate::fonts::install_system_fonts(&cc.egui_ctx);
         let settings = GuiSettings::load();
@@ -188,7 +188,6 @@ impl AnvilZipApp {
             active_job: None,
             batch_queue: None,
             clipboard_staging: None,
-            drag_out_staging: None,
             last_outbound_drag: None,
             toast: None,
             settings_dialog: SettingsDialogState::default(),
