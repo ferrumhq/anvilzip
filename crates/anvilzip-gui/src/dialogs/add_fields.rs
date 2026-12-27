@@ -1,254 +1,348 @@
 use std::path::{Path, PathBuf};
 
 use anvilzip_types::ArchiveFormat;
-use egui::{
-    Button, CollapsingHeader, CornerRadius, DragValue, RichText, Slider, Stroke, TextEdit, Ui, Vec2,
-};
+use egui::{Button, ComboBox, CornerRadius, Frame, Margin, RichText, Stroke, TextEdit, Ui, Vec2};
 
 use super::add::{AddDialogState, CompressionPreset};
 use crate::icons::Icon;
-use crate::pack::{MAX_7Z_SOLID_BLOCK_MIB, SevenZMode, ZipMode, max_pack_threads};
+use crate::pack::{MAX_7Z_SOLID_BLOCK_MIB, ZipMode};
 use crate::theme::Theme;
 
-pub(super) fn render_format_options(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState) {
-    match state.format {
-        ArchiveFormat::Zip => render_zip_options(ui, theme, state),
-        ArchiveFormat::SevenZ => render_seven_z_options(ui, theme, state),
-        ArchiveFormat::TarZst => {
-            render_preset_row(ui, theme, state);
-            ui.add_space(6.0);
-            state.compression_level = state.compression_level.clamp(1, 22);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Zstd level").color(theme.text_2));
-                ui.add(Slider::new(&mut state.compression_level, 1..=22));
+const SOLID_BLOCK_CHOICES_MIB: &[u64] = &[16, 32, 64, 128, 256];
+
+pub(super) fn render_two_columns(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState) {
+    const COL_GAP: f32 = 16.0;
+    let total_w = ui.available_width();
+    let left_w = ((total_w - COL_GAP) * 0.49).clamp(180.0, 270.0);
+    let right_w = (total_w - COL_GAP - left_w).max(180.0);
+
+    ui.horizontal_top(|ui| {
+        ui.vertical(|ui| {
+            ui.set_width(left_w);
+            render_left_column(ui, theme, state, left_w);
+        });
+        ui.add_space(COL_GAP);
+        ui.vertical(|ui| {
+            ui.set_width(right_w);
+            render_right_column(ui, theme, state, right_w);
+        });
+    });
+}
+
+fn render_left_column(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState, col_w: f32) {
+    ui.label(RichText::new("Archive format").color(theme.text_2));
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        for (fmt, label) in [
+            (ArchiveFormat::Zip, "ZIP"),
+            (ArchiveFormat::SevenZ, "7Z"),
+            (ArchiveFormat::TarZst, "TAR.ZST"),
+            (ArchiveFormat::Tar, "TAR"),
+        ] {
+            if choice_button(ui, theme, label, state.format == fmt) {
+                state.set_format(fmt);
+            }
+        }
+    });
+
+    ui.add_space(10.0);
+    ui.label(RichText::new("Compression level").color(theme.text_2));
+    ui.add_space(4.0);
+    let level_enabled = state.format != ArchiveFormat::Tar;
+    let level_resp = ui.add_enabled_ui(level_enabled, |ui| {
+        ComboBox::from_id_salt("add_compression_level")
+            .width(col_w)
+            .selected_text(state.preset.label())
+            .show_ui(ui, |ui| {
+                let choices: &[CompressionPreset] = match state.format {
+                    ArchiveFormat::Tar => &[CompressionPreset::Store],
+                    ArchiveFormat::TarZst => &[
+                        CompressionPreset::Fast,
+                        CompressionPreset::Normal,
+                        CompressionPreset::Maximum,
+                    ],
+                    _ => &[
+                        CompressionPreset::Store,
+                        CompressionPreset::Fast,
+                        CompressionPreset::Normal,
+                        CompressionPreset::Maximum,
+                    ],
+                };
+                for &preset in choices {
+                    if ui
+                        .selectable_label(state.preset == preset, preset.label())
+                        .clicked()
+                    {
+                        state.set_preset(preset);
+                    }
+                }
             });
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new("Single-pass seekable .tar.zst (4 MiB frames).")
+    });
+    if !level_enabled {
+        level_resp
+            .response
+            .on_disabled_hover_text("Tar containers are uncompressed");
+    }
+
+    ui.add_space(10.0);
+    render_secondary_format_control(ui, theme, state, col_w);
+}
+
+fn render_secondary_format_control(
+    ui: &mut Ui,
+    theme: &Theme,
+    state: &mut AddDialogState,
+    col_w: f32,
+) {
+    match state.format {
+        ArchiveFormat::Zip => render_zip_codec_control(ui, theme, state, col_w),
+        ArchiveFormat::SevenZ => render_seven_z_solid_control(ui, theme, state, col_w),
+        ArchiveFormat::TarZst => {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Single-pass seekable .tar.zst (4 MiB frames). Use .tar for uncompressed archives.",
+                    )
                     .size(12.0)
                     .color(theme.text_2),
+                )
+                .wrap(),
             );
         }
         ArchiveFormat::Tar => {
-            render_preset_row(ui, theme, state);
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new("Uncompressed POSIX/GNU tar container.")
-                    .size(12.0)
-                    .color(theme.text_2),
+            ui.add(
+                egui::Label::new(
+                    RichText::new("Uncompressed POSIX/GNU tar container.")
+                        .size(12.0)
+                        .color(theme.text_2),
+                )
+                .wrap(),
             );
         }
         _ => {}
     }
 }
 
-fn render_preset_row(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState) {
-    let active = state.active_preset();
-    ui.label(RichText::new("Compression preset").color(theme.text_2));
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        for (preset, label) in [
-            (CompressionPreset::Store, "Store"),
-            (CompressionPreset::Fast, "Fast"),
-            (CompressionPreset::Normal, "Normal"),
-            (CompressionPreset::Ultra, "Ultra"),
-        ] {
-            let disabled_tip = match (state.format, preset) {
-                (ArchiveFormat::TarZst, CompressionPreset::Store) => {
-                    Some("Use .tar for uncompressed archives")
-                }
-                (ArchiveFormat::Tar, p) if p != CompressionPreset::Store => {
-                    Some("Tar containers are uncompressed")
-                }
-                _ => None,
-            };
-            let enabled = disabled_tip.is_none();
-            let selected = active == Some(preset);
-            let fill = if selected {
-                theme.selected
-            } else {
-                theme.control
-            };
-            let stroke = if selected {
-                Stroke::new(1.0, theme.accent)
-            } else {
-                Stroke::new(1.0, theme.line)
-            };
-            let fg = if enabled { theme.text } else { theme.text_off };
-            let btn = Button::new(RichText::new(label).color(fg))
-                .fill(fill)
-                .stroke(stroke)
-                .corner_radius(CornerRadius::same(4));
-            let resp = ui.add_enabled(enabled, btn);
-            if let Some(tip) = disabled_tip {
-                resp.on_disabled_hover_text(tip);
-            } else if resp.clicked() {
-                state.apply_preset(preset);
-            }
-        }
-    });
-}
-
-fn render_zip_options(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState) {
+fn render_zip_codec_control(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState, col_w: f32) {
     ui.label(RichText::new("Compression method").color(theme.text_2));
     ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        for (mode, label) in [
-            (ZipMode::Deflate, "Deflate"),
-            (ZipMode::Store, "Store"),
-            (ZipMode::Zstd, "Zstd (method 93)"),
-        ] {
-            if choice_button(ui, theme, label, state.zip_mode == mode) {
-                state.set_zip_mode(mode);
-            }
-        }
-    });
-    ui.add_space(6.0);
-    render_preset_row(ui, theme, state);
-    ui.add_space(6.0);
-    match state.zip_mode {
-        ZipMode::Deflate => {
-            state.compression_level = state.compression_level.clamp(1, 9);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Level").color(theme.text_2));
-                ui.add(Slider::new(&mut state.compression_level, 1..=9));
+    let enabled = state.preset != CompressionPreset::Store;
+    let selected_label = zip_codec_label(state.zip_codec);
+    ui.add_enabled_ui(enabled, |ui| {
+        ComboBox::from_id_salt("add_zip_codec")
+            .width(col_w)
+            .selected_text(selected_label)
+            .show_ui(ui, |ui| {
+                for codec in [ZipMode::Deflate, ZipMode::Zstd] {
+                    if ui
+                        .selectable_label(state.zip_codec == codec, zip_codec_label(codec))
+                        .clicked()
+                    {
+                        state.set_zip_codec(codec);
+                    }
+                }
             });
-        }
-        ZipMode::Store => {
-            ui.label(
-                RichText::new("Uncompressed (fastest, 100% compatible with Windows Explorer).")
+    });
+    if !enabled {
+        ui.add_space(4.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new("Uncompressed (Windows Explorer compatible).")
                     .size(12.0)
                     .color(theme.text_2),
-            );
-        }
-        ZipMode::Zstd => {
-            state.compression_level = state.compression_level.clamp(1, 22);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Level").color(theme.text_2));
-                ui.add(Slider::new(&mut state.compression_level, 1..=22));
-            });
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.add(Icon::Warning.image(14.0, theme.danger));
-                ui.label(
+            )
+            .wrap(),
+        );
+    } else if state.zip_codec == ZipMode::Zstd {
+        ui.add_space(6.0);
+        ui.horizontal_top(|ui| {
+            ui.add(Icon::Warning.image(14.0, theme.danger));
+            ui.add(
+                egui::Label::new(
                     RichText::new(
                         "ZIP Zstandard (method 93) is not supported by Windows 11 Explorer (zipfldr.dll).",
                     )
                     .size(12.0)
                     .color(theme.danger),
-                );
-            });
-        }
+                )
+                .wrap(),
+            );
+        });
     }
 }
 
-fn render_seven_z_options(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState) {
-    ui.label(RichText::new("Compression method").color(theme.text_2));
+fn render_seven_z_solid_control(
+    ui: &mut Ui,
+    theme: &Theme,
+    state: &mut AddDialogState,
+    col_w: f32,
+) {
+    ui.label(RichText::new("Solid block size").color(theme.text_2));
     ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        for (mode, label) in [(SevenZMode::Lzma2, "LZMA2"), (SevenZMode::Store, "Store")] {
-            if choice_button(ui, theme, label, state.seven_z_mode == mode) {
-                state.seven_z_mode = mode;
-                state.error = None;
-            }
-        }
+    let enabled = state.preset != CompressionPreset::Store;
+    let current_label = format!("{} MiB", state.solid_block_mib);
+    ui.add_enabled_ui(enabled, |ui| {
+        ComboBox::from_id_salt("add_7z_solid_block")
+            .width(col_w)
+            .selected_text(current_label)
+            .show_ui(ui, |ui| {
+                for &mib in SOLID_BLOCK_CHOICES_MIB {
+                    if mib > MAX_7Z_SOLID_BLOCK_MIB {
+                        continue;
+                    }
+                    if ui
+                        .selectable_label(state.solid_block_mib == mib, format!("{mib} MiB"))
+                        .clicked()
+                    {
+                        state.solid_block_mib = mib;
+                        state.error = None;
+                    }
+                }
+            });
     });
-    ui.add_space(6.0);
-    render_preset_row(ui, theme, state);
-    ui.add_space(6.0);
-    match state.seven_z_mode {
-        SevenZMode::Lzma2 => {
-            state.compression_level = state.compression_level.clamp(0, 9);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Level").color(theme.text_2));
-                ui.add(Slider::new(&mut state.compression_level, 0..=9));
-            });
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Solid block size").color(theme.text_2));
-                ui.add(
-                    DragValue::new(&mut state.solid_block_mib)
-                        .range(1..=MAX_7Z_SOLID_BLOCK_MIB)
-                        .suffix(" MiB"),
-                );
-            });
-        }
-        SevenZMode::Store => {
-            ui.label(
+    if !enabled {
+        ui.add_space(4.0);
+        ui.add(
+            egui::Label::new(
                 RichText::new("Uncompressed copy mode.")
                     .size(12.0)
                     .color(theme.text_2),
-            );
-        }
+            )
+            .wrap(),
+        );
     }
 }
 
-pub(super) fn render_password_section(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState) {
-    if state.format != ArchiveFormat::SevenZ {
-        ui.label(
-            RichText::new("Password encryption is available for .7z archives (AES-256).")
-                .size(12.0)
-                .color(theme.text_2),
-        );
-        return;
+const fn zip_codec_label(codec: ZipMode) -> &'static str {
+    match codec {
+        ZipMode::Zstd => "Zstandard (method 93)",
+        ZipMode::Deflate | ZipMode::Store => "Deflate (Windows Explorer)",
     }
-    ui.label(RichText::new("Encryption (optional, AES-256)").color(theme.text_2));
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        let edit = ui.add(
-            TextEdit::singleline(&mut *state.password)
-                .password(!state.reveal_password)
-                .desired_width(436.0)
-                .hint_text("Leave blank for unencrypted archive"),
-        );
-        if edit.changed() {
-            state.error = None;
-        }
-        let eye = if state.reveal_password {
-            Icon::EyeOff
+}
+
+fn render_right_column(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState, col_w: f32) {
+    let single_dir = state.inputs.len() == 1 && state.inputs[0].is_dir();
+
+    Frame::NONE
+        .fill(theme.panel)
+        .stroke(Stroke::new(1.0, theme.line))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::same(10))
+        .show(ui, |ui| {
+            ui.set_min_width((col_w - 20.0).max(120.0));
+            ui.label(
+                RichText::new("Archiving options")
+                    .size(12.5)
+                    .strong()
+                    .color(theme.text_2),
+            );
+            ui.add_space(6.0);
+            ui.checkbox(
+                &mut state.delete_sources_after_creation,
+                "Delete files after archiving",
+            )
+            .on_hover_text(
+                "Moves archived source files to Recycle Bin / Trash after successful creation",
+            );
+            ui.add_space(2.0);
+            ui.checkbox(&mut state.test_after_creation, "Test archived files");
+            ui.add_space(2.0);
+            let root_cb = ui.add_enabled(
+                single_dir,
+                egui::Checkbox::new(&mut state.include_root, "Include root folder"),
+            );
+            if !single_dir {
+                root_cb.on_disabled_hover_text("Applies when archiving a single folder");
+            }
+        });
+
+    ui.add_space(10.0);
+    render_password_controls(ui, theme, state, col_w);
+}
+
+fn render_password_controls(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState, col_w: f32) {
+    let is_seven_z = state.format == ArchiveFormat::SevenZ;
+    let pwd_label = if is_seven_z && !state.password.is_empty() {
+        "Password set (AES-256)"
+    } else {
+        "Set password..."
+    };
+    let pwd_btn = Button::new(RichText::new(pwd_label).color(if is_seven_z {
+        theme.text
+    } else {
+        theme.text_off
+    }))
+    .fill(theme.control)
+    .stroke(Stroke::new(
+        1.0,
+        if is_seven_z && !state.password.is_empty() {
+            theme.accent
         } else {
-            Icon::Eye
-        };
-        let toggle = Button::image(eye.image(16.0, theme.text_2))
-            .fill(theme.control)
-            .stroke(Stroke::new(1.0, theme.line))
-            .min_size(Vec2::splat(26.0));
-        if ui.add(toggle).on_hover_text("Toggle visibility").clicked() {
-            state.reveal_password = !state.reveal_password;
-        }
-    });
-    if !state.password.is_empty() {
+            theme.line
+        },
+    ))
+    .corner_radius(CornerRadius::same(4));
+    let btn_resp = ui.add_enabled(is_seven_z, pwd_btn);
+    if !is_seven_z {
+        btn_resp.on_disabled_hover_text("AES-256 encryption is available for .7z archives");
+        ui.add_space(4.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new("AES-256 encryption is available for .7z archives")
+                    .size(12.0)
+                    .color(theme.text_2),
+            )
+            .wrap(),
+        );
+    } else if btn_resp.clicked() {
+        state.password_expanded = !state.password_expanded;
+    }
+
+    if is_seven_z && state.password_expanded {
         ui.add_space(6.0);
+        let field_w = (col_w - 34.0).max(110.0);
+        ui.horizontal(|ui| {
+            let edit = ui.add(
+                TextEdit::singleline(&mut *state.password)
+                    .password(!state.reveal_password)
+                    .desired_width(field_w)
+                    .hint_text("Password"),
+            );
+            if edit.changed() {
+                state.error = None;
+            }
+            let eye = if state.reveal_password {
+                Icon::EyeOff
+            } else {
+                Icon::Eye
+            };
+            let toggle = Button::image(eye.image(16.0, theme.text_2))
+                .fill(theme.control)
+                .stroke(Stroke::new(1.0, theme.line))
+                .min_size(Vec2::splat(26.0));
+            if ui
+                .add(toggle)
+                .on_hover_text(if state.reveal_password {
+                    "Hide password"
+                } else {
+                    "Show password"
+                })
+                .clicked()
+            {
+                state.reveal_password = !state.reveal_password;
+            }
+        });
+        ui.add_space(4.0);
         let confirm = ui.add(
             TextEdit::singleline(&mut *state.confirm_password)
                 .password(!state.reveal_password)
-                .desired_width(436.0)
+                .desired_width(field_w)
                 .hint_text("Confirm password"),
         );
         if confirm.changed() {
             state.error = None;
         }
     }
-}
-
-pub(super) fn render_more_options(ui: &mut Ui, state: &mut AddDialogState) {
-    let single_dir = state.inputs.len() == 1 && state.inputs[0].is_dir();
-    CollapsingHeader::new("More options")
-        .default_open(false)
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label("Threads:");
-                ui.add(DragValue::new(&mut state.threads).range(1..=max_pack_threads()));
-            });
-            ui.add_enabled(
-                single_dir,
-                egui::Checkbox::new(&mut state.include_root, "Include root folder"),
-            );
-            ui.checkbox(
-                &mut state.test_after_creation,
-                "Test archive integrity after creation",
-            );
-        });
 }
 
 pub(super) fn choice_button(ui: &mut Ui, theme: &Theme, label: &str, selected: bool) -> bool {
@@ -269,11 +363,11 @@ pub(super) fn choice_button(ui: &mut Ui, theme: &Theme, label: &str, selected: b
     ui.add(btn).clicked()
 }
 
-pub(super) fn suggest_output_path(
+pub(super) fn suggest_archive_name(
     inputs: &[PathBuf],
     default_dir: &Path,
     format: ArchiveFormat,
-) -> PathBuf {
+) -> String {
     let stem = if inputs.len() == 1 {
         let single = &inputs[0];
         let raw = if single.is_dir() {
@@ -291,7 +385,7 @@ pub(super) fn suggest_output_path(
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "archive".to_owned())
     };
-    default_dir.join(format!("{stem}.{}", format_extension(format)))
+    format!("{stem}.{}", format_extension(format))
 }
 
 pub(super) fn swap_archive_extension(raw: &str, next: ArchiveFormat) -> String {
@@ -324,6 +418,29 @@ const fn format_extension(format: ArchiveFormat) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suggests_pure_filename_without_parent_path() {
+        assert_eq!(
+            suggest_archive_name(
+                &[PathBuf::from("/tmp/Screenshots/photo.png")],
+                Path::new("/tmp/Screenshots"),
+                ArchiveFormat::Zip
+            ),
+            "photo.zip"
+        );
+        assert_eq!(
+            suggest_archive_name(
+                &[
+                    PathBuf::from("/tmp/Screenshots/a.png"),
+                    PathBuf::from("/tmp/Screenshots/b.png"),
+                ],
+                Path::new("/tmp/Screenshots"),
+                ArchiveFormat::TarZst
+            ),
+            "Screenshots.tar.zst"
+        );
+    }
 
     #[test]
     fn swaps_single_and_compound_archive_extensions() {
