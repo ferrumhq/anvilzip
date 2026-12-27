@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use anvilzip_types::{AnvilZipError, Result, SafeRelativePath};
 
+use crate::dir_budget::create_verified_dir;
 use crate::policy::ConflictPolicy;
 
 #[cfg(windows)]
@@ -241,14 +242,7 @@ pub(crate) fn ensure_parent_dirs_cached(
             if verified_dirs.contains(&current) {
                 continue;
             }
-            match fs::create_dir(&current) {
-                Ok(()) => {}
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(err) => return Err(AnvilZipError::Io(err)),
-            }
-            let is_dir =
-                ensure_contained_and_no_link(&current, canonical_root, canonicalize_restricted)?;
-            if is_dir {
+            if create_verified_dir(&current, canonical_root, canonicalize_restricted)?.is_dir {
                 verified_dirs.insert(current.clone());
             }
         }

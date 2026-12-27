@@ -10,7 +10,8 @@ use anvilzip_types::{
 };
 use tracing::warn;
 
-use crate::fs_guard::{ensure_contained_and_no_link, open_guarded_dest_file};
+use crate::dir_budget::create_verified_dir;
+use crate::fs_guard::open_guarded_dest_file;
 use crate::motw::{MotwTag, apply_motw_before_close};
 use crate::policy::{
     DISK_SPACE_CHECK_STRIDE_BYTES, ExtractionPolicy, FreeSpaceGuard, GuardContext, GuardedWriter,
@@ -157,30 +158,7 @@ impl ParallelGuard<'_> {
         if !self.preverified_dirs.contains(&target) {
             let mut extra = lock_or_recover(&self.extra_verified, "extra_verified");
             if !extra.contains(&target) {
-                let mut restricted = self.canonicalize_restricted.load(Ordering::Relaxed);
-                let mut current = self.canonical_root.to_path_buf();
-                for component in entry.path.components() {
-                    current.push(component);
-                    if self.preverified_dirs.contains(&current) || extra.contains(&current) {
-                        continue;
-                    }
-                    match fs::create_dir(&current) {
-                        Ok(()) => {}
-                        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-                        Err(err) => return Err(AnvilZipError::Io(err)),
-                    }
-                    let is_dir = ensure_contained_and_no_link(
-                        &current,
-                        self.canonical_root,
-                        &mut restricted,
-                    )?;
-                    if is_dir {
-                        extra.insert(current.clone());
-                    }
-                }
-                if restricted {
-                    self.canonicalize_restricted.store(true, Ordering::Relaxed);
-                }
+                self.create_session_dirs(&mut extra, entry.path.components())?;
             }
         }
 
@@ -455,31 +433,33 @@ impl ParallelGuard<'_> {
             return Ok(dest_path);
         }
 
-        let mut restricted = self.canonicalize_restricted.load(Ordering::Relaxed);
-        let mut current = self.canonical_root.to_path_buf();
         let components: Vec<&str> = rel.components().collect();
         if let Some((_, parents)) = components.split_last() {
-            for dir_name in parents {
-                current.push(dir_name);
-                if self.preverified_dirs.contains(&current) || extra.contains(&current) {
-                    continue;
-                }
-                match fs::create_dir(&current) {
-                    Ok(()) => {}
-                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-                    Err(err) => return Err(AnvilZipError::Io(err)),
-                }
-                let is_dir =
-                    ensure_contained_and_no_link(&current, self.canonical_root, &mut restricted)?;
-                if is_dir {
-                    extra.insert(current.clone());
-                }
+            self.create_session_dirs(&mut extra, parents.iter().copied())?;
+        }
+        Ok(dest_path)
+    }
+
+    fn create_session_dirs<'c>(
+        &self,
+        extra: &mut HashSet<PathBuf>,
+        components: impl Iterator<Item = &'c str>,
+    ) -> Result<()> {
+        let mut restricted = self.canonicalize_restricted.load(Ordering::Relaxed);
+        let mut current = self.canonical_root.to_path_buf();
+        for component in components {
+            current.push(component);
+            if self.preverified_dirs.contains(&current) || extra.contains(&current) {
+                continue;
+            }
+            if create_verified_dir(&current, self.canonical_root, &mut restricted)?.is_dir {
+                extra.insert(current.clone());
             }
         }
         if restricted {
             self.canonicalize_restricted.store(true, Ordering::Relaxed);
         }
-        Ok(dest_path)
+        Ok(())
     }
 
     fn open_raw_file(&self, dest_path: &Path) -> Result<Option<fs::File>> {

@@ -9,11 +9,11 @@ use anvilzip_types::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::dir_budget::create_verified_dir;
 #[cfg(windows)]
 use crate::fs_guard::is_windows_reparse_point;
 use crate::fs_guard::{
-    ensure_contained_and_no_link, ensure_parent_dirs_cached, open_guarded_dest_file,
-    resolve_within_root_with_hint,
+    ensure_parent_dirs_cached, open_guarded_dest_file, resolve_within_root_with_hint,
 };
 use crate::motw::{MotwTag, read_motw};
 use crate::quota::{QuotaConfig, QuotaWriter};
@@ -456,17 +456,12 @@ impl GuardContext {
                 if self.verified_dirs.contains(&current) {
                     continue;
                 }
-                match fs::create_dir(&current) {
-                    Ok(()) => {}
-                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-                    Err(err) => return Err(AnvilZipError::Io(err)),
-                }
-                let is_dir = ensure_contained_and_no_link(
+                let state = create_verified_dir(
                     &current,
                     &self.canonical_root,
                     &mut self.canonicalize_restricted,
                 )?;
-                if is_dir {
+                if state.is_dir {
                     self.verified_dirs.insert(current.clone());
                 }
             }
@@ -488,17 +483,12 @@ impl GuardContext {
             &mut self.canonicalize_restricted,
         )?;
         if !self.verified_dirs.contains(&target) {
-            match fs::create_dir(&target) {
-                Ok(()) => {}
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(err) => return Err(AnvilZipError::Io(err)),
-            }
-            let is_dir = ensure_contained_and_no_link(
+            let state = create_verified_dir(
                 &target,
                 &self.canonical_root,
                 &mut self.canonicalize_restricted,
             )?;
-            if is_dir {
+            if state.is_dir {
                 self.verified_dirs.insert(target.clone());
             }
         }
