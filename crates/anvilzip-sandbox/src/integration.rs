@@ -96,6 +96,7 @@ pub const FORMAT_ASSOC_GROUPS: &[FormatAssocGroup] = &[
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ContextMenuItemSpec {
     pub id: &'static str,
     pub subkey: &'static str,
@@ -103,6 +104,7 @@ pub struct ContextMenuItemSpec {
     pub flag: &'static str,
     pub for_files: bool,
     pub for_dirs: bool,
+    pub archive_only: bool,
     pub default_enabled: bool,
 }
 
@@ -114,6 +116,7 @@ pub const CONTEXT_MENU_ITEMS: &[ContextMenuItemSpec] = &[
         flag: "--open",
         for_files: true,
         for_dirs: true,
+        archive_only: false,
         default_enabled: true,
     },
     ContextMenuItemSpec {
@@ -123,6 +126,7 @@ pub const CONTEXT_MENU_ITEMS: &[ContextMenuItemSpec] = &[
         flag: "--extract-here",
         for_files: true,
         for_dirs: false,
+        archive_only: true,
         default_enabled: true,
     },
     ContextMenuItemSpec {
@@ -132,6 +136,7 @@ pub const CONTEXT_MENU_ITEMS: &[ContextMenuItemSpec] = &[
         flag: "--extract-to-subdir",
         for_files: true,
         for_dirs: false,
+        archive_only: true,
         default_enabled: true,
     },
     ContextMenuItemSpec {
@@ -141,6 +146,7 @@ pub const CONTEXT_MENU_ITEMS: &[ContextMenuItemSpec] = &[
         flag: "--extract-to",
         for_files: true,
         for_dirs: false,
+        archive_only: true,
         default_enabled: true,
     },
     ContextMenuItemSpec {
@@ -150,6 +156,7 @@ pub const CONTEXT_MENU_ITEMS: &[ContextMenuItemSpec] = &[
         flag: "--add",
         for_files: true,
         for_dirs: true,
+        archive_only: false,
         default_enabled: true,
     },
     ContextMenuItemSpec {
@@ -159,6 +166,7 @@ pub const CONTEXT_MENU_ITEMS: &[ContextMenuItemSpec] = &[
         flag: "--quick-zip",
         for_files: true,
         for_dirs: true,
+        archive_only: false,
         default_enabled: true,
     },
     ContextMenuItemSpec {
@@ -168,6 +176,7 @@ pub const CONTEXT_MENU_ITEMS: &[ContextMenuItemSpec] = &[
         flag: "--test",
         for_files: true,
         for_dirs: false,
+        archive_only: true,
         default_enabled: false,
     },
 ];
@@ -240,6 +249,25 @@ pub struct IntegrationApplyReport {
 #[must_use]
 pub const fn integration_supported() -> bool {
     cfg!(windows)
+}
+
+/// Builds a Windows Shell AQS `AppliesTo` expression matching every extension in
+/// [`FORMAT_ASSOC_GROUPS`].
+#[must_use]
+pub fn archive_applies_to_aqs() -> String {
+    let mut expr = String::new();
+    for group in FORMAT_ASSOC_GROUPS {
+        for ext in group.extensions {
+            if !expr.is_empty() {
+                expr.push_str(" OR ");
+            }
+            // Quote each extension so AQS does not tokenize `.7z` as `.7` + `z`.
+            expr.push_str("System.FileExtension:=\"");
+            expr.push_str(ext);
+            expr.push('"');
+        }
+    }
+    expr
 }
 
 /// Queries the current per-user OS integration state for `exe_path`.
@@ -545,5 +573,53 @@ mod tests {
             remove_dir_from_path_value(r"C:\Tools;C:\Other", r"C:\AnvilZip"),
             (r"C:\Tools;C:\Other".to_owned(), false)
         );
+    }
+
+    #[test]
+    fn archive_only_flags_and_aqs_expression_cover_all_associated_extensions() {
+        let archive_only_ids: HashSet<&str> = CONTEXT_MENU_ITEMS
+            .iter()
+            .filter(|item| item.archive_only)
+            .map(|item| item.id)
+            .collect();
+        let expected_archive_only: HashSet<&str> =
+            ["extract_here", "extract_to_subdir", "extract_to", "test"]
+                .into_iter()
+                .collect();
+        assert_eq!(archive_only_ids, expected_archive_only);
+        for item in CONTEXT_MENU_ITEMS {
+            if item.archive_only {
+                assert!(item.for_files && !item.for_dirs);
+            }
+        }
+
+        let aqs = archive_applies_to_aqs();
+        let tokens: Vec<&str> = aqs.split(" OR ").collect();
+        let expected_count: usize = FORMAT_ASSOC_GROUPS
+            .iter()
+            .map(|group| group.extensions.len())
+            .sum();
+        assert_eq!(tokens.len(), expected_count);
+
+        let mut seen = HashSet::new();
+        for token in &tokens {
+            assert_ne!(*token, "");
+            assert!(
+                token.starts_with("System.FileExtension:=\".") && token.ends_with('"'),
+                "unexpected AQS token: {token}"
+            );
+            assert!(seen.insert(*token), "duplicate AQS token: {token}");
+        }
+        assert!(seen.contains("System.FileExtension:=\".7z\""));
+        assert!(seen.contains("System.FileExtension:=\".zip\""));
+        for group in FORMAT_ASSOC_GROUPS {
+            for ext in group.extensions {
+                let expected = format!("System.FileExtension:=\"{ext}\"");
+                assert!(
+                    seen.contains(expected.as_str()),
+                    "missing extension {ext} in AQS"
+                );
+            }
+        }
     }
 }

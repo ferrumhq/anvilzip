@@ -31,7 +31,7 @@ use windows_sys::core::{BOOL, GUID, HRESULT, PCWSTR, PWSTR};
 
 use super::{
     CONTEXT_MENU_ITEMS, FORMAT_ASSOC_GROUPS, IntegrationApplyReport, IntegrationConfig,
-    add_dir_to_path_value, path_contains_dir, remove_dir_from_path_value,
+    add_dir_to_path_value, archive_applies_to_aqs, path_contains_dir, remove_dir_from_path_value,
     validate_exe_path_for_registry,
 };
 
@@ -728,13 +728,22 @@ fn apply_context_menu(
         write_menu_root(&dirs_root, icon_val)?;
     }
 
+    let archive_applies_to = archive_applies_to_aqs();
     for item in &enabled_items {
         let cmd = format!("\"{exe_clean}\" {} \"%1\"", item.flag);
         if item.for_files {
-            write_menu_item(&files_root, item.subkey, item.label, icon_val, &cmd)?;
+            let applies_to = item.archive_only.then_some(archive_applies_to.as_str());
+            write_menu_item(
+                &files_root,
+                item.subkey,
+                item.label,
+                icon_val,
+                &cmd,
+                applies_to,
+            )?;
         }
         if item.for_dirs {
-            write_menu_item(&dirs_root, item.subkey, item.label, icon_val, &cmd)?;
+            write_menu_item(&dirs_root, item.subkey, item.label, icon_val, &cmd, None)?;
         }
     }
 
@@ -755,11 +764,15 @@ fn write_menu_item(
     label: &str,
     icon_val: &str,
     command: &str,
+    applies_to: Option<&str>,
 ) -> Result<()> {
     let item_path = format!(r"{root_path}\shell\{subkey}");
     let item_key = create_key(&item_path)?;
     set_string_value(&item_key, Some("MUIVerb"), label, REG_SZ)?;
     set_string_value(&item_key, Some("Icon"), icon_val, REG_SZ)?;
+    if let Some(expr) = applies_to {
+        set_string_value(&item_key, Some("AppliesTo"), expr, REG_SZ)?;
+    }
     let cmd_key = create_key(&format!(r"{item_path}\command"))?;
     set_string_value(&cmd_key, None, command, REG_SZ)?;
     Ok(())
@@ -993,5 +1006,72 @@ mod tests {
             query_string_value(&zip_ext_after, None).expect("query .zip default after removal"),
             None
         );
+    }
+
+    #[test]
+    fn windows_context_menu_writes_applies_to_only_for_archive_file_items() {
+        let reg = ScopedTestReg::new();
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let shortcuts = temp_shortcuts(temp.path());
+        let exe_dir = temp.path().join("bin");
+        fs::create_dir_all(&exe_dir).expect("create bin dir");
+        let exe_path = exe_dir.join("anvilzip.exe");
+        fs::write(&exe_path, b"stub").expect("write stub exe");
+
+        let mut desired = IntegrationConfig::empty();
+        desired.context_menu_enabled = true;
+        for item in CONTEXT_MENU_ITEMS {
+            desired.context_menu_items.insert(item.id.to_owned());
+        }
+
+        let report = apply_integration_in(&reg.base_subkey, &shortcuts, &exe_path, &desired, false)
+            .expect("apply all context menu items");
+        assert_eq!(report.context_menu_count, CONTEXT_MENU_ITEMS.len());
+
+        let expected_aqs = archive_applies_to_aqs();
+        for subkey in ["02extracthere", "03extractsubdir", "04extractto", "07test"] {
+            let key_path = scoped_key(
+                &reg.base_subkey,
+                &format!(r"{FILES_SHELL_SUBKEY}\shell\{subkey}"),
+            );
+            let key = open_key(&key_path, KEY_QUERY_VALUE)
+                .expect("open archive file menu key")
+                .expect("archive file menu key exists");
+            assert_eq!(
+                query_string_value(&key, Some("AppliesTo"))
+                    .expect("query AppliesTo")
+                    .as_deref(),
+                Some(expected_aqs.as_str()),
+                "expected AppliesTo on file subkey {subkey}"
+            );
+        }
+
+        for subkey in ["01open", "05add", "06quickzip"] {
+            let file_path = scoped_key(
+                &reg.base_subkey,
+                &format!(r"{FILES_SHELL_SUBKEY}\shell\{subkey}"),
+            );
+            let file_key = open_key(&file_path, KEY_QUERY_VALUE)
+                .expect("open generic file menu key")
+                .expect("generic file menu key exists");
+            assert_eq!(
+                query_string_value(&file_key, Some("AppliesTo")).expect("query file AppliesTo"),
+                None,
+                "unexpected AppliesTo on generic file subkey {subkey}"
+            );
+
+            let dir_path = scoped_key(
+                &reg.base_subkey,
+                &format!(r"{DIRS_SHELL_SUBKEY}\shell\{subkey}"),
+            );
+            let dir_key = open_key(&dir_path, KEY_QUERY_VALUE)
+                .expect("open dir menu key")
+                .expect("dir menu key exists");
+            assert_eq!(
+                query_string_value(&dir_key, Some("AppliesTo")).expect("query dir AppliesTo"),
+                None,
+                "unexpected AppliesTo on dir subkey {subkey}"
+            );
+        }
     }
 }
