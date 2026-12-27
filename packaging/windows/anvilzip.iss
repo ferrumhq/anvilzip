@@ -55,6 +55,7 @@ const
   MENU_COUNT = 7;
 
 var
+  IsUpgrade: Boolean;
   IntegrationPage: TWizardPage;
   FinishPage: TWizardPage;
   FormatIds: array[0..8] of String;
@@ -587,9 +588,26 @@ begin
   CreateFinishPage;
 end;
 
+// Runs before Setup overwrites the uninstall entry. An upgrade in place keeps the
+// user's integration choices; a different folder counts as a fresh install.
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  PreviousPath: String;
+begin
+  Result := '';
+  IsUpgrade :=
+    RegQueryStringValue(
+      HKA,
+      'Software\Microsoft\Windows\CurrentVersion\Uninstall\{7B6F8C91-3D4A-4B2E-9F51-6E8A2C1D4B30}_is1',
+      'Inno Setup: App Path',
+      PreviousPath
+    ) and
+    (CompareText(RemoveBackslashUnlessRoot(PreviousPath), RemoveBackslashUnlessRoot(ExpandConstant('{app}'))) = 0);
+end;
+
 function ShouldSkipPage(PageID: Integer): Boolean;
 begin
-  Result := False;
+  Result := IsUpgrade and (PageID = IntegrationPage.ID);
   if WizardSilent then
   begin
     if (PageID = IntegrationPage.ID) or (PageID = FinishPage.ID) then
@@ -658,7 +676,7 @@ var
 begin
   if (CurStep = ssPostInstall) and WizardSilent then
   begin
-    if not HasCmdSwitch('/NOINTEGRATION') then
+    if not IsUpgrade and not HasCmdSwitch('/NOINTEGRATION') then
     begin
       ExecAsOriginalUser(
         ExpandConstant('{app}\anvilzip.exe'),
