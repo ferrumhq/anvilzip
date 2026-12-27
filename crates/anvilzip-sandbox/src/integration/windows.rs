@@ -45,6 +45,7 @@ const REGISTERED_APPS_SUBKEY: &str = r"Software\RegisteredApplications";
 const FILES_SHELL_SUBKEY: &str = r"Software\Classes\*\shell\AnvilZip";
 const DIRS_SHELL_SUBKEY: &str = r"Software\Classes\Directory\shell\AnvilZip";
 const ENVIRONMENT_SUBKEY: &str = "Environment";
+const PREVIOUS_PROG_ID_VALUE: &str = "AnvilZipPreviousProgId";
 
 struct RegKey(HKEY);
 
@@ -641,7 +642,7 @@ fn apply_file_associations(
             for ext in group.extensions {
                 let ext_path = scoped_key(base_subkey, &format!(r"Software\Classes\{ext}"));
                 let ext_key = create_key(&ext_path)?;
-                set_string_value(&ext_key, None, group.prog_id, REG_SZ)?;
+                claim_extension(&ext_key, group.prog_id)?;
 
                 let owp_key = create_key(&format!(r"{ext_path}\OpenWithProgids"))?;
                 set_string_value(&owp_key, Some(group.prog_id), "", REG_SZ)?;
@@ -657,14 +658,7 @@ fn apply_file_associations(
                     Some(group.prog_id),
                 )?;
                 delete_value_if_present(&cap_assoc_path, Some(ext))?;
-
-                if let Some(ext_key) = open_key(&ext_path, KEY_QUERY_VALUE)?
-                    && query_string_value(&ext_key, None)?
-                        .is_some_and(|val| val.eq_ignore_ascii_case(group.prog_id))
-                {
-                    drop(ext_key);
-                    delete_value_if_present(&ext_path, None)?;
-                }
+                release_extension(&ext_path, group.prog_id)?;
             }
         }
     }
@@ -694,6 +688,33 @@ fn apply_file_associations(
     }
 
     Ok(associated_count)
+}
+
+/// Makes `prog_id` the extension default, remembering a foreign one for [`release_extension`].
+fn claim_extension(ext_key: &RegKey, prog_id: &str) -> Result<()> {
+    if let Some(current) = query_string_value(ext_key, None)?
+        && !current.is_empty()
+        && !FORMAT_ASSOC_GROUPS
+            .iter()
+            .any(|group| current.eq_ignore_ascii_case(group.prog_id))
+    {
+        set_string_value(ext_key, Some(PREVIOUS_PROG_ID_VALUE), &current, REG_SZ)?;
+    }
+    set_string_value(ext_key, None, prog_id, REG_SZ)
+}
+
+/// Restores the remembered default, unless another application has taken the extension since.
+fn release_extension(ext_path: &str, prog_id: &str) -> Result<()> {
+    let Some(ext_key) = open_key(ext_path, KEY_QUERY_VALUE | KEY_SET_VALUE)? else {
+        return Ok(());
+    };
+    if query_string_value(&ext_key, None)?.is_some_and(|val| val.eq_ignore_ascii_case(prog_id)) {
+        match query_string_value(&ext_key, Some(PREVIOUS_PROG_ID_VALUE))? {
+            Some(previous) => set_string_value(&ext_key, None, &previous, REG_SZ)?,
+            None => delete_value_if_present(ext_path, None)?,
+        }
+    }
+    delete_value_if_present(ext_path, Some(PREVIOUS_PROG_ID_VALUE))
 }
 
 fn apply_context_menu(
@@ -1073,5 +1094,36 @@ mod tests {
                 "unexpected AppliesTo on dir subkey {subkey}"
             );
         }
+    }
+
+    #[test]
+    fn windows_disabling_an_association_restores_the_previous_prog_id() {
+        let reg = ScopedTestReg::new();
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let shortcuts = temp_shortcuts(temp.path());
+        let exe_path = temp.path().join("anvilzip.exe");
+        fs::write(&exe_path, b"stub").expect("write stub exe");
+        let zip_ext_path = scoped_key(&reg.base_subkey, r"Software\Classes\.zip");
+        let zip_key = create_key(&zip_ext_path).expect("create .zip key");
+        let apply = |config: &IntegrationConfig| {
+            apply_integration_in(&reg.base_subkey, &shortcuts, &exe_path, config, false)
+                .expect("apply");
+        };
+        let read = |name: Option<&str>| query_string_value(&zip_key, name).expect("query .zip");
+        let mut zip_only = IntegrationConfig::empty();
+        zip_only.associated_formats.insert("zip".to_owned());
+
+        set_string_value(&zip_key, None, "7-Zip.zip", REG_SZ).expect("seed progid");
+        apply(&zip_only);
+        apply(&zip_only);
+        apply(&IntegrationConfig::empty());
+        assert_eq!(read(None).as_deref(), Some("7-Zip.zip"));
+        assert_eq!(read(Some("AnvilZipPreviousProgId")), None);
+
+        apply(&zip_only);
+        set_string_value(&zip_key, None, "Later.zip", REG_SZ).expect("third party takes over");
+        apply(&IntegrationConfig::empty());
+        assert_eq!(read(None).as_deref(), Some("Later.zip"));
+        assert_eq!(read(Some("AnvilZipPreviousProgId")), None);
     }
 }
