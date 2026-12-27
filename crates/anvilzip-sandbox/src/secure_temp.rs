@@ -77,7 +77,9 @@ impl Drop for SecureTempDirInner {
         if self.disarmed.load(Ordering::SeqCst) {
             return;
         }
-        zeroize_dir_files(&self.path);
+        if !zeroize_dir_files(&self.path) {
+            warn!(path = %self.path.display(), "secure temp directory was not fully zeroized");
+        }
         if let Err(err) = fs::remove_dir_all(&self.path)
             && err.kind() != io::ErrorKind::NotFound
         {
@@ -139,6 +141,22 @@ impl SecureTempDir {
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.inner.path
+    }
+
+    /// Zeroizes the contents, retrying for about 30 seconds while another process still
+    /// holds a file, then drops the directory. Blocks; call it off the UI thread.
+    ///
+    /// Retries never remove the directory tree: a file opened with delete sharing would
+    /// disappear without having been overwritten.
+    pub fn wipe_with_retries(self) {
+        let mut delay = Duration::from_millis(250);
+        while !self.inner.disarmed.load(Ordering::SeqCst)
+            && !zeroize_dir_files(&self.inner.path)
+            && delay <= Duration::from_secs(16)
+        {
+            std::thread::sleep(delay);
+            delay *= 2;
+        }
     }
 
     /// Creates a [`SecureTempFile`] at a validated relative path inside this directory

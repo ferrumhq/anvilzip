@@ -314,7 +314,7 @@ impl AnvilZipApp {
         // Zeroizing large files takes long enough to freeze the UI. If the spawn fails,
         // the dropped closure wipes the directory on this thread instead.
         let wipe = std::thread::Builder::new().name("anvilzip-drag-wipe".to_owned());
-        if let Err(err) = wipe.spawn(move || drop(staging_dir)) {
+        if let Err(err) = wipe.spawn(move || staging_dir.wipe_with_retries()) {
             warn!(error = %err, "failed to spawn drag-out wipe thread");
         }
 

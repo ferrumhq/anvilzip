@@ -59,20 +59,22 @@ pub fn zeroize_and_remove_file(path: &Path) -> Result<()> {
     }
 }
 
-pub(super) fn zeroize_dir_files(dir: &Path) {
+/// Returns `false` if any file under `dir` may still hold its contents.
+pub(super) fn zeroize_dir_files(dir: &Path) -> bool {
     let entries = match fs::read_dir(dir) {
         Ok(it) => it,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return true,
         Err(err) => {
             warn!(
                 path = %dir.display(),
                 error = %err,
                 "failed to enumerate secure temp directory before removal"
             );
-            return;
+            return false;
         }
     };
 
+    let mut wiped = true;
     for entry_res in entries {
         let entry = match entry_res {
             Ok(e) => e,
@@ -82,6 +84,7 @@ pub(super) fn zeroize_dir_files(dir: &Path) {
                     error = %err,
                     "failed to read secure temp directory entry before removal"
                 );
+                wiped = false;
                 continue;
             }
         };
@@ -95,6 +98,7 @@ pub(super) fn zeroize_dir_files(dir: &Path) {
                     error = %err,
                     "failed to inspect secure temp entry before removal"
                 );
+                wiped = false;
                 continue;
             }
         };
@@ -102,7 +106,7 @@ pub(super) fn zeroize_dir_files(dir: &Path) {
             continue;
         }
         if meta.is_dir() {
-            zeroize_dir_files(&path);
+            wiped &= zeroize_dir_files(&path);
         } else if meta.is_file()
             && let Err(err) = zeroize_and_remove_file(&path)
         {
@@ -111,8 +115,10 @@ pub(super) fn zeroize_dir_files(dir: &Path) {
                 error = %err,
                 "failed to zeroize leftover file in secure temp directory"
             );
+            wiped = false;
         }
     }
+    wiped
 }
 
 #[cfg(windows)]
