@@ -2,11 +2,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use anvilzip_sandbox::{
-    Broker, DragOutEffects, DragOutOutcome, DragRequest, SandboxConfig, SecureTempDir,
-    start_os_file_drag,
+    Broker, DragOutEffects, DragOutOutcome, DragRequest, DragZone, DragZoneAction, SandboxConfig,
+    SecureTempDir, start_os_file_drag,
 };
 use anvilzip_types::{AnvilZipError, Result, SafeRelativePath};
-use egui::Context;
+use egui::{Color32, Context, Rect};
 use tracing::warn;
 
 use super::{AnvilZipApp, Location};
@@ -123,7 +123,46 @@ impl AnvilZipApp {
         }
     }
 
-    pub(super) fn handle_outbound_drag(&mut self, keys: &[String], ctx: &Context) {
+    /// Describes a table drop target to the OS drag, in physical pixels.
+    fn drag_zone(&self, target: InternalDropTarget, rect: Rect, scale: f32) -> Option<DragZone> {
+        let (name, action) = match target {
+            InternalDropTarget::UpRow => {
+                let Location::LocalDir(current_dir) = &self.location else {
+                    return None;
+                };
+                (
+                    file_name_string(current_dir.parent()?),
+                    DragZoneAction::MoveOrCopy,
+                )
+            }
+            InternalDropTarget::FolderRow(idx) => (
+                self.visible_rows.get(idx)?.name.clone(),
+                DragZoneAction::MoveOrCopy,
+            ),
+            InternalDropTarget::ArchiveRow(idx) => (
+                self.visible_rows.get(idx)?.name.clone(),
+                DragZoneAction::Add,
+            ),
+        };
+        #[allow(clippy::cast_possible_truncation)]
+        let physical = |points: f32| (points * scale).round() as i32;
+        Some(DragZone {
+            left: physical(rect.min.x),
+            top: physical(rect.min.y),
+            right: physical(rect.max.x),
+            bottom: physical(rect.max.y),
+            name,
+            action,
+        })
+    }
+
+    pub(super) fn handle_outbound_drag(
+        &mut self,
+        keys: &[String],
+        zones: &[(InternalDropTarget, Rect)],
+        accent: Color32,
+        ctx: &Context,
+    ) {
         self.table_drag.reset();
         self.table_marquee.reset();
         if self.is_busy() || keys.is_empty() {
@@ -141,12 +180,20 @@ impl AnvilZipApp {
                 if paths.is_empty() {
                     return;
                 }
+                let scale = ctx.pixels_per_point();
+                let (targets, zones): (Vec<_>, Vec<_>) = zones
+                    .iter()
+                    .filter_map(|&(target, rect)| {
+                        Some((target, self.drag_zone(target, rect, scale)?))
+                    })
+                    .unzip();
+                let [red, green, blue, _] = accent.to_array();
                 let result = start_os_file_drag(DragRequest {
                     first_is_dir: paths[0].is_dir(),
                     paths: paths.clone(),
                     effects: DragOutEffects::CopyOrMove,
-                    zones: Vec::new(),
-                    highlight_rgb: [0; 3],
+                    zones,
+                    highlight_rgb: [red, green, blue],
                     materialize: None,
                 });
                 match result {
@@ -158,11 +205,12 @@ impl AnvilZipApp {
                         self.folder_size_cache.invalidate_path(&current_dir);
                         self.refresh_current_dir(ctx);
                     }
-                    Ok(
-                        DragOutOutcome::Copied
-                        | DragOutOutcome::Cancelled
-                        | DragOutOutcome::ReleasedOnSelf { .. },
-                    ) => {}
+                    Ok(DragOutOutcome::ReleasedOnSelf { zone, copy }) => {
+                        if let Some(&target) = zone.and_then(|idx| targets.get(idx)) {
+                            self.handle_internal_drop(keys, target, copy, ctx);
+                        }
+                    }
+                    Ok(DragOutOutcome::Copied | DragOutOutcome::Cancelled) => {}
                     Ok(DragOutOutcome::Unsupported) => {
                         self.toast = Some(Toast::info(DRAG_OUT_UNSUPPORTED_MSG));
                     }

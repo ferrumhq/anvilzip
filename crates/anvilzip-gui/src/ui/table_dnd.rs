@@ -11,6 +11,9 @@ use crate::theme::Theme;
 use crate::ui::table_marquee::{MarqueeGeometry, TableHit, hit_test_table_body};
 
 const ROW_DRAG_THRESHOLD_PX: f32 = 6.0;
+/// Above egui's `max_click_dist`: a release after the drag ends must not count as a click,
+/// which would collapse the multi-selection.
+const NATIVE_DRAG_THRESHOLD_PX: f32 = 8.0;
 const OUTBOUND_EDGE_MARGIN_PX: f32 = 2.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,12 +57,14 @@ impl TableDragState {
 
 type SelectionUpdate = (HashSet<String>, Option<String>);
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq)]
 pub struct TableDragOutcome {
     pub suppress_clicks: bool,
     pub select: Option<SelectionUpdate>,
     pub drop_internal: Option<(Vec<String>, InternalDropTarget, bool)>,
     pub start_outbound_drag: Option<Vec<String>>,
+    /// In-window drop targets of a native drag, in points.
+    pub zones: Vec<(InternalDropTarget, Rect)>,
 }
 
 #[derive(Clone, Copy)]
@@ -70,6 +75,9 @@ struct TableDragInput {
     primary_released: bool,
     escape_pressed: bool,
     ctrl: bool,
+    shift: bool,
+    /// The OS drag starts with the gesture instead of at the window edge.
+    native: bool,
     pointer_pos: Option<Pos2>,
     viewport_rect: Rect,
     can_interact: bool,
@@ -88,36 +96,21 @@ pub fn update_and_paint_table_drag(
 ) -> TableDragOutcome {
     let can_interact =
         !busy && !egui::Popup::is_any_open(ui.ctx()) && ui.ctx().dragged_id().is_none();
-    let (primary_pressed, primary_down, primary_released, escape_pressed, ctrl, pointer_pos) = ui
-        .input(|i| {
-            (
-                i.pointer.primary_pressed(),
-                i.pointer.primary_down(),
-                i.pointer.primary_released(),
-                i.key_pressed(Key::Escape),
-                i.modifiers.command || i.modifiers.ctrl,
-                i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()),
-            )
-        });
-    let viewport_rect = ui.ctx().content_rect();
+    let input = ui.input(|i| TableDragInput {
+        primary_pressed: i.pointer.primary_pressed(),
+        primary_down: i.pointer.primary_down(),
+        primary_released: i.pointer.primary_released(),
+        escape_pressed: i.key_pressed(Key::Escape),
+        ctrl: i.modifiers.command || i.modifiers.ctrl,
+        shift: i.modifiers.shift,
+        native: cfg!(windows),
+        pointer_pos: i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()),
+        viewport_rect: i.content_rect(),
+        can_interact,
+    });
+    let (pointer_pos, ctrl) = (input.pointer_pos, input.ctrl);
 
-    let outcome = step_table_drag(
-        state,
-        TableDragInput {
-            primary_pressed,
-            primary_down,
-            primary_released,
-            escape_pressed,
-            ctrl,
-            pointer_pos,
-            viewport_rect,
-            can_interact,
-        },
-        geom,
-        rows,
-        current_selection,
-        in_archive,
-    );
+    let outcome = step_table_drag(state, input, geom, rows, current_selection, in_archive);
 
     if let DragPhase::Active {
         dragged_keys,
@@ -152,18 +145,7 @@ fn step_table_drag(
     }
 
     if matches!(state.phase, DragPhase::Idle) {
-        if input.primary_pressed
-            && let Some(pos) = input.pointer_pos
-            && (pos.x - geom.columns_end_x).abs() > geom.resize_grab_radius
-            && let TableHit::DataRow(idx) = hit_test_table_body(pos, geom, rows.len())
-            && let Some(row) = rows.get(idx)
-        {
-            state.phase = DragPhase::Armed {
-                pressed_key: row.key.clone(),
-                press_pos: pos,
-                ctrl_at_press: input.ctrl,
-            };
-        }
+        outcome.select = arm_on_press(state, input, geom, rows, current_selection);
         return outcome;
     }
 
@@ -180,7 +162,12 @@ fn step_table_drag(
         let Some(pos) = input.pointer_pos else {
             return outcome;
         };
-        if pos.distance(*press_pos) < ROW_DRAG_THRESHOLD_PX {
+        let threshold = if input.native {
+            NATIVE_DRAG_THRESHOLD_PX
+        } else {
+            ROW_DRAG_THRESHOLD_PX
+        };
+        if pos.distance(*press_pos) < threshold {
             return outcome;
         }
         let (dragged_keys, next_selection) = resolve_drag_keys(
@@ -194,6 +181,13 @@ fn step_table_drag(
             return outcome;
         }
         outcome.select = next_selection;
+        if input.native {
+            state.reset();
+            outcome.suppress_clicks = true;
+            outcome.zones = drop_zones(geom, rows, &dragged_keys, in_archive);
+            outcome.start_outbound_drag = Some(dragged_keys);
+            return outcome;
+        }
         state.phase = DragPhase::Active {
             dragged_keys,
             hovered_target: None,
@@ -236,6 +230,34 @@ fn step_table_drag(
     }
 
     outcome
+}
+
+/// Returns the selection to apply at once when a native drag is armed on an unselected row.
+fn arm_on_press(
+    state: &mut TableDragState,
+    input: TableDragInput,
+    geom: &MarqueeGeometry,
+    rows: &[BrowserRow],
+    current_selection: &HashSet<String>,
+) -> Option<SelectionUpdate> {
+    let pos = input.pointer_pos.filter(|_| input.primary_pressed)?;
+    if (pos.x - geom.columns_end_x).abs() <= geom.resize_grab_radius {
+        return None;
+    }
+    let TableHit::DataRow(idx) = hit_test_table_body(pos, geom, rows.len()) else {
+        return None;
+    };
+    let row = rows.get(idx)?;
+    state.phase = DragPhase::Armed {
+        pressed_key: row.key.clone(),
+        press_pos: pos,
+        ctrl_at_press: input.ctrl,
+    };
+    // The UI cannot repaint during a native drag, so the dragged row has to be selected
+    // before it starts.
+    let select_now =
+        input.native && !input.ctrl && !input.shift && !current_selection.contains(&row.key);
+    select_now.then(|| (HashSet::from([row.key.clone()]), Some(row.key.clone())))
 }
 
 fn resolve_drag_keys(
@@ -300,6 +322,38 @@ fn resolve_internal_target(
     }
 }
 
+fn visible_row_rect(geom: &MarqueeGeometry, visual_idx: usize) -> Rect {
+    #[allow(clippy::cast_precision_loss)]
+    let top_y = geom.body_rect.min.y + visual_idx as f32 * geom.row_stride - geom.scroll_offset_y;
+    let right_x = geom.columns_end_x.min(geom.body_rect.max.x);
+    Rect::from_min_max(
+        pos2(geom.body_rect.min.x, top_y),
+        pos2(right_x, top_y + geom.row_outer_height),
+    )
+    .intersect(geom.body_rect)
+}
+
+/// Visible parts of the rows that accept a drop of `dragged_keys`, in points.
+fn drop_zones(
+    geom: &MarqueeGeometry,
+    rows: &[BrowserRow],
+    dragged_keys: &[String],
+    in_archive: bool,
+) -> Vec<(InternalDropTarget, Rect)> {
+    if in_archive {
+        return Vec::new();
+    }
+    (0..rows.len() + usize::from(geom.has_up_row))
+        .map(|visual_idx| visible_row_rect(geom, visual_idx))
+        .skip_while(|rect| !rect.is_positive())
+        .take_while(Rect::is_positive)
+        .filter_map(|rect| {
+            resolve_internal_target(rect.center(), geom, rows, dragged_keys, in_archive)
+                .map(|target| (target, rect))
+        })
+        .collect()
+}
+
 fn paint_drop_target_highlight(
     ui: &Ui,
     theme: &Theme,
@@ -312,14 +366,7 @@ fn paint_drop_target_highlight(
             idx + usize::from(geom.has_up_row)
         }
     };
-    #[allow(clippy::cast_precision_loss)]
-    let top_y = geom.body_rect.min.y + visual_idx as f32 * geom.row_stride - geom.scroll_offset_y;
-    let right_x = geom.columns_end_x.min(geom.body_rect.max.x);
-    let row_rect = Rect::from_min_max(
-        pos2(geom.body_rect.min.x, top_y),
-        pos2(right_x, top_y + geom.row_outer_height),
-    );
-    let visible = row_rect.intersect(geom.body_rect);
+    let visible = visible_row_rect(geom, visual_idx);
     if visible.is_positive() {
         let painter = ui.painter().with_clip_rect(geom.body_rect);
         painter.rect_filled(visible, 3.0, theme.selected);
@@ -378,182 +425,5 @@ fn paint_drag_badge(ui: &Ui, theme: &Theme, pos: Pos2, label: &str) {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::path::PathBuf;
-
-    use anvilzip_types::ArchiveFormat;
-
-    use super::*;
-    use crate::fs_model::RowFields;
-
-    fn sample_geom(has_up_row: bool) -> MarqueeGeometry {
-        MarqueeGeometry {
-            body_rect: Rect::from_min_max(pos2(10.0, 40.0), pos2(900.0, 400.0)),
-            columns_end_x: 620.0,
-            resize_grab_radius: 5.0,
-            scroll_offset_y: 0.0,
-            row_outer_height: 30.0,
-            row_stride: 32.0,
-            has_up_row,
-        }
-    }
-
-    fn make_row(name: &str, kind: RowKind) -> BrowserRow {
-        BrowserRow::with_display_fields(RowFields {
-            key: format!("k:{name}"),
-            name: name.to_owned(),
-            location_hint: None,
-            kind,
-            size: 100,
-            size_known: true,
-            packed: None,
-            method: None,
-            modified_unix_secs: None,
-            encrypted: false,
-            has_custom_icon: false,
-            local_path: Some(PathBuf::from(format!("/work/{name}"))),
-            archive_entry_path: None,
-        })
-    }
-
-    fn base_input(pos: Option<Pos2>) -> TableDragInput {
-        TableDragInput {
-            primary_pressed: false,
-            primary_down: true,
-            primary_released: false,
-            escape_pressed: false,
-            ctrl: false,
-            pointer_pos: pos,
-            viewport_rect: Rect::from_min_max(pos2(0.0, 0.0), pos2(1000.0, 600.0)),
-            can_interact: true,
-        }
-    }
-
-    #[test]
-    fn arms_only_on_data_row_and_activates_past_six_pixel_threshold() {
-        let geom = sample_geom(true);
-        let rows = vec![
-            make_row("Docs", RowKind::Folder),
-            make_row("a.txt", RowKind::File),
-        ];
-        let mut state = TableDragState::default();
-        let sel = HashSet::new();
-
-        // Clicking UpRow or empty space does not arm.
-        let mut inp = base_input(Some(pos2(100.0, 50.0)));
-        inp.primary_pressed = true;
-        step_table_drag(&mut state, inp, &geom, &rows, &sel, false);
-        assert!(matches!(state.phase, DragPhase::Idle));
-
-        let mut empty_inp = base_input(Some(pos2(750.0, 80.0)));
-        empty_inp.primary_pressed = true;
-        step_table_drag(&mut state, empty_inp, &geom, &rows, &sel, false);
-        assert!(matches!(state.phase, DragPhase::Idle));
-
-        // Pressing DataRow(1) (visual row 2 -> y = 40 + 64 = 104..134) arms drag.
-        let mut press = base_input(Some(pos2(100.0, 115.0)));
-        press.primary_pressed = true;
-        let out = step_table_drag(&mut state, press, &geom, &rows, &sel, false);
-        assert!(!out.suppress_clicks);
-        assert!(!state.is_active());
-
-        // Moving < 6px stays Armed.
-        let out = step_table_drag(
-            &mut state,
-            base_input(Some(pos2(104.0, 115.0))),
-            &geom,
-            &rows,
-            &sel,
-            false,
-        );
-        assert!(!out.suppress_clicks);
-        assert!(!state.is_active());
-
-        // Moving >= 6px activates and selects the pressed unselected row.
-        let out = step_table_drag(
-            &mut state,
-            base_input(Some(pos2(108.0, 115.0))),
-            &geom,
-            &rows,
-            &sel,
-            false,
-        );
-        assert!(out.suppress_clicks);
-        assert!(state.is_active());
-        assert_eq!(
-            out.select,
-            Some((
-                HashSet::from(["k:a.txt".to_owned()]),
-                Some("k:a.txt".to_owned())
-            ))
-        );
-    }
-
-    #[test]
-    fn preserves_multiselection_excludes_self_drop_and_triggers_outbound_drag() {
-        let geom = sample_geom(true);
-        let rows = vec![
-            make_row("Docs", RowKind::Folder),
-            make_row("a.txt", RowKind::File),
-            make_row("pack.zip", RowKind::Archive(ArchiveFormat::Zip)),
-        ];
-        let sel = HashSet::from(["k:Docs".to_owned(), "k:a.txt".to_owned()]);
-        let mut state = TableDragState::default();
-
-        // Press on already-selected DataRow(0) ("Docs").
-        let mut press = base_input(Some(pos2(100.0, 80.0)));
-        press.primary_pressed = true;
-        step_table_drag(&mut state, press, &geom, &rows, &sel, false);
-
-        // Drag 10px within DataRow(0) -> preserves full multi-selection (no select override),
-        // and self-drop onto "Docs" is excluded (hovered_target == None).
-        let out = step_table_drag(
-            &mut state,
-            base_input(Some(pos2(110.0, 80.0))),
-            &geom,
-            &rows,
-            &sel,
-            false,
-        );
-        assert!(out.select.is_none());
-        assert!(matches!(
-            state.phase,
-            DragPhase::Active {
-                hovered_target: None,
-                ..
-            }
-        ));
-
-        // Hover over mutable archive row DataRow(2) (visual row 3 -> y = 136..166).
-        step_table_drag(
-            &mut state,
-            base_input(Some(pos2(110.0, 145.0))),
-            &geom,
-            &rows,
-            &sel,
-            false,
-        );
-        assert!(matches!(
-            state.phase,
-            DragPhase::Active {
-                hovered_target: Some(InternalDropTarget::ArchiveRow(2)),
-                ..
-            }
-        ));
-
-        // Move pointer outside viewport_rect -> immediately triggers StartOutboundDrag and resets.
-        let out = step_table_drag(
-            &mut state,
-            base_input(Some(pos2(-5.0, 145.0))),
-            &geom,
-            &rows,
-            &sel,
-            false,
-        );
-        assert_eq!(
-            out.start_outbound_drag,
-            Some(vec!["k:Docs".to_owned(), "k:a.txt".to_owned()])
-        );
-        assert!(!state.is_active());
-    }
-}
+#[path = "table_dnd_tests.rs"]
+mod tests;
