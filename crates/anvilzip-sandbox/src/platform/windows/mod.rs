@@ -170,7 +170,6 @@ pub fn apply_worker_sandbox(_policy: &SandboxPolicy) -> SandboxStatus {
         platform: "windows".to_owned(),
         job_object_active,
         app_container_active,
-        restricted_token_active: app_container_active,
         low_integrity_active,
         landlock_active: false,
         seccomp_active: false,

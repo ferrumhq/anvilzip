@@ -86,11 +86,6 @@ fn evaluate_checks(
             "AppContainer isolation active",
         ));
         checks.push(check(
-            "windows.restricted_token",
-            status.restricted_token_active,
-            "Restricted token active",
-        ));
-        checks.push(check(
             "windows.low_integrity",
             status.low_integrity_active,
             "Low integrity level active",
@@ -176,10 +171,9 @@ fn print_report(report: &VerifySecurityReport) {
     println!("Platform: {}", s.platform);
     println!("Active OS mechanisms:");
     if s.platform == "windows" {
-        println!("  JobObject:        {}", yes_no(s.job_object_active));
-        println!("  AppContainer:     {}", yes_no(s.app_container_active));
-        println!("  Restricted Token: {}", yes_no(s.restricted_token_active));
-        println!("  Low Integrity:    {}", yes_no(s.low_integrity_active));
+        println!("  JobObject:     {}", yes_no(s.job_object_active));
+        println!("  AppContainer:  {}", yes_no(s.app_container_active));
+        println!("  Low Integrity: {}", yes_no(s.low_integrity_active));
     } else if s.platform == "linux" {
         println!(
             "  Landlock LSM:     {}",

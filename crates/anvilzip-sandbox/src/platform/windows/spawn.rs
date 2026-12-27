@@ -181,7 +181,6 @@ pub fn spawn_sandboxed_worker(
             platform: "windows".to_owned(),
             job_object_active: true,
             app_container_active: true,
-            restricted_token_active: true,
             low_integrity_active: true,
             landlock_active: false,
             seccomp_active: false,
