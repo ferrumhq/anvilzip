@@ -253,7 +253,7 @@ pub fn show_add_dialog(
 
     let resp = modal.show(ctx, |ui| {
         ui.set_width(560.0);
-        action = render_add_body(ui, theme, state);
+        action = show_add_content(ui, theme, state);
     });
 
     if resp.should_close() && action.is_none() {
@@ -262,7 +262,7 @@ pub fn show_add_dialog(
     action
 }
 
-fn render_add_body(
+pub fn show_add_content(
     ui: &mut Ui,
     theme: &Theme,
     state: &mut AddDialogState,
