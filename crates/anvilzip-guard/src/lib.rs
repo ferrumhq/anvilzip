@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod dir_budget;
 pub mod fs_guard;
 pub mod motw;
 pub mod parallel;
