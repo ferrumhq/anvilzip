@@ -973,6 +973,7 @@ fn window_title_for_location(location: &Location) -> String {
     }
 }
 
+mod drag;
 mod file_actions;
 mod inspect;
 mod modals;
