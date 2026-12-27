@@ -177,7 +177,7 @@ pub fn paste_local_items(sources: &[PathBuf], dest_dir: &Path) -> Result<Vec<Pat
         let Some(name) = src.file_name() else {
             continue;
         };
-        let target = unique_destination_path(dest_dir, &name.to_string_lossy());
+        let target = unique_destination_path(dest_dir, &name.to_string_lossy())?;
         let meta = fs::symlink_metadata(src)
             .map_err(|err| format!("Cannot access `{}`: {err}", src.display()))?;
         if meta.is_dir() {
@@ -239,7 +239,7 @@ pub fn move_local_items(sources: &[PathBuf], dest_dir: &Path) -> Result<Vec<Path
                 ));
             }
         }
-        let target = unique_destination_path(dest_dir, &name.to_string_lossy());
+        let target = unique_destination_path(dest_dir, &name.to_string_lossy())?;
         match fs::rename(src, &target) {
             Ok(()) => moved.push(target),
             Err(err) if is_cross_device_error(&err) => {
@@ -432,17 +432,27 @@ pub fn rename_selection_chars(name: &str, is_dir: bool) -> usize {
     name.chars().count()
 }
 
-fn unique_destination_path(dest_dir: &Path, name: &str) -> PathBuf {
+const MAX_COPY_SUFFIX: u32 = 9999;
+
+fn unique_destination_path(dest_dir: &Path, name: &str) -> Result<PathBuf, String> {
+    unique_destination_within(dest_dir, name, MAX_COPY_SUFFIX)
+}
+
+fn unique_destination_within(
+    dest_dir: &Path,
+    name: &str,
+    max_suffix: u32,
+) -> Result<PathBuf, String> {
     let candidate = dest_dir.join(name);
-    if !candidate.exists() {
-        return candidate;
+    if is_path_free(&candidate)? {
+        return Ok(candidate);
     }
     let path = Path::new(name);
     let stem = path
         .file_stem()
         .map_or(name, |s| s.to_str().unwrap_or(name));
     let ext = path.extension().and_then(|e| e.to_str());
-    for n in 1u32..=9999 {
+    for n in 1..=max_suffix {
         let suffix = if n == 1 {
             " - Copy".to_owned()
         } else {
@@ -453,11 +463,14 @@ fn unique_destination_path(dest_dir: &Path, name: &str) -> PathBuf {
             _ => format!("{stem}{suffix}"),
         };
         let next = dest_dir.join(next_name);
-        if !next.exists() {
-            return next;
+        if is_path_free(&next)? {
+            return Ok(next);
         }
     }
-    candidate
+    Err(format!(
+        "No free name is left for `{name}` in `{}`.",
+        dest_dir.display()
+    ))
 }
 
 /// Returns the first entry left out because it is a link or not a regular file.
