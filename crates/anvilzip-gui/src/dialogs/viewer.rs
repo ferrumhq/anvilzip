@@ -168,29 +168,22 @@ fn show_viewer_footer(
 ) {
     let is_external_card = matches!(state.data.payload, PreviewPayload::ExternalCard(_));
     modal_footer_right(ui, |ui| {
-        if is_external_card {
-            let open_ext =
-                Button::new(RichText::new("Open in external app").color(theme.on_accent))
-                    .fill(theme.accent)
-                    .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(4));
-            if ui.add(open_ext).clicked() {
-                *open_requested = true;
-            }
-            if ui.button("Close").clicked() {
-                *action = Some(ViewerAction::Close);
-            }
+        if ui.button("Close").clicked() {
+            *action = Some(ViewerAction::Close);
+        }
+        let open_ext = if is_external_card {
+            Button::new(RichText::new("Open in external app").color(theme.on_accent))
+                .fill(theme.accent)
+                .stroke(Stroke::NONE)
+                .corner_radius(CornerRadius::same(4))
         } else {
-            if ui.button("Close").clicked() {
-                *action = Some(ViewerAction::Close);
-            }
-            let open_ext = Button::new(RichText::new("Open in external app").color(theme.text))
+            Button::new(RichText::new("Open in external app").color(theme.text))
                 .fill(theme.control)
                 .stroke(Stroke::new(1.0, theme.line))
-                .corner_radius(CornerRadius::same(4));
-            if ui.add(open_ext).clicked() {
-                *open_requested = true;
-            }
+                .corner_radius(CornerRadius::same(4))
+        };
+        if ui.add(open_ext).clicked() {
+            *open_requested = true;
         }
     });
 }
@@ -224,6 +217,9 @@ fn show_dangerous_open_confirm(
             });
             ui.add_space(8.0);
             modal_footer_right(ui, |ui| {
+                if ui.button("Cancel").clicked() {
+                    state.confirm_dangerous_open = false;
+                }
                 let confirm_btn = Button::new(RichText::new("Open anyway").color(theme.danger))
                     .fill(theme.control)
                     .stroke(Stroke::new(1.0, theme.danger))
@@ -232,9 +228,6 @@ fn show_dangerous_open_confirm(
                     *action = Some(ViewerAction::OpenExternal(Box::new(
                         state.data.spec.with_force_external(),
                     )));
-                }
-                if ui.button("Cancel").clicked() {
-                    state.confirm_dangerous_open = false;
                 }
             });
         });

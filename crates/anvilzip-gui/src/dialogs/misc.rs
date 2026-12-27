@@ -92,6 +92,9 @@ pub fn show_password_dialog(
 
         ui.add_space(14.0);
         modal_footer_right(ui, |ui| {
+            if ui.button("Cancel").clicked() {
+                action = Some(PasswordAction::Cancel);
+            }
             let can_submit = !state.input.is_empty();
             let continue_btn = Button::new(RichText::new("Continue").color(theme.on_accent))
                 .fill(if can_submit {
@@ -105,9 +108,6 @@ pub fn show_password_dialog(
             {
                 let pwd = std::mem::take(&mut state.input);
                 action = Some(PasswordAction::Submit(pwd));
-            }
-            if ui.button("Cancel").clicked() {
-                action = Some(PasswordAction::Cancel);
             }
         });
     });

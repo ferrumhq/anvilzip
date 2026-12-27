@@ -284,6 +284,9 @@ fn render_extract_body(
 
     ui.add_space(14.0);
     modal_footer_right(ui, |ui| {
+        if ui.button("Cancel").clicked() {
+            action = Some(ExtractDialogAction::Cancel);
+        }
         let extract_btn = Button::new(RichText::new("Extract").color(theme.on_accent))
             .fill(theme.accent)
             .stroke(Stroke::NONE)
@@ -293,9 +296,6 @@ fn render_extract_body(
                 Ok(spec) => action = Some(ExtractDialogAction::Start(Box::new(spec))),
                 Err(msg) => state.error = Some(msg),
             }
-        }
-        if ui.button("Cancel").clicked() {
-            action = Some(ExtractDialogAction::Cancel);
         }
     });
     action
@@ -385,31 +385,6 @@ fn render_destination_quick_rows(ui: &mut Ui, theme: &Theme, state: &mut Extract
     }
 
     ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("Mode:").size(12.0).color(theme.text_2));
-        if mode_chip(
-            ui,
-            theme,
-            "Smart subfolder",
-            full_archive && state.create_archive_subdir,
-            full_archive,
-        ) {
-            state.create_archive_subdir = true;
-            state.error = None;
-        }
-        if mode_chip(
-            ui,
-            theme,
-            "Extract here (flat)",
-            !full_archive || !state.create_archive_subdir,
-            full_archive,
-        ) {
-            state.create_archive_subdir = false;
-            state.error = None;
-        }
-    });
-
-    ui.add_space(6.0);
     let parent_dir = state.parent_dir();
     ui.horizontal(|ui| {
         ui.label(
@@ -428,25 +403,6 @@ fn render_destination_quick_rows(ui: &mut Ui, theme: &Theme, state: &mut Extract
             }
         }
     });
-}
-
-fn mode_chip(ui: &mut Ui, theme: &Theme, label: &str, active: bool, enabled: bool) -> bool {
-    let fill = if active {
-        theme.selected
-    } else {
-        theme.control
-    };
-    let stroke = if active {
-        Stroke::new(1.0, theme.accent)
-    } else {
-        Stroke::new(1.0, theme.line)
-    };
-    let text_color = if enabled { theme.text } else { theme.text_off };
-    let btn = Button::new(RichText::new(label).size(12.0).color(text_color))
-        .fill(fill)
-        .stroke(stroke)
-        .corner_radius(CornerRadius::same(4));
-    ui.add_enabled(enabled, btn).clicked()
 }
 
 fn quick_chip(ui: &mut Ui, theme: &Theme, label: &str, current_dest: &str, target: &Path) -> bool {

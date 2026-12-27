@@ -111,6 +111,9 @@ pub fn show_new_folder_dialog(
 
         ui.add_space(14.0);
         modal_footer_right(ui, |ui| {
+            if ui.button("Cancel").clicked() {
+                action = Some(NewFolderAction::Cancel);
+            }
             let can_create = !state.name.trim().is_empty();
             let create_btn = Button::new(RichText::new("Create").color(theme.on_accent))
                 .fill(if can_create {
@@ -125,9 +128,6 @@ pub fn show_new_folder_dialog(
                     target: state.target.clone(),
                     name: state.name.clone(),
                 });
-            }
-            if ui.button("Cancel").clicked() {
-                action = Some(NewFolderAction::Cancel);
             }
         });
     });
@@ -214,6 +214,9 @@ pub fn show_delete_confirm_dialog(
 
         ui.add_space(14.0);
         modal_footer_right(ui, |ui| {
+            if ui.button("Cancel").clicked() {
+                action = Some(DeleteConfirmAction::Cancel);
+            }
             let confirm_label = if is_archive {
                 "Delete from archive"
             } else if is_permanent {
@@ -227,9 +230,6 @@ pub fn show_delete_confirm_dialog(
                 .corner_radius(CornerRadius::same(4));
             if ui.add(del_btn).clicked() || ui.input(|i| i.key_pressed(Key::Enter)) {
                 action = Some(DeleteConfirmAction::Confirm);
-            }
-            if ui.button("Cancel").clicked() {
-                action = Some(DeleteConfirmAction::Cancel);
             }
         });
     });

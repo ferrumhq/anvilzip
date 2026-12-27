@@ -324,6 +324,9 @@ fn render_add_body(
 
     ui.add_space(14.0);
     modal_footer_right(ui, |ui| {
+        if ui.button("Cancel").clicked() {
+            action = Some(AddDialogAction::Cancel);
+        }
         let can_create = !state.inputs.is_empty() && !state.output_path.trim().is_empty();
         let create_btn = Button::new(RichText::new("Create").color(theme.on_accent))
             .fill(if can_create {
@@ -338,9 +341,6 @@ fn render_add_body(
                 Ok(spec) => action = Some(AddDialogAction::Start(Box::new(spec))),
                 Err(msg) => state.error = Some(msg),
             }
-        }
-        if ui.button("Cancel").clicked() {
-            action = Some(AddDialogAction::Cancel);
         }
     });
     action
