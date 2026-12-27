@@ -122,6 +122,9 @@ fn rejects_reserved_windows_device_names() {
         "COM\u{00B2}",
         "LPT\u{00B3}.doc",
         "CON   .txt",
+        "CONIN$",
+        "conout$",
+        "CONIN$.txt",
     ] {
         assert!(
             matches!(
@@ -153,13 +156,20 @@ fn rejects_trailing_dot_or_space() {
 #[test]
 fn rejects_unicode_extension_spoofing_vectors() {
     // RLO (U+202E) extension reversal, ideographic space (U+3000) padding (CVE-2026-130067),
-    // NBSP (U+00A0), zero-width space (U+200B), and bidi isolate (U+2066).
+    // NBSP (U+00A0), zero-width space (U+200B), bidi isolate (U+2066), and letters or
+    // symbols that render as blank space.
     for (raw, expected_cp) in [
         ("invoice_\u{202E}fdp.exe", 0x202E),
         ("report.pdf\u{3000}\u{3000}.hta", 0x3000),
         ("photo.jpg\u{00A0}.scr", 0x00A0),
         ("doc\u{200B}.cmd", 0x200B),
         ("file\u{2066}.bat", 0x2066),
+        ("invoice.pdf\u{115F}\u{115F}.exe", 0x115F),
+        ("invoice.pdf\u{1160}\u{1160}.exe", 0x1160),
+        ("invoice.pdf\u{180E}\u{180E}.exe", 0x180E),
+        ("invoice.pdf\u{2800}\u{2800}.exe", 0x2800),
+        ("invoice.pdf\u{3164}\u{3164}.exe", 0x3164),
+        ("invoice.pdf\u{FFA0}\u{FFA0}.exe", 0xFFA0),
     ] {
         assert_eq!(
             SafeRelativePath::parse(raw),
@@ -167,6 +177,16 @@ fn rejects_unicode_extension_spoofing_vectors() {
                 code_point: expected_cp
             }),
             "expected UnicodeSpoofing for {raw:?}"
+        );
+    }
+}
+
+#[test]
+fn accepts_emoji_hangul_and_console_like_names() {
+    for raw in ["\u{2764}\u{FE0F}.png", "한글.txt", "CONIN.txt"] {
+        assert!(
+            SafeRelativePath::parse(raw).is_ok(),
+            "expected {raw:?} to be accepted"
         );
     }
 }
