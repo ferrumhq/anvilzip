@@ -543,11 +543,15 @@ impl AnvilZipApp {
 impl eframe::App for AnvilZipApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.poll_pending_list();
-        self.poll_folder_size_jobs(&ctx);
         self.poll_active_job(&ctx);
         self.sync_window_title(&ctx);
         let (theme, dark) = self.resolve_theme(&ctx);
+        if self.standalone_shell {
+            self.show_standalone_surface(ui, &ctx, &theme);
+            return;
+        }
+        self.poll_pending_list();
+        self.poll_folder_size_jobs(&ctx);
         self.system_icons.sync_environment(&ctx, dark);
         self.system_icons.poll(&ctx);
         self.handle_shortcuts(&ctx);

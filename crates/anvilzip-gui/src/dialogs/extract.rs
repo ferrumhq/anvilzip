@@ -204,7 +204,8 @@ pub fn show_extract_dialog(
         .frame(modal_frame(theme));
 
     let resp = modal.show(ctx, |ui| {
-        action = render_extract_body(ui, theme, state);
+        ui.set_width(500.0);
+        action = show_extract_content(ui, theme, state);
     });
 
     if resp.should_close() && action.is_none() {
@@ -213,13 +214,12 @@ pub fn show_extract_dialog(
     action
 }
 
-fn render_extract_body(
+pub fn show_extract_content(
     ui: &mut Ui,
     theme: &Theme,
     state: &mut ExtractDialogState,
 ) -> Option<ExtractDialogAction> {
     let mut action = None;
-    ui.set_width(500.0);
     ui.horizontal(|ui| {
         ui.add(Icon::Extract.image(20.0, theme.accent));
         ui.label(RichText::new("Extract").size(18.0).strong());
@@ -306,7 +306,8 @@ fn render_destination_picker(ui: &mut Ui, theme: &Theme, state: &mut ExtractDial
     ui.add_space(4.0);
     let mut submitted_enter = false;
     let has_history = !state.history.is_empty();
-    let input_w = if has_history { 318.0 } else { 396.0 };
+    let reserve = if has_history { 172.0 } else { 94.0 };
+    let input_w = (ui.available_width() - reserve).max(160.0);
 
     ui.horizontal(|ui| {
         let edit = ui.add(

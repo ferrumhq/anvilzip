@@ -34,6 +34,55 @@ pub enum GuiLaunchAction {
     TestArchives(Vec<PathBuf>),
 }
 
+impl GuiLaunchAction {
+    #[must_use]
+    pub const fn is_standalone_shell(&self) -> bool {
+        matches!(
+            self,
+            Self::AddInputs(_)
+                | Self::ExtractTo(_)
+                | Self::ExtractHere(_)
+                | Self::ExtractToSubdir(_)
+                | Self::QuickZip(_)
+                | Self::TestArchives(_)
+        )
+    }
+
+    #[must_use]
+    pub const fn initial_window_size(&self) -> [f32; 2] {
+        match self {
+            Self::Default | Self::SetupIntegration | Self::OpenPaths(_) => [1120.0, 720.0],
+            Self::AddInputs(_) => [600.0, 440.0],
+            Self::ExtractTo(_) => [560.0, 420.0],
+            Self::ExtractHere(_)
+            | Self::ExtractToSubdir(_)
+            | Self::QuickZip(_)
+            | Self::TestArchives(_) => [480.0, 220.0],
+        }
+    }
+
+    #[must_use]
+    pub const fn min_window_size(&self) -> [f32; 2] {
+        if self.is_standalone_shell() {
+            [380.0, 180.0]
+        } else {
+            [720.0, 460.0]
+        }
+    }
+
+    #[must_use]
+    pub const fn initial_window_title(&self) -> &'static str {
+        match self {
+            Self::Default | Self::SetupIntegration | Self::OpenPaths(_) => "AnvilZip",
+            Self::AddInputs(_) => "Add to archive \u{2014} AnvilZip",
+            Self::ExtractTo(_) => "Extract \u{2014} AnvilZip",
+            Self::ExtractHere(_) | Self::ExtractToSubdir(_) => "Extracting \u{2014} AnvilZip",
+            Self::QuickZip(_) => "Creating archive \u{2014} AnvilZip",
+            Self::TestArchives(_) => "Testing archive \u{2014} AnvilZip",
+        }
+    }
+}
+
 /// Classifies process arguments before initializing the GUI event loop.
 ///
 /// # Errors
@@ -714,6 +763,62 @@ mod tests {
                 parse_startup_mode(&invalid).is_err(),
                 "expected error for {invalid:?}"
             );
+        }
+    }
+
+    #[test]
+    fn standalone_shell_classification_sizes_and_titles_match_launch_actions() {
+        for full in [
+            GuiLaunchAction::Default,
+            GuiLaunchAction::SetupIntegration,
+            GuiLaunchAction::OpenPaths(vec![PathBuf::from("a.zip")]),
+        ] {
+            assert!(!full.is_standalone_shell());
+            assert_eq!(full.initial_window_size(), [1120.0, 720.0]);
+            assert_eq!(full.min_window_size(), [720.0, 460.0]);
+            assert_eq!(full.initial_window_title(), "AnvilZip");
+        }
+
+        let add = GuiLaunchAction::AddInputs(vec![PathBuf::from("a.txt")]);
+        assert!(add.is_standalone_shell());
+        assert_eq!(add.initial_window_size(), [600.0, 440.0]);
+        assert_eq!(add.min_window_size(), [380.0, 180.0]);
+        assert_eq!(
+            add.initial_window_title(),
+            "Add to archive \u{2014} AnvilZip"
+        );
+
+        let extract_to = GuiLaunchAction::ExtractTo(PathBuf::from("a.zip"));
+        assert!(extract_to.is_standalone_shell());
+        assert_eq!(extract_to.initial_window_size(), [560.0, 420.0]);
+        assert_eq!(extract_to.min_window_size(), [380.0, 180.0]);
+        assert_eq!(
+            extract_to.initial_window_title(),
+            "Extract \u{2014} AnvilZip"
+        );
+
+        for (action, expected_title) in [
+            (
+                GuiLaunchAction::ExtractHere(vec![PathBuf::from("a.zip")]),
+                "Extracting \u{2014} AnvilZip",
+            ),
+            (
+                GuiLaunchAction::ExtractToSubdir(vec![PathBuf::from("a.zip")]),
+                "Extracting \u{2014} AnvilZip",
+            ),
+            (
+                GuiLaunchAction::QuickZip(vec![PathBuf::from("a.txt")]),
+                "Creating archive \u{2014} AnvilZip",
+            ),
+            (
+                GuiLaunchAction::TestArchives(vec![PathBuf::from("a.zip")]),
+                "Testing archive \u{2014} AnvilZip",
+            ),
+        ] {
+            assert!(action.is_standalone_shell());
+            assert_eq!(action.initial_window_size(), [480.0, 220.0]);
+            assert_eq!(action.min_window_size(), [380.0, 180.0]);
+            assert_eq!(action.initial_window_title(), expected_title);
         }
     }
 }

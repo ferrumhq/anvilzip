@@ -103,13 +103,18 @@ fn main() -> ExitCode {
         cfg
     };
 
+    let mut viewport = ViewportBuilder::default()
+        .with_title(launch_action.initial_window_title())
+        .with_icon(icons::app_window_icon())
+        .with_decorations(true)
+        .with_inner_size(launch_action.initial_window_size())
+        .with_min_inner_size(launch_action.min_window_size());
+    if launch_action.is_standalone_shell() {
+        viewport = viewport.with_maximize_button(false);
+    }
+
     let options = eframe::NativeOptions {
-        viewport: ViewportBuilder::default()
-            .with_title("AnvilZip")
-            .with_icon(icons::app_window_icon())
-            .with_decorations(true)
-            .with_inner_size([1120.0, 720.0])
-            .with_min_inner_size([720.0, 460.0]),
+        viewport,
         #[cfg(windows)]
         wgpu_options,
         ..eframe::NativeOptions::default()

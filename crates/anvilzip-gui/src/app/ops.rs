@@ -435,7 +435,9 @@ impl AnvilZipApp {
         let Some(batch) = self.batch_queue.take() else {
             return;
         };
-        if let Some(dir) = &batch.refresh_dir {
+        if !self.standalone_shell
+            && let Some(dir) = &batch.refresh_dir
+        {
             self.refresh_local_dir_if_related(dir, ctx);
         }
         self.toast = Some(Toast::info(format_batch_summary(&batch)));
@@ -445,6 +447,8 @@ impl AnvilZipApp {
                 Some(existing) => format!("{existing} {details}"),
                 None => details,
             });
+        } else if self.standalone_shell && self.banner_error.is_none() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 
@@ -475,12 +479,20 @@ impl AnvilZipApp {
                     batch.succeeded += 1;
                     if finished.cancelling {
                         self.batch_queue = None;
-                        self.toast = Some(Toast::info("Operation cancelled"));
+                        if self.standalone_shell {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        } else {
+                            self.toast = Some(Toast::info("Operation cancelled"));
+                        }
                     } else {
                         self.advance_batch_queue(ctx);
                     }
                 } else {
                     self.handle_job_success(success, ctx);
+                    if self.standalone_shell && (finished.cancelling || self.banner_error.is_none())
+                    {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
                 }
             }
             Err(AnvilZipError::PasswordRequired | AnvilZipError::InvalidPassword)
@@ -502,7 +514,11 @@ impl AnvilZipApp {
             }
             Err(AnvilZipError::Io(err)) if err.kind() == io::ErrorKind::Interrupted => {
                 self.batch_queue = None;
-                self.toast = Some(Toast::info("Operation cancelled"));
+                if self.standalone_shell {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                } else {
+                    self.toast = Some(Toast::info("Operation cancelled"));
+                }
             }
             Err(err) => {
                 if let Some(batch) = self.batch_queue.as_mut() {
@@ -511,10 +527,16 @@ impl AnvilZipApp {
                         .push((finished.spec.archive_display_name(), err.to_string()));
                     if finished.cancelling {
                         self.batch_queue = None;
-                        self.toast = Some(Toast::info("Operation cancelled"));
+                        if self.standalone_shell {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        } else {
+                            self.toast = Some(Toast::info("Operation cancelled"));
+                        }
                     } else {
                         self.advance_batch_queue(ctx);
                     }
+                } else if self.standalone_shell && finished.cancelling {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 } else {
                     self.banner_error = Some(format!("{} failed: {err}", finished.title));
                 }
@@ -638,6 +660,9 @@ impl AnvilZipApp {
     }
 
     pub(super) fn refresh_local_dir_if_related(&mut self, changed_path: &Path, ctx: &Context) {
+        if self.standalone_shell {
+            return;
+        }
         let Location::LocalDir(current) = &self.location else {
             return;
         };

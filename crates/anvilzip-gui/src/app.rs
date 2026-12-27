@@ -41,7 +41,44 @@ struct OpenArchive {
     password: Option<Zeroizing<String>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StandalonePhase {
+    Add,
+    Extract,
+    Progress,
+    Password,
+    Error,
+}
+
+impl StandalonePhase {
+    pub(super) const fn inner_size(self) -> [f32; 2] {
+        match self {
+            Self::Add => [600.0, 440.0],
+            Self::Extract => [560.0, 420.0],
+            Self::Progress => [480.0, 220.0],
+            Self::Password => [420.0, 225.0],
+            Self::Error => [460.0, 210.0],
+        }
+    }
+}
+
+const fn initial_standalone_phase(launch: &GuiLaunchAction) -> Option<StandalonePhase> {
+    match launch {
+        GuiLaunchAction::AddInputs(_) => Some(StandalonePhase::Add),
+        GuiLaunchAction::ExtractTo(_) => Some(StandalonePhase::Extract),
+        GuiLaunchAction::ExtractHere(_)
+        | GuiLaunchAction::ExtractToSubdir(_)
+        | GuiLaunchAction::QuickZip(_)
+        | GuiLaunchAction::TestArchives(_) => Some(StandalonePhase::Progress),
+        GuiLaunchAction::Default
+        | GuiLaunchAction::SetupIntegration
+        | GuiLaunchAction::OpenPaths(_) => None,
+    }
+}
+
 pub struct AnvilZipApp {
+    standalone_shell: bool,
+    standalone_phase: Option<StandalonePhase>,
     settings: GuiSettings,
     theme_observer: SystemThemeObserver,
     last_theme: Option<(Theme, bool)>,
@@ -101,8 +138,13 @@ impl AnvilZipApp {
         let fallback_dir = dirs::home_dir()
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("."));
+        let standalone_shell = launch.is_standalone_shell();
+        let initial_title = launch.initial_window_title().to_owned();
+        let initial_phase = initial_standalone_phase(&launch);
 
         let mut app = Self {
+            standalone_shell,
+            standalone_phase: initial_phase,
             settings,
             theme_observer,
             last_theme: None,
@@ -111,7 +153,11 @@ impl AnvilZipApp {
             history: vec![Location::LocalDir(fallback_dir.clone())],
             history_index: 0,
             local_rows: Vec::new(),
-            system_volumes: list_system_volumes(),
+            system_volumes: if standalone_shell {
+                Vec::new()
+            } else {
+                list_system_volumes()
+            },
             folder_size_engine: FolderSizeEngine::new(cc.egui_ctx.clone()),
             folder_size_cache: FolderSizeCache::default(),
             folder_size_jobs: HashMap::new(),
@@ -147,7 +193,7 @@ impl AnvilZipApp {
             toast: None,
             settings_dialog: SettingsDialogState::default(),
             banner_error: None,
-            last_window_title: "AnvilZip".to_owned(),
+            last_window_title: initial_title,
         };
 
         app.resolve_theme(&cc.egui_ctx);
@@ -192,7 +238,9 @@ impl AnvilZipApp {
         self.history = vec![Location::LocalDir(dir_buf.clone())];
         self.history_index = 0;
         self.location = Location::LocalDir(dir_buf);
-        self.load_local_dir(dir, None, ctx);
+        if !self.standalone_shell {
+            self.load_local_dir(dir, None, ctx);
+        }
     }
 
     fn launch_extract_dialog_action(&mut self, archive: &Path, fallback_dir: &Path, ctx: &Context) {
@@ -387,7 +435,7 @@ impl AnvilZipApp {
             .map(|p| strip_verbatim_prefix(std::fs::canonicalize(&p).unwrap_or(p)))
             .collect();
         let Some(first) = canonical_paths.first() else {
-            self.load_local_dir(fallback_dir, None, ctx);
+            self.set_initial_local_dir(fallback_dir, ctx);
             self.banner_error = Some(
                 "Could not open Create Archive dialog: none of the specified paths exist."
                     .to_owned(),
@@ -461,10 +509,30 @@ impl AnvilZipApp {
     }
 
     pub(super) fn sync_window_title(&mut self, ctx: &Context) {
-        let title = window_title_for_location(&self.location);
+        let title = if self.standalone_shell {
+            self.standalone_window_title()
+        } else {
+            window_title_for_location(&self.location)
+        };
         if self.last_window_title != title {
             self.last_window_title.clone_from(&title);
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
+    }
+
+    fn standalone_window_title(&self) -> String {
+        if self.add_dialog.is_some() {
+            "Add to archive \u{2014} AnvilZip".to_owned()
+        } else if self.extract_dialog.is_some() {
+            "Extract \u{2014} AnvilZip".to_owned()
+        } else if self.password_dialog.is_some() {
+            "Enter password \u{2014} AnvilZip".to_owned()
+        } else if let Some(job) = &self.active_job {
+            format!("{} \u{2014} AnvilZip", job.title)
+        } else if self.banner_error.is_some() {
+            "Operation failed \u{2014} AnvilZip".to_owned()
+        } else {
+            "AnvilZip".to_owned()
         }
     }
 
@@ -920,8 +988,35 @@ mod tests {
 
     use anvilzip_types::ArchiveFormat;
 
-    use super::{should_probe_initial_file_as_archive, window_title_for_location};
+    use super::{
+        StandalonePhase, initial_standalone_phase, should_probe_initial_file_as_archive,
+        window_title_for_location,
+    };
     use crate::fs_model::Location;
+    use crate::launch::GuiLaunchAction;
+
+    #[test]
+    fn standalone_phase_sizes_and_initial_mapping_match_spec() {
+        assert_eq!(StandalonePhase::Add.inner_size(), [600.0, 440.0]);
+        assert_eq!(StandalonePhase::Extract.inner_size(), [560.0, 420.0]);
+        assert_eq!(StandalonePhase::Progress.inner_size(), [480.0, 220.0]);
+        assert_eq!(StandalonePhase::Password.inner_size(), [420.0, 225.0]);
+        assert_eq!(StandalonePhase::Error.inner_size(), [460.0, 210.0]);
+
+        assert_eq!(initial_standalone_phase(&GuiLaunchAction::Default), None);
+        assert_eq!(
+            initial_standalone_phase(&GuiLaunchAction::AddInputs(vec![PathBuf::from("a.txt")])),
+            Some(StandalonePhase::Add)
+        );
+        assert_eq!(
+            initial_standalone_phase(&GuiLaunchAction::ExtractTo(PathBuf::from("a.zip"))),
+            Some(StandalonePhase::Extract)
+        );
+        assert_eq!(
+            initial_standalone_phase(&GuiLaunchAction::QuickZip(vec![PathBuf::from("a.txt")])),
+            Some(StandalonePhase::Progress)
+        );
+    }
 
     #[test]
     fn initial_file_probe_skips_plain_and_system_files_but_keeps_containers() {
