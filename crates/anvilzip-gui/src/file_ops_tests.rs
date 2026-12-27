@@ -252,3 +252,21 @@ fn case_only_rename_never_overwrites_another_file() {
     assert_eq!(fs::read(&lower).expect("read lower"), b"lower");
     assert_eq!(fs::read(&upper).expect("read upper"), b"upper");
 }
+
+#[test]
+fn unique_destination_path_fails_once_every_name_is_taken() {
+    let tmp = TempDir::new().expect("temp dir");
+    let taken = ["a.txt", "a - Copy.txt", "a - Copy (2).txt"];
+    for name in taken {
+        fs::write(tmp.path().join(name), name).expect("write");
+    }
+
+    assert!(unique_destination_within(tmp.path(), "a.txt", 2).is_err());
+
+    for name in taken {
+        assert_eq!(
+            fs::read_to_string(tmp.path().join(name)).expect("read"),
+            name
+        );
+    }
+}
