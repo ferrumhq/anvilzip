@@ -9,12 +9,10 @@ use anvilzip_types::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::dir_budget::create_verified_dir;
+use crate::dir_budget::{check_entry_count, create_verified_dir};
 #[cfg(windows)]
 use crate::fs_guard::is_windows_reparse_point;
-use crate::fs_guard::{
-    ensure_parent_dirs_cached, open_guarded_dest_file, resolve_within_root_with_hint,
-};
+use crate::fs_guard::{open_guarded_dest_file, resolve_within_root_with_hint};
 use crate::motw::{MotwTag, read_motw};
 use crate::quota::{QuotaConfig, QuotaWriter};
 
@@ -88,6 +86,7 @@ pub const fn compute_adaptive_reserve(total_volume_bytes: u64) -> u64 {
 pub struct ExtractionPolicy {
     pub max_entry_bytes: Option<u64>,
     pub max_total_bytes: Option<u64>,
+    /// Caps archive entries plus the parent directories created implicitly for them.
     pub max_entries: Option<u64>,
     pub max_compression_ratio: Option<u64>,
     pub ratio_check_min_bytes: u64,
@@ -147,6 +146,7 @@ impl ExtractionPolicy {
 pub struct GuardContext {
     pub(crate) canonical_root: PathBuf,
     pub(crate) verified_dirs: HashSet<PathBuf>,
+    pub(crate) implicit_dirs: HashSet<PathBuf>,
     pub(crate) canonicalize_restricted: bool,
     pub(crate) policy: ExtractionPolicy,
     pub(crate) entries_seen: u64,
@@ -165,6 +165,7 @@ impl fmt::Debug for GuardContext {
         f.debug_struct("GuardContext")
             .field("canonical_root", &self.canonical_root)
             .field("verified_dirs_count", &self.verified_dirs.len())
+            .field("implicit_dirs_count", &self.implicit_dirs.len())
             .field("canonicalize_restricted", &self.canonicalize_restricted)
             .field("policy", &self.policy)
             .field("entries_seen", &self.entries_seen)
@@ -216,6 +217,7 @@ impl GuardContext {
         Ok(Self {
             canonical_root,
             verified_dirs: HashSet::new(),
+            implicit_dirs: HashSet::new(),
             canonicalize_restricted,
             policy,
             entries_seen: 0,
@@ -353,15 +355,11 @@ impl GuardContext {
 
     fn validate_entry_policy(&mut self, entry: &EntryMetadata) -> Result<()> {
         self.entries_seen = self.entries_seen.saturating_add(1);
-        if let Some(max_entries) = self.policy.max_entries
-            && self.entries_seen > max_entries
-        {
-            return Err(AnvilZipError::QuotaExceeded {
-                kind: QuotaKind::EntryCount,
-                limit: max_entries,
-                observed: self.entries_seen,
-            });
-        }
+        check_entry_count(
+            self.policy.max_entries,
+            self.entries_seen,
+            self.implicit_dirs.len() as u64,
+        )?;
 
         match &entry.kind {
             EntryKind::Symlink { target } if !self.policy.allow_symlinks => {
@@ -429,7 +427,8 @@ impl GuardContext {
     /// # Errors
     ///
     /// Returns [`AnvilZipError::RootEscape`] if any directory component is a symlink or
-    /// reparse point, or [`AnvilZipError::Io`] on filesystem errors.
+    /// reparse point, [`AnvilZipError::QuotaExceeded`] if the created directories exceed
+    /// `max_entries`, or [`AnvilZipError::Io`] on filesystem errors.
     pub fn precreate_parent_dirs<'a>(
         &mut self,
         paths: impl IntoIterator<Item = &'a SafeRelativePath>,
@@ -464,6 +463,9 @@ impl GuardContext {
                 if state.is_dir {
                     self.verified_dirs.insert(current.clone());
                 }
+                if state.created {
+                    self.charge_dir(&current)?;
+                }
             }
         }
         Ok(())
@@ -475,13 +477,11 @@ impl GuardContext {
     ///
     /// Returns policy, root-escape, or filesystem I/O errors.
     pub fn create_directory(&mut self, entry: &EntryMetadata) -> Result<PathBuf> {
+        // An explicit entry claims a directory already charged as implicit.
+        self.implicit_dirs
+            .remove(&entry.path.join_onto(&self.canonical_root));
         self.validate_entry_policy(entry)?;
-        let target = ensure_parent_dirs_cached(
-            &self.canonical_root,
-            &entry.path,
-            &mut self.verified_dirs,
-            &mut self.canonicalize_restricted,
-        )?;
+        let target = self.ensure_parents(&entry.path)?;
         if !self.verified_dirs.contains(&target) {
             let state = create_verified_dir(
                 &target,
@@ -523,12 +523,7 @@ impl GuardContext {
     pub fn create_file(&mut self, entry: &EntryMetadata) -> Result<GuardedFile<'_>> {
         self.validate_entry_policy(entry)?;
         self.check_free_space(0, true)?;
-        let dest_path = ensure_parent_dirs_cached(
-            &self.canonical_root,
-            &entry.path,
-            &mut self.verified_dirs,
-            &mut self.canonicalize_restricted,
-        )?;
+        let dest_path = self.ensure_parents(&entry.path)?;
         let (target_writer, skipped) =
             self.open_guarded_writer(&dest_path, entry.uncompressed_size)?;
 

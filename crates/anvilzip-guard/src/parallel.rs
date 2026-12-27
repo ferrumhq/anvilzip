@@ -10,7 +10,7 @@ use anvilzip_types::{
 };
 use tracing::warn;
 
-use crate::dir_budget::create_verified_dir;
+use crate::dir_budget::{SessionDirs, check_entry_count, create_verified_dir};
 use crate::fs_guard::open_guarded_dest_file;
 use crate::motw::{MotwTag, apply_motw_before_close};
 use crate::policy::{
@@ -28,7 +28,9 @@ use crate::quota::{QuotaConfig, QuotaWriter, extract_anvilzip_error};
 pub struct ParallelGuard<'a> {
     canonical_root: &'a Path,
     preverified_dirs: &'a HashSet<PathBuf>,
-    extra_verified: Mutex<HashSet<PathBuf>>,
+    session_dirs: Mutex<SessionDirs>,
+    /// Lock-free mirror of `session_dirs.implicit.len()`, written only under that mutex.
+    implicit_count: AtomicU64,
     canonicalize_restricted: AtomicBool,
     policy: &'a ExtractionPolicy,
     source_motw: Option<&'a MotwTag>,
@@ -67,11 +69,16 @@ impl GuardContext {
             .as_ref()
             .map_or((true, 0), |g| (g.checked_initial, g.bytes_since_check));
         let progress_cb = self.progress_cb.take();
+        let implicit = std::mem::take(&mut self.implicit_dirs);
 
         let session = ParallelGuard {
             canonical_root: &self.canonical_root,
             preverified_dirs: &self.verified_dirs,
-            extra_verified: Mutex::new(HashSet::new()),
+            implicit_count: AtomicU64::new(implicit.len() as u64),
+            session_dirs: Mutex::new(SessionDirs {
+                verified: HashSet::new(),
+                implicit,
+            }),
             canonicalize_restricted: AtomicBool::new(self.canonicalize_restricted),
             policy: &self.policy,
             source_motw: self.source_motw.as_ref(),
@@ -106,8 +113,9 @@ impl GuardContext {
         if let Some(m) = session.progress_cb {
             self.progress_cb = Some(into_inner_or_recover(m, "progress_cb"));
         }
-        let extra = into_inner_or_recover(session.extra_verified, "extra_verified");
-        self.verified_dirs.extend(extra);
+        let dirs = into_inner_or_recover(session.session_dirs, "session_dirs");
+        self.implicit_dirs = dirs.implicit;
+        self.verified_dirs.extend(dirs.verified);
 
         result
     }
@@ -146,19 +154,25 @@ impl ParallelGuard<'_> {
     ///
     /// Returns policy, root-escape, or filesystem I/O errors.
     pub fn create_directory(&self, entry: &EntryMetadata) -> Result<()> {
-        self.validate_entry_common(entry, None)?;
-        if !matches!(entry.kind, EntryKind::Directory) {
-            return Err(AnvilZipError::Io(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("expected directory entry for `{}`", entry.path),
-            )));
-        }
-
         let target = entry.path.join_onto(self.canonical_root);
-        if !self.preverified_dirs.contains(&target) {
-            let mut extra = lock_or_recover(&self.extra_verified, "extra_verified");
-            if !extra.contains(&target) {
-                self.create_session_dirs(&mut extra, entry.path.components())?;
+        {
+            // Held for the whole operation so a writer thread cannot charge this
+            // directory between the credit and its creation.
+            let mut dirs = lock_or_recover(&self.session_dirs, "session_dirs");
+            if dirs.implicit.remove(&target) {
+                self.implicit_count
+                    .store(dirs.implicit.len() as u64, Ordering::SeqCst);
+            }
+            self.validate_entry_common(entry, None)?;
+            if !matches!(entry.kind, EntryKind::Directory) {
+                return Err(AnvilZipError::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("expected directory entry for `{}`", entry.path),
+                )));
+            }
+            if !self.preverified_dirs.contains(&target) && !dirs.verified.contains(&target) {
+                let parents = entry.path.components().count().saturating_sub(1);
+                self.create_session_dirs(&mut dirs, entry.path.components(), parents)?;
             }
         }
 
@@ -262,16 +276,11 @@ impl ParallelGuard<'_> {
     }
 
     fn validate_entry_common(&self, entry: &EntryMetadata, actual_len: Option<u64>) -> Result<()> {
-        let seen = self.entries_seen.fetch_add(1, Ordering::Relaxed) + 1;
-        if let Some(max_entries) = self.policy.max_entries
-            && seen > max_entries
-        {
-            return Err(AnvilZipError::QuotaExceeded {
-                kind: QuotaKind::EntryCount,
-                limit: max_entries,
-                observed: seen,
-            });
-        }
+        // SeqCst pairs with `create_session_dirs`: of two racing updates to the shared
+        // budget, at least one observes both.
+        let seen = self.entries_seen.fetch_add(1, Ordering::SeqCst) + 1;
+        let implicit = self.implicit_count.load(Ordering::SeqCst);
+        check_entry_count(self.policy.max_entries, seen, implicit)?;
 
         match &entry.kind {
             EntryKind::Symlink { target } if !self.policy.allow_symlinks => {
@@ -428,32 +437,43 @@ impl ParallelGuard<'_> {
             return Ok(dest_path);
         }
 
-        let mut extra = lock_or_recover(&self.extra_verified, "extra_verified");
-        if extra.contains(parent) {
+        let mut dirs = lock_or_recover(&self.session_dirs, "session_dirs");
+        if dirs.verified.contains(parent) {
             return Ok(dest_path);
         }
 
         let components: Vec<&str> = rel.components().collect();
         if let Some((_, parents)) = components.split_last() {
-            self.create_session_dirs(&mut extra, parents.iter().copied())?;
+            self.create_session_dirs(&mut dirs, parents.iter().copied(), parents.len())?;
         }
         Ok(dest_path)
     }
 
+    /// Walks `components` below the root; newly created ones among the first `charged`
+    /// count against the entry quota.
     fn create_session_dirs<'c>(
         &self,
-        extra: &mut HashSet<PathBuf>,
+        dirs: &mut SessionDirs,
         components: impl Iterator<Item = &'c str>,
+        charged: usize,
     ) -> Result<()> {
         let mut restricted = self.canonicalize_restricted.load(Ordering::Relaxed);
         let mut current = self.canonical_root.to_path_buf();
-        for component in components {
+        for (index, component) in components.enumerate() {
             current.push(component);
-            if self.preverified_dirs.contains(&current) || extra.contains(&current) {
+            if self.preverified_dirs.contains(&current) || dirs.verified.contains(&current) {
                 continue;
             }
-            if create_verified_dir(&current, self.canonical_root, &mut restricted)?.is_dir {
-                extra.insert(current.clone());
+            let state = create_verified_dir(&current, self.canonical_root, &mut restricted)?;
+            if state.is_dir {
+                dirs.verified.insert(current.clone());
+            }
+            if state.created && index < charged {
+                dirs.implicit.insert(current.clone());
+                let implicit = dirs.implicit.len() as u64;
+                self.implicit_count.store(implicit, Ordering::SeqCst);
+                let seen = self.entries_seen.load(Ordering::SeqCst);
+                check_entry_count(self.policy.max_entries, seen, implicit)?;
             }
         }
         if restricted {
