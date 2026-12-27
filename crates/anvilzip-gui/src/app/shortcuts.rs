@@ -155,7 +155,7 @@ impl AnvilZipApp {
                 GlobalShortcut::Forward => self.go_forward(ctx),
                 GlobalShortcut::Up => self.go_up(ctx),
                 GlobalShortcut::Add => self.open_add_dialog(ctx),
-                GlobalShortcut::Extract => self.open_extract_dialog(),
+                GlobalShortcut::Extract => self.open_extract_dialog(ctx),
                 GlobalShortcut::ExtractHere => self.start_extract_here(ctx),
                 GlobalShortcut::Test => self.start_test_archive(ctx),
                 GlobalShortcut::View => self.start_view_selected(ctx),

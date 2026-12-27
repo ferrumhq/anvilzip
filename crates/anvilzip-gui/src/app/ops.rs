@@ -90,6 +90,28 @@ impl AnvilZipApp {
         }
     }
 
+    pub(super) fn selected_archives(&self) -> Vec<(PathBuf, ArchiveFormat)> {
+        if !matches!(self.location, Location::LocalDir(_)) || self.selected.is_empty() {
+            return Vec::new();
+        }
+        let mut archives = Vec::new();
+        let mut matched_any = false;
+        for row in &self.visible_rows {
+            if !self.selected.contains(&row.key) {
+                continue;
+            }
+            matched_any = true;
+            if let RowKind::Archive(format) = row.kind
+                && let Some(path) = &row.local_path
+            {
+                archives.push((path.clone(), format));
+            } else {
+                return Vec::new();
+            }
+        }
+        if matched_any { archives } else { Vec::new() }
+    }
+
     pub(super) fn can_extract_current(&self) -> bool {
         if self.open_archive.is_some() {
             if self.selected.is_empty() {
@@ -100,16 +122,11 @@ impl AnvilZipApp {
                 .iter()
                 .any(|r| self.selected.contains(&r.key));
         }
-        if !matches!(self.location, Location::LocalDir(_)) || self.selected.len() != 1 {
-            return false;
-        }
-        let Some(key) = self.selected.iter().next() else {
-            return false;
-        };
-        self.visible_rows
-            .iter()
-            .find(|r| &r.key == key)
-            .is_some_and(|r| matches!(r.kind, crate::fs_model::RowKind::Archive(_)))
+        !self.selected_archives().is_empty()
+    }
+
+    pub(super) fn can_test_current(&self) -> bool {
+        self.open_archive.is_some() || !self.selected_archives().is_empty()
     }
 
     pub(super) fn resolve_extract_target(&self) -> Option<ExtractTarget> {
@@ -320,8 +337,12 @@ impl AnvilZipApp {
         self.add_dialog = Some(AddDialogState::new(inputs, &default_dir, &self.settings));
     }
 
-    pub(super) fn open_extract_dialog(&mut self) {
-        if self.active_job.is_some() {
+    pub(super) fn open_extract_dialog(&mut self, ctx: &Context) {
+        if self.is_busy() {
+            return;
+        }
+        if self.open_archive.is_none() && self.selected_archives().len() > 1 {
+            self.start_extract_to_subdir(ctx);
             return;
         }
         let Some(target) = self.resolve_extract_target() else {
@@ -347,8 +368,48 @@ impl AnvilZipApp {
     }
 
     pub(super) fn start_extract_here(&mut self, ctx: &Context) {
-        if self.active_job.is_some() {
+        self.start_extract_immediate(false, ctx);
+    }
+
+    pub(super) fn start_extract_to_subdir(&mut self, ctx: &Context) {
+        self.start_extract_immediate(true, ctx);
+    }
+
+    fn start_extract_immediate(&mut self, smart_subdir: bool, ctx: &Context) {
+        if self.is_busy() {
             return;
+        }
+        if self.open_archive.is_none()
+            && let Location::LocalDir(dir) = self.location.clone()
+        {
+            let archives = self.selected_archives();
+            if archives.len() > 1 {
+                let policy = self.extraction_policy_from_settings();
+                let allow_degraded_sandbox = self.settings.allow_degraded_sandbox;
+                let specs: Vec<JobSpec> = archives
+                    .into_iter()
+                    .map(|(archive_path, format)| {
+                        let destination = archive_path
+                            .parent()
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .map_or_else(|| dir.clone(), Path::to_path_buf);
+                        JobSpec::Extract(ExtractJobSpec {
+                            archive_path,
+                            format: Some(format),
+                            destination,
+                            smart_subdir,
+                            entries: Vec::new(),
+                            expected_bytes: None,
+                            policy: policy.clone(),
+                            allow_degraded_sandbox,
+                            password: None,
+                            open_destination: false,
+                        })
+                    })
+                    .collect();
+                self.start_batch_jobs(BatchJobKind::Extract, specs, Some(dir), ctx);
+                return;
+            }
         }
         let Some(target) = self.resolve_extract_target() else {
             return;
@@ -362,7 +423,7 @@ impl AnvilZipApp {
             archive_path: target.archive_path,
             format: target.format,
             destination,
-            smart_subdir: false,
+            smart_subdir,
             entries: target.entries,
             expected_bytes: target.expected_bytes,
             policy: self.extraction_policy_from_settings(),
@@ -374,8 +435,28 @@ impl AnvilZipApp {
     }
 
     pub(super) fn start_test_archive(&mut self, ctx: &Context) {
-        if self.active_job.is_some() {
+        if self.is_busy() {
             return;
+        }
+        if self.open_archive.is_none() {
+            let archives = self.selected_archives();
+            if archives.len() > 1 {
+                let allow_degraded_sandbox = self.settings.allow_degraded_sandbox;
+                let specs: Vec<JobSpec> = archives
+                    .into_iter()
+                    .map(|(archive_path, format)| {
+                        JobSpec::Test(TestJobSpec {
+                            archive_path,
+                            format: Some(format),
+                            expected_bytes: None,
+                            password: None,
+                            allow_degraded_sandbox,
+                        })
+                    })
+                    .collect();
+                self.start_batch_jobs(BatchJobKind::Test, specs, None, ctx);
+                return;
+            }
         }
         let Some(target) = self.resolve_test_target() else {
             return;

@@ -13,9 +13,12 @@ pub enum AccentCommand {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct CommandCaps {
     pub can_add: bool,
     pub can_extract: bool,
+    pub can_test: bool,
+    pub can_delete: bool,
 }
 
 pub struct ToolbarState {
@@ -30,6 +33,9 @@ pub enum ToolbarAction {
     OpenArchive,
     ExtractDialog,
     ExtractHere,
+    ExtractToSubdir,
+    TestArchive,
+    DeleteSelected,
     ViewFile,
     OpenInfo,
     FocusFind,
@@ -75,6 +81,19 @@ pub fn show_command_bar(
                 if let Some(extract_action) = show_extract_split_button(ui, theme, state, settings)
                 {
                     action = Some(extract_action);
+                }
+
+                if command_button(
+                    ui,
+                    theme,
+                    settings.toolbar_style,
+                    CommandIcon::Svg(Icon::Test),
+                    "Test",
+                    "Test archive integrity (Alt+T)",
+                    state.commands.can_test,
+                    false,
+                ) {
+                    action = Some(ToolbarAction::TestArchive);
                 }
 
                 ui.separator();
@@ -125,6 +144,19 @@ fn show_secondary_command_groups(
         false,
     ) {
         action = Some(ToolbarAction::OpenArchive);
+    }
+
+    if command_button(
+        ui,
+        theme,
+        settings.toolbar_style,
+        CommandIcon::Svg(Icon::Delete),
+        "Delete",
+        "Delete selected items (Del)",
+        state.commands.can_delete,
+        false,
+    ) {
+        action = Some(ToolbarAction::DeleteSelected);
     }
 
     ui.separator();
@@ -243,6 +275,10 @@ fn show_extract_split_button(
         egui::Popup::from_toggle_button_response(&arrow_resp).show(|ui| {
             if menu_item(ui, "Extract here", "Alt+W", true) {
                 action = Some(ToolbarAction::ExtractHere);
+                ui.close();
+            }
+            if menu_item(ui, "Extract to subfolder", "", true) {
+                action = Some(ToolbarAction::ExtractToSubdir);
                 ui.close();
             }
             if menu_item(ui, "Extract to...", "Alt+E", true) {

@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use anvilzip_types::ArchiveFormat;
+use egui::text::{CCursor, CCursorRange};
 use egui::{Button, Context, CornerRadius, Id, Key, Modal, RichText, Stroke, TextEdit};
 
 use super::misc::{modal_footer_right, modal_frame};
@@ -90,15 +91,21 @@ pub fn show_new_folder_dialog(
         );
         ui.add_space(10.0);
 
-        let edit = ui.add(
-            TextEdit::singleline(&mut state.name)
-                .desired_width(380.0)
-                .hint_text("Folder name"),
-        );
+        let mut output = TextEdit::singleline(&mut state.name)
+            .desired_width(380.0)
+            .hint_text("Folder name")
+            .show(ui);
         if !state.focus_requested {
-            edit.request_focus();
+            output.response.request_focus();
+            let len = state.name.chars().count();
+            output
+                .state
+                .cursor
+                .set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(len))));
+            output.state.store(ui.ctx(), output.response.id);
             state.focus_requested = true;
         }
+        let edit = output.response;
         if edit.changed() {
             state.error = None;
         }
