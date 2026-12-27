@@ -1,7 +1,6 @@
 use std::collections::VecDeque;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use anvilzip_types::{AnvilZipError, ArchiveFormat, SafeRelativePath};
 use egui::{Align2, Area, Context, CornerRadius, Frame, Id, Margin, Order, RichText, Stroke};
@@ -13,7 +12,7 @@ use super::{AnvilZipApp, Location};
 use crate::clipboard;
 use crate::dialogs::extract::KnownArchiveRoot;
 use crate::dialogs::{AddDialogState, ExtractDialogState, PasswordDialogState, ViewerState};
-use crate::fs_model::{RowKind, detect_openable_archive, format_size, strip_verbatim_prefix};
+use crate::fs_model::{RowKind, detect_openable_archive, format_size};
 use crate::jobs::{
     ActiveJob, ExtractJobSpec, JobSpec, JobSuccess, TestJobSpec, Toast, file_name_string,
 };
@@ -23,8 +22,6 @@ use crate::mutate::{
 use crate::pack::{SevenZMode, ZipMode, default_pack_threads};
 use crate::theme::Theme;
 use crate::viewer::ViewOutcome;
-
-const SELF_DROP_SUPPRESS_WINDOW: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum BatchJobKind {
@@ -800,7 +797,7 @@ impl AnvilZipApp {
                 });
         }
 
-        if dropped.is_empty() || self.is_self_drop(&dropped) {
+        if dropped.is_empty() {
             return;
         }
 
@@ -837,23 +834,6 @@ impl AnvilZipApp {
         } else {
             self.open_add_dialog_with_inputs(dropped);
         }
-    }
-}
-
-impl AnvilZipApp {
-    fn is_self_drop(&self, dropped: &[PathBuf]) -> bool {
-        self.last_outbound_drag
-            .as_ref()
-            .is_some_and(|(recent_paths, timestamp)| {
-                timestamp.elapsed() <= SELF_DROP_SUPPRESS_WINDOW
-                    && !recent_paths.is_empty()
-                    && dropped.iter().all(|path| {
-                        let norm = normalize_compare_path(path);
-                        recent_paths
-                            .iter()
-                            .any(|recent| normalize_compare_path(recent) == norm)
-                    })
-            })
     }
 }
 
@@ -899,8 +879,4 @@ fn format_batch_failures(failed: &[(String, String)]) -> String {
     } else {
         format!("Failed ({}): {}.", failed.len(), shown.join("; "))
     }
-}
-
-fn normalize_compare_path(path: &Path) -> PathBuf {
-    strip_verbatim_prefix(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
 }
