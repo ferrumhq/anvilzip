@@ -1,14 +1,16 @@
 #![allow(clippy::unwrap_used)]
 
 use std::fs;
+use std::io;
 use std::path::PathBuf;
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, mpsc};
 use std::thread;
+use std::time::Duration;
 
 use anvilzip_formats::zip::{ZipPackOptions, pack_directory as pack_zip};
 use anvilzip_guard::ExtractionPolicy;
 use anvilzip_sandbox::{Broker, SandboxConfig};
-use anvilzip_types::ArchiveFormat;
+use anvilzip_types::{AnvilZipError, ArchiveFormat};
 use tempfile::TempDir;
 
 fn test_broker() -> Broker {
@@ -58,6 +60,24 @@ fn broker_worker_self_test_enforces_os_isolation() {
             "expected Landlock to be active on Linux: {report:?}"
         );
     }
+}
+
+#[test]
+fn broker_bounds_wait_for_worker_that_lingers_after_reply() {
+    let worker_bin = PathBuf::from(env!("CARGO_BIN_EXE_anvilzip-worker"));
+    let mut config = SandboxConfig::with_worker_binary(worker_bin);
+    config.worker_args = vec!["--linger-after-reply".to_owned()];
+
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || tx.send(Broker::new(config).self_test(None)).unwrap());
+    let result = rx
+        .recv_timeout(Duration::from_secs(45))
+        .expect("broker must not wait forever for a worker that already replied");
+
+    assert!(
+        matches!(&result, Err(AnvilZipError::Io(e)) if e.kind() == io::ErrorKind::TimedOut),
+        "expected a TimedOut I/O error, got {result:?}"
+    );
 }
 
 #[test]
