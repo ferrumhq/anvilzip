@@ -20,42 +20,77 @@ pub enum DragOutEffects {
     CopyOrMove,
 }
 
+/// What releasing the drag over a [`DragZone`] does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DragZoneAction {
+    MoveOrCopy,
+    Add,
+}
+
+/// Drop target inside the source window, in physical pixels of its client area.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DragZone {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+    pub name: String,
+    pub action: DragZoneAction,
+}
+
+pub struct DragRequest<'a> {
+    /// For archive entries these are the planned staging paths, created by `materialize`.
+    pub paths: Vec<PathBuf>,
+    /// Picks the drag image: the paths may not exist yet.
+    pub first_is_dir: bool,
+    pub effects: DragOutEffects,
+    pub zones: Vec<DragZone>,
+    pub highlight_rgb: [u8; 3],
+    /// Runs at most once, after the button is released over a foreign window that accepts
+    /// the drop. Never runs for a release over the source window.
+    pub materialize: Option<Box<dyn FnOnce() -> Result<()> + 'a>>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DragOutOutcome {
     Copied,
     Moved,
     Cancelled,
+    /// Released over the source window; `zone` indexes [`DragRequest::zones`].
+    ReleasedOnSelf {
+        zone: Option<usize>,
+        copy: bool,
+    },
     Unsupported,
 }
 
-pub enum DragOutSource<'a> {
-    Paths(&'a [PathBuf]),
-    Lazy(Box<dyn FnOnce() -> Result<Vec<PathBuf>> + 'a>),
-}
-
-/// Starts a native OS file drag-and-drop operation for `source`.
+/// Starts a native OS file drag-and-drop operation and blocks until it ends.
 ///
-/// Must only be invoked from the GUI main thread (never inside `--internal-sandbox-worker`).
-/// On Windows, runs OLE `DoDragDrop` with `CF_HDROP` (and `Preferred DropEffect` for `CopyOnly`),
-/// evaluating [`DragOutSource::Lazy`] at most once when the drop target requests file paths.
+/// Must only be invoked from the GUI main thread (never inside `--internal-sandbox-worker`),
+/// while the left mouse button is held over the source window.
 /// On non-Windows platforms, returns [`DragOutOutcome::Unsupported`].
 ///
 /// # Errors
 ///
-/// Returns an error if OLE initialization fails or if evaluating [`DragOutSource::Lazy`] fails.
-pub fn start_os_file_drag(
-    source: DragOutSource<'_>,
-    effects: DragOutEffects,
-) -> Result<DragOutOutcome> {
+/// Returns an error if OLE or the data object cannot be set up, if the thread has no window
+/// to drag from, or if [`DragRequest::materialize`] fails.
+pub fn start_os_file_drag(request: DragRequest<'_>) -> Result<DragOutOutcome> {
     #[cfg(windows)]
     {
-        windows::start_os_file_drag(source, effects)
+        windows::start_os_file_drag(request)
     }
     #[cfg(not(windows))]
     {
-        drop((source, effects));
+        drop(request);
         Ok(DragOutOutcome::Unsupported)
     }
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn hit_zone(zones: &[DragZone], x: i32, y: i32) -> Option<usize> {
+    zones
+        .iter()
+        .position(|z| x >= z.left && x < z.right && y >= z.top && y < z.bottom)
 }
 
 #[cfg(any(windows, test))]
@@ -199,5 +234,26 @@ mod tests {
         assert_eq!(u32::from_le_bytes(payload[0..4].try_into().unwrap()), 20);
         assert_eq!(i32::from_le_bytes(payload[16..20].try_into().unwrap()), 1);
         assert_eq!(&payload[20..24], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn hit_zone_excludes_right_and_bottom_edges() {
+        let zone = |top, bottom| DragZone {
+            left: 10,
+            top,
+            right: 100,
+            bottom,
+            name: String::new(),
+            action: DragZoneAction::Add,
+        };
+        let zones = [zone(20, 50), zone(50, 80)];
+
+        assert_eq!(hit_zone(&zones, 10, 20), Some(0));
+        assert_eq!(hit_zone(&zones, 99, 49), Some(0));
+        assert_eq!(hit_zone(&zones, 10, 50), Some(1));
+        assert_eq!(hit_zone(&zones, 100, 30), None);
+        assert_eq!(hit_zone(&zones, 9, 30), None);
+        assert_eq!(hit_zone(&zones, 50, 80), None);
+        assert_eq!(hit_zone(&[], 50, 30), None);
     }
 }

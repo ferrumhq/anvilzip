@@ -1,13 +1,11 @@
-use std::cell::RefCell;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
-use std::time::Instant;
 
 use anvilzip_sandbox::{
-    Broker, DragOutEffects, DragOutOutcome, DragOutSource, SandboxConfig, SecureTempDir,
+    Broker, DragOutEffects, DragOutOutcome, DragRequest, SandboxConfig, SecureTempDir,
     start_os_file_drag,
 };
-use anvilzip_types::SafeRelativePath;
+use anvilzip_types::{AnvilZipError, Result, SafeRelativePath};
 use egui::Context;
 use tracing::warn;
 
@@ -143,9 +141,14 @@ impl AnvilZipApp {
                 if paths.is_empty() {
                     return;
                 }
-                let result =
-                    start_os_file_drag(DragOutSource::Paths(&paths), DragOutEffects::CopyOrMove);
-                self.last_outbound_drag = Some((paths.clone(), Instant::now()));
+                let result = start_os_file_drag(DragRequest {
+                    first_is_dir: paths[0].is_dir(),
+                    paths: paths.clone(),
+                    effects: DragOutEffects::CopyOrMove,
+                    zones: Vec::new(),
+                    highlight_rgb: [0; 3],
+                    materialize: None,
+                });
                 match result {
                     Ok(DragOutOutcome::Moved) => {
                         for path in &paths {
@@ -155,7 +158,11 @@ impl AnvilZipApp {
                         self.folder_size_cache.invalidate_path(&current_dir);
                         self.refresh_current_dir(ctx);
                     }
-                    Ok(DragOutOutcome::Copied | DragOutOutcome::Cancelled) => {}
+                    Ok(
+                        DragOutOutcome::Copied
+                        | DragOutOutcome::Cancelled
+                        | DragOutOutcome::ReleasedOnSelf { .. },
+                    ) => {}
                     Ok(DragOutOutcome::Unsupported) => {
                         self.toast = Some(Toast::info(DRAG_OUT_UNSUPPORTED_MSG));
                     }
@@ -189,11 +196,17 @@ impl AnvilZipApp {
             return;
         }
         let (entries, _) = oa.tree.collect_entries_for_selection(&selected_rows);
-        let selected_roots: Vec<String> = selected_rows
+        let roots: Vec<(&str, bool)> = selected_rows
             .iter()
-            .filter_map(|r| r.archive_entry_path.clone())
+            .filter_map(|r| {
+                let path = r.archive_entry_path.as_deref()?;
+                Some((path, r.kind == RowKind::Folder))
+            })
             .collect();
-        if entries.is_empty() || selected_roots.is_empty() {
+        let Some(&(_, first_is_dir)) = roots.first() else {
+            return;
+        };
+        if entries.is_empty() {
             return;
         }
 
@@ -203,13 +216,24 @@ impl AnvilZipApp {
         let policy = self.extraction_policy_from_settings();
         let allow_degraded_sandbox = self.settings.allow_degraded_sandbox;
 
-        let staging_slot: Rc<RefCell<Option<SecureTempDir>>> = Rc::new(RefCell::new(None));
-        let paths_slot: Rc<RefCell<Vec<PathBuf>>> = Rc::new(RefCell::new(Vec::new()));
-        let staging_out = Rc::clone(&staging_slot);
-        let paths_out = Rc::clone(&paths_slot);
+        let planned = SecureTempDir::new().and_then(|staging_dir| {
+            let paths = roots
+                .iter()
+                .map(|(root, _)| Ok(SafeRelativePath::parse(root)?.join_onto(staging_dir.path())))
+                .collect::<Result<Vec<PathBuf>>>()?;
+            Ok((staging_dir, paths))
+        });
+        let (staging_dir, paths) = match planned {
+            Ok(planned) => planned,
+            Err(err) => {
+                self.banner_error = Some(format!("Drag-out extraction failed: {err}"));
+                return;
+            }
+        };
 
-        let lazy_source = DragOutSource::Lazy(Box::new(move || {
-            let staging_dir = SecureTempDir::new()?;
+        let staging_path = staging_dir.path().to_path_buf();
+        let expected = paths.clone();
+        let materialize = move || {
             let broker = Broker::new(SandboxConfig {
                 allow_degraded_sandbox,
                 ..SandboxConfig::default()
@@ -218,39 +242,41 @@ impl AnvilZipApp {
                 &archive_path,
                 format,
                 &entries,
-                staging_dir.path(),
+                &staging_path,
                 &policy,
                 password,
             )?;
-            let mut staged_paths = Vec::with_capacity(selected_roots.len());
-            for root in &selected_roots {
-                let rel = SafeRelativePath::parse(root)?;
-                let candidate = rel.join_onto(staging_dir.path());
-                if candidate.exists() {
-                    staged_paths.push(candidate);
-                }
+            if let Some(missing) = expected.iter().find(|path| !path.exists()) {
+                return Err(AnvilZipError::Io(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("{} was not extracted", file_name_string(missing)),
+                )));
             }
-            (*paths_out.borrow_mut()).clone_from(&staged_paths);
-            *staging_out.borrow_mut() = Some(staging_dir);
-            Ok(staged_paths)
-        }));
+            Ok(())
+        };
 
-        let outcome = start_os_file_drag(lazy_source, DragOutEffects::CopyOnly);
-        if let Some(staging_dir) = staging_slot.borrow_mut().take() {
-            // Zeroizing large files takes long enough to freeze the UI. If the spawn fails,
-            // the dropped closure wipes the directory on this thread instead.
-            let wipe = std::thread::Builder::new().name("anvilzip-drag-wipe".to_owned());
-            if let Err(err) = wipe.spawn(move || drop(staging_dir)) {
-                warn!(error = %err, "failed to spawn drag-out wipe thread");
-            }
-            let staged = std::mem::take(&mut *paths_slot.borrow_mut());
-            if !staged.is_empty() {
-                self.last_outbound_drag = Some((staged, Instant::now()));
-            }
+        let outcome = start_os_file_drag(DragRequest {
+            paths,
+            first_is_dir,
+            effects: DragOutEffects::CopyOnly,
+            zones: Vec::new(),
+            highlight_rgb: [0; 3],
+            materialize: Some(Box::new(materialize)),
+        });
+        // Zeroizing large files takes long enough to freeze the UI. If the spawn fails,
+        // the dropped closure wipes the directory on this thread instead.
+        let wipe = std::thread::Builder::new().name("anvilzip-drag-wipe".to_owned());
+        if let Err(err) = wipe.spawn(move || drop(staging_dir)) {
+            warn!(error = %err, "failed to spawn drag-out wipe thread");
         }
 
         match outcome {
-            Ok(DragOutOutcome::Copied | DragOutOutcome::Moved | DragOutOutcome::Cancelled) => {}
+            Ok(
+                DragOutOutcome::Copied
+                | DragOutOutcome::Moved
+                | DragOutOutcome::Cancelled
+                | DragOutOutcome::ReleasedOnSelf { .. },
+            ) => {}
             Ok(DragOutOutcome::Unsupported) => {
                 self.toast = Some(Toast::info(DRAG_OUT_UNSUPPORTED_MSG));
             }

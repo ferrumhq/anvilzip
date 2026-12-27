@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 use anvilzip_sandbox::{SecureTempDir, SystemVolume, list_system_volumes, spawn_stale_temp_sweep};
 use anvilzip_types::ArchiveFormat;
@@ -118,7 +118,6 @@ pub struct AnvilZipApp {
     active_job: Option<ActiveJob>,
     batch_queue: Option<BatchJobQueue>,
     clipboard_staging: Option<SecureTempDir>,
-    last_outbound_drag: Option<(Vec<PathBuf>, Instant)>,
     toast: Option<Toast>,
     settings_dialog: SettingsDialogState,
     banner_error: Option<String>,
@@ -188,7 +187,6 @@ impl AnvilZipApp {
             active_job: None,
             batch_queue: None,
             clipboard_staging: None,
-            last_outbound_drag: None,
             toast: None,
             settings_dialog: SettingsDialogState::default(),
             banner_error: None,
