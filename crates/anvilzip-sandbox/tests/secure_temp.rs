@@ -355,3 +355,28 @@ fn disarm_for_handoff_and_adopt_existing_transfer_cleanup_ownership() {
     assert!(!handed_file.exists());
     assert!(!dir_path.exists());
 }
+
+#[cfg(windows)]
+#[test]
+fn wipe_with_retries_outlasts_a_reader_holding_the_file() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 0x1;
+
+    let dir = SecureTempDir::new().expect("secure temp dir");
+    let root = dir.path().to_path_buf();
+    let file = root.join("secret.bin");
+    std::fs::write(&file, b"secret").expect("write secret");
+    let holder = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(&file)
+        .expect("hold the file");
+
+    let wipe = std::thread::spawn(move || dir.wipe_with_retries());
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    drop(holder);
+    wipe.join().expect("wipe thread");
+
+    assert!(!file.exists());
+    assert!(!root.exists());
+}
