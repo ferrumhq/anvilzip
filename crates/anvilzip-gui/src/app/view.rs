@@ -1,7 +1,8 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use anvilzip_types::ArchiveFormat;
-use egui::{Context, Frame, Margin, RichText, Stroke};
+use egui::{Color32, Context, Frame, Margin, RichText, Stroke};
 
 use super::{AnvilZipApp, Location, ResolvedAddress, RowKind, SortKey, resolve_address_input};
 use crate::icons::Icon;
@@ -200,7 +201,13 @@ impl AnvilZipApp {
         }
     }
 
-    fn handle_table_action(&mut self, action: TableAction, ctx: &Context) {
+    fn set_drag_selection(&mut self, keys: HashSet<String>, cursor: Option<String>) {
+        self.selected = keys;
+        self.anchor.clone_from(&cursor);
+        self.cursor = cursor;
+    }
+
+    fn handle_table_action(&mut self, action: TableAction, accent: Color32, ctx: &Context) {
         match action {
             TableAction::ClickRow { key, ctrl, shift } => {
                 self.handle_click_row(key, ctrl, shift);
@@ -208,20 +215,20 @@ impl AnvilZipApp {
             TableAction::ClickUpRow | TableAction::ClearSelection => self.clear_selection(),
             TableAction::MarqueeSelect { keys, cursor }
             | TableAction::DragSelect { keys, cursor } => {
-                self.selected = keys;
-                if let Some(key) = cursor {
-                    self.cursor = Some(key.clone());
-                    self.anchor = Some(key);
-                } else {
-                    self.cursor = None;
-                    self.anchor = None;
-                }
+                self.set_drag_selection(keys, cursor);
             }
             TableAction::InternalDrop { keys, target, copy } => {
                 self.handle_internal_drop(&keys, target, copy, ctx);
             }
-            TableAction::StartOutboundDrag { keys } => {
-                self.handle_outbound_drag(&keys, ctx);
+            TableAction::StartOutboundDrag {
+                keys,
+                zones,
+                select,
+            } => {
+                if let Some((selected, cursor)) = select {
+                    self.set_drag_selection(selected, cursor);
+                }
+                self.handle_outbound_drag(&keys, &zones, accent, ctx);
             }
             TableAction::ActivateRow(idx) => self.activate_row(idx, ctx),
             TableAction::ActivateUp => self.go_up(ctx),
@@ -505,7 +512,7 @@ impl AnvilZipApp {
                     self.inline_rename.as_mut(),
                     &mut self.system_icons,
                 ) {
-                    self.handle_table_action(table_action, ctx);
+                    self.handle_table_action(table_action, theme.accent, ctx);
                 }
             });
     }

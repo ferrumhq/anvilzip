@@ -84,6 +84,9 @@ pub enum TableAction {
     },
     StartOutboundDrag {
         keys: Vec<String>,
+        zones: Vec<(InternalDropTarget, egui::Rect)>,
+        /// Selection to apply before the drag blocks the UI.
+        select: Option<(HashSet<String>, Option<String>)>,
     },
     ActivateRow(usize),
     ActivateUp,
@@ -355,7 +358,11 @@ fn apply_table_pointer_interactions(
             suppress_row_click_action(action);
         }
         if let Some(keys) = drag_out.start_outbound_drag {
-            *action = Some(TableAction::StartOutboundDrag { keys });
+            *action = Some(TableAction::StartOutboundDrag {
+                keys,
+                zones: drag_out.zones,
+                select: drag_out.select,
+            });
         } else if let Some((keys, target, copy)) = drag_out.drop_internal {
             *action = Some(TableAction::InternalDrop { keys, target, copy });
         } else if let Some((keys, cursor)) = drag_out.select {
