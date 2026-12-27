@@ -63,7 +63,8 @@ pub fn apply_seccomp(policy: &SandboxPolicy) -> Result<(bool, Option<String>)> {
         return Ok((false, detail));
     };
 
-    let filter = build_filter(audit_arch, &blocked_syscalls(policy.allow_network))?;
+    let blocked = blocked_syscalls(policy.allow_network);
+    let filter = build_filter(audit_arch, std::process::id(), &blocked)?;
     let prog_len = u16::try_from(filter.len())
         .map_err(|_| AnvilZipError::Io(io::Error::other("seccomp program too large")))?;
     let prog = SockFprog {
@@ -122,12 +123,13 @@ fn jump(test: u16, k: u32, jt: u8, jf: u8) -> SockFilter {
     }
 }
 
-fn build_filter(audit_arch: u32, blocked: &[u32]) -> Result<Vec<SockFilter>> {
+fn build_filter(audit_arch: u32, pid: u32, blocked: &[u32]) -> Result<Vec<SockFilter>> {
     let eperm = u32::try_from(libc::EPERM).unwrap_or(1);
     let enosys = u32::try_from(libc::ENOSYS).unwrap_or(38);
     let clone3 = syscall_number(libc::SYS_clone3)?;
     let clone = syscall_number(libc::SYS_clone)?;
     let clone_thread = syscall_number(libc::c_long::from(libc::CLONE_THREAD))?;
+    let tgkill = syscall_number(libc::SYS_tgkill)?;
     let load = BPF_LD | BPF_W | BPF_ABS;
     let ret = BPF_RET | BPF_K;
 
@@ -153,6 +155,12 @@ fn build_filter(audit_arch: u32, blocked: &[u32]) -> Result<Vec<SockFilter>> {
         jump(BPF_JEQ, clone, 0, 4),
         stmt(load, SECCOMP_DATA_ARG0_OFFSET),
         jump(BPF_JSET, clone_thread, 0, 1),
+        stmt(ret, SECCOMP_RET_ALLOW),
+        stmt(ret, SECCOMP_RET_ERRNO | eperm),
+        // `abort` and `raise` need `tgkill`, so it stays usable on the worker's own threads.
+        jump(BPF_JEQ, tgkill, 0, 4),
+        stmt(load, SECCOMP_DATA_ARG0_OFFSET),
+        jump(BPF_JEQ, pid, 0, 1),
         stmt(ret, SECCOMP_RET_ALLOW),
         stmt(ret, SECCOMP_RET_ERRNO | eperm),
     ]);
@@ -196,6 +204,11 @@ fn blocked_syscalls(allow_network: bool) -> Vec<u32> {
         libc::SYS_io_uring_setup,
         libc::SYS_io_uring_enter,
         libc::SYS_io_uring_register,
+        libc::SYS_kill,
+        libc::SYS_tkill,
+        libc::SYS_rt_sigqueueinfo,
+        libc::SYS_rt_tgsigqueueinfo,
+        libc::SYS_pidfd_send_signal,
     ];
     #[cfg(target_arch = "x86_64")]
     {
@@ -262,7 +275,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn x32_syscall_numbers_kill_the_process() {
-        let filter = build_filter(ARCH, &blocked_syscalls(false)).unwrap();
+        let filter = build_filter(ARCH, std::process::id(), &blocked_syscalls(false)).unwrap();
         let socket = u32::try_from(libc::SYS_socket).unwrap();
         let read = u32::try_from(libc::SYS_read).unwrap();
         let denied = SECCOMP_RET_ERRNO | u32::try_from(libc::EPERM).unwrap();
@@ -324,6 +337,28 @@ mod tests {
             assert_eq!(errno_of(rc), Some(libc::ENOSYS));
 
             assert_eq!(std::thread::spawn(|| 7).join().unwrap(), 7);
+        });
+    }
+
+    #[test]
+    fn signals_cannot_reach_other_processes() {
+        under_filter(|| {
+            // SAFETY: these getters take no arguments and cannot fail.
+            let (pid, parent, tid) = unsafe { (libc::getpid(), libc::getppid(), libc::gettid()) };
+            for target in [parent, pid] {
+                // SAFETY: signal 0 only checks permission and delivers nothing.
+                let rc = unsafe { libc::kill(target, 0) };
+                assert_eq!(errno_of(rc.into()), Some(libc::EPERM), "kill({target})");
+            }
+
+            let tgkill = |group: libc::pid_t, thread: libc::pid_t| {
+                let (group, thread) = (libc::c_long::from(group), libc::c_long::from(thread));
+                let signal: libc::c_long = 0;
+                // SAFETY: signal 0 only checks permission and delivers nothing.
+                unsafe { libc::syscall(libc::SYS_tgkill, group, thread, signal) }
+            };
+            assert_eq!(tgkill(pid, tid), 0);
+            assert_eq!(errno_of(tgkill(parent, parent)), Some(libc::EPERM));
         });
     }
 }
