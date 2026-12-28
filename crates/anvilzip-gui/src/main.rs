@@ -125,7 +125,8 @@ fn run_gui(launch_action: launch::GuiLaunchAction) -> ExitCode {
         .with_inner_size(launch_action.initial_window_size())
         .with_min_inner_size(launch_action.min_window_size());
     if launch_action.is_standalone_shell() {
-        viewport = viewport.with_maximize_button(false);
+        // The content alone decides the size of a shell dialog.
+        viewport = viewport.with_maximize_button(false).with_resizable(false);
     }
 
     let options = eframe::NativeOptions {

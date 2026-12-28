@@ -68,12 +68,18 @@ impl AnvilZipApp {
             .max(MIN_STANDALONE_HEIGHT);
         let wanted = egui::vec2(phase.inner_size()[0], height);
         let differs = |a: egui::Vec2, b: egui::Vec2| (a - b).abs().max_elem() > 2.0;
-        // Only a change in what the content needs is sent, so a manual resize is left alone.
+        // A request is repeated only when the content changes, so a size the system clamped
+        // is not asked for on every frame.
         if self
             .standalone_request
             .is_none_or(|last| differs(last, wanted))
         {
             if differs(ctx.content_rect().size(), wanted) {
+                // Wayland pins a fixed window to its old size limits, so they move with it.
+                if cfg!(not(windows)) {
+                    ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(wanted));
+                    ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(wanted));
+                }
                 ctx.send_viewport_cmd(ViewportCommand::InnerSize(wanted));
             }
             self.standalone_request = Some(wanted);
