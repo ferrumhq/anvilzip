@@ -1,26 +1,15 @@
-use std::time::{Duration, Instant};
-
-use egui::{
-    Color32, Context, CornerRadius, FontId, Frame, Margin, RichText, ScrollArea, Stroke, Ui,
-};
+use egui::{Color32, CornerRadius, FontId, Frame, Margin, RichText, ScrollArea, Stroke, Ui};
 
 use crate::fs_model::format_size;
 use crate::icons::Icon;
 use crate::security::MotwSummary;
 use crate::system_icons::{IconKey, SystemIconCache};
 use crate::theme::Theme;
-use crate::ui::throttled_spinner;
-use crate::viewer::{
-    BinaryPreview, ExternalCardPreview, HEX_DUMP_HEADER, HashPoll, PendingHash, ViewSource,
-    format_hex_dump_lines,
-};
-
-const COPY_FEEDBACK: Duration = Duration::from_secs(2);
+use crate::viewer::{BinaryPreview, ExternalCardPreview, HEX_DUMP_HEADER, format_hex_dump_lines};
 
 pub struct BinaryUiState {
     hex_lines: Vec<String>,
     show_hex: bool,
-    copied_hash_until: Option<Instant>,
 }
 
 impl BinaryUiState {
@@ -29,52 +18,12 @@ impl BinaryUiState {
         Self {
             hex_lines: format_hex_dump_lines(&preview.hex_bytes),
             show_hex: true,
-            copied_hash_until: None,
-        }
-    }
-}
-
-pub enum CardHashState {
-    Idle,
-    Computing(PendingHash),
-    Ready(String),
-    Error(String),
-}
-
-pub struct ExternalCardUiState {
-    pub hash: CardHashState,
-    copied_hash_until: Option<Instant>,
-}
-
-impl Default for ExternalCardUiState {
-    fn default() -> Self {
-        Self {
-            hash: CardHashState::Idle,
-            copied_hash_until: None,
-        }
-    }
-}
-
-impl ExternalCardUiState {
-    pub fn poll(&mut self) {
-        let next = match &self.hash {
-            CardHashState::Computing(pending) => match pending.poll() {
-                HashPoll::Pending => None,
-                HashPoll::Ready(hex) => Some(CardHashState::Ready(hex)),
-                HashPoll::Failed(msg) => Some(CardHashState::Error(msg)),
-                HashPoll::Cancelled => Some(CardHashState::Idle),
-            },
-            _ => None,
-        };
-        if let Some(state) = next {
-            self.hash = state;
         }
     }
 }
 
 pub fn show_binary_panel(
     ui: &mut Ui,
-    ctx: &Context,
     theme: &Theme,
     bin: &BinaryPreview,
     total_bytes: u64,
@@ -142,32 +91,6 @@ pub fn show_binary_panel(
                     );
                     let (motw_text, motw_color) = motw_status_line(motw, theme);
                     ui.label(RichText::new(motw_text).size(12.5).color(motw_color));
-                    ui.end_row();
-
-                    ui.label(RichText::new("SHA-256").size(12.5).color(theme.text_2));
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&bin.sha256_hex)
-                                    .font(FontId::monospace(11.5))
-                                    .color(theme.text),
-                            )
-                            .selectable(true),
-                        );
-                        let copied = state
-                            .copied_hash_until
-                            .is_some_and(|until| Instant::now() < until);
-                        if copied {
-                            ctx.request_repaint_after(Duration::from_millis(250));
-                        }
-                        if ui
-                            .small_button(if copied { "Copied" } else { "Copy" })
-                            .clicked()
-                        {
-                            ctx.copy_text(bin.sha256_hex.clone());
-                            state.copied_hash_until = Some(Instant::now() + COPY_FEEDBACK);
-                        }
-                    });
                     ui.end_row();
                 });
         });
@@ -255,16 +178,12 @@ fn render_hex_dump(ui: &mut Ui, theme: &Theme, hex_lines: &[String]) {
         });
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn show_external_card_panel(
     ui: &mut Ui,
-    ctx: &Context,
     theme: &Theme,
     card: &ExternalCardPreview,
-    source: &ViewSource,
     total_bytes: u64,
     motw: &MotwSummary,
-    state: &mut ExternalCardUiState,
     icons: &mut SystemIconCache,
     icon_key: &IconKey,
 ) {
@@ -309,10 +228,6 @@ pub fn show_external_card_panel(
                     let (motw_text, motw_color) = motw_status_line(motw, theme);
                     ui.label(RichText::new(motw_text).size(12.5).color(motw_color));
                     ui.end_row();
-
-                    ui.label(RichText::new("SHA-256").size(12.5).color(theme.text_2));
-                    show_card_hash_section(ui, ctx, theme, source, state);
-                    ui.end_row();
                 });
 
             if let Some(note) = &card.note {
@@ -320,73 +235,6 @@ pub fn show_external_card_panel(
                 ui.add(egui::Label::new(RichText::new(note).size(12.0).color(theme.text_2)).wrap());
             }
         });
-}
-
-fn show_card_hash_section(
-    ui: &mut Ui,
-    ctx: &Context,
-    theme: &Theme,
-    source: &ViewSource,
-    state: &mut ExternalCardUiState,
-) {
-    match &state.hash {
-        CardHashState::Idle => {
-            if ui.small_button("Compute SHA-256").clicked() {
-                state.hash =
-                    CardHashState::Computing(PendingHash::spawn(source.clone(), ctx.clone()));
-            }
-        }
-        CardHashState::Computing(_) => {
-            ui.horizontal(|ui| {
-                throttled_spinner(ui);
-                ui.label(RichText::new("Computing...").size(12.0).color(theme.text_2));
-                if ui.small_button("Cancel").clicked() {
-                    state.hash = CardHashState::Idle;
-                }
-            });
-        }
-        CardHashState::Ready(hex) => {
-            let hex_copy = hex.clone();
-            ui.vertical(|ui| {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(&hex_copy)
-                            .font(FontId::monospace(11.0))
-                            .color(theme.text),
-                    )
-                    .selectable(true)
-                    .wrap(),
-                );
-                let copied = state
-                    .copied_hash_until
-                    .is_some_and(|until| Instant::now() < until);
-                if copied {
-                    ctx.request_repaint_after(Duration::from_millis(250));
-                }
-                if ui
-                    .small_button(if copied { "Copied" } else { "Copy" })
-                    .clicked()
-                {
-                    ctx.copy_text(hex_copy);
-                    state.copied_hash_until = Some(Instant::now() + COPY_FEEDBACK);
-                }
-            });
-        }
-        CardHashState::Error(msg) => {
-            let err_text = format!("Failed: {msg}");
-            let mut retry = false;
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(err_text).size(12.0).color(theme.danger));
-                if ui.small_button("Retry").clicked() {
-                    retry = true;
-                }
-            });
-            if retry {
-                state.hash =
-                    CardHashState::Computing(PendingHash::spawn(source.clone(), ctx.clone()));
-            }
-        }
-    }
 }
 
 pub fn render_motw_warning(ui: &mut Ui, theme: &Theme, zone_label: &str) {

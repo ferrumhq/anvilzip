@@ -33,7 +33,6 @@ open = "5.4.5"
 rfd = "0.18.0"
 serde.workspace = true
 serde_json.workspace = true
-sha2 = "0.11.3"
 tempfile.workspace = true
 time.workspace = true
 tracing.workspace = true

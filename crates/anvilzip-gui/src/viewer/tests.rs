@@ -1,5 +1,3 @@
-use std::io::Cursor;
-
 use anvilzip_sandbox::SecureTempDir;
 use anvilzip_types::SafeRelativePath;
 
@@ -240,22 +238,6 @@ fn hex_dump_header_matches_row_column_positions() {
 }
 
 #[test]
-fn computes_sha256_for_known_vectors_and_streaming_input() {
-    assert_eq!(
-        compute_sha256_bytes(b""),
-        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    );
-    assert_eq!(
-        compute_sha256_bytes(b"abc"),
-        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-    );
-    let large = vec![b'z'; 100_000];
-    let mut cursor = Cursor::new(&large);
-    let streamed = compute_sha256_reader(&mut cursor, None).expect("stream sha256");
-    assert_eq!(streamed, compute_sha256_bytes(&large));
-}
-
-#[test]
 fn shreds_secure_temp_file_immediately_after_reading_preview_into_memory() {
     let temp_dir = SecureTempDir::new().expect("secure temp dir");
     let rel = SafeRelativePath::parse("secret/payload.exe").expect("rel");
@@ -282,7 +264,6 @@ fn shreds_secure_temp_file_immediately_after_reading_preview_into_memory() {
     match preview.payload {
         PreviewPayload::Binary(bin) => {
             assert_eq!(bin.format_label, "Windows PE64 Executable");
-            assert_eq!(bin.sha256_hex, compute_sha256_bytes(&pe_bytes));
             assert_eq!(bin.hex_bytes, pe_bytes);
             assert!(!bin.hex_truncated);
         }

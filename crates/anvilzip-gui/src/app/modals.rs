@@ -269,7 +269,6 @@ impl AnvilZipApp {
         }
 
         if let Some(mut viewer) = self.viewer.take() {
-            viewer.poll();
             match show_viewer(ctx, theme, &mut viewer, &mut self.system_icons) {
                 Some(ViewerAction::OpenExternal(spec)) => {
                     self.start_job(JobSpec::View(spec), ctx);

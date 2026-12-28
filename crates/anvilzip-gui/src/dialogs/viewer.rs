@@ -6,9 +6,7 @@ use egui::{
 
 use super::layout::{DialogLayout, modal_max_height};
 use super::misc::{modal_footer_right, modal_frame};
-use super::viewer_panels::{
-    BinaryUiState, ExternalCardUiState, show_binary_panel, show_external_card_panel,
-};
+use super::viewer_panels::{BinaryUiState, show_binary_panel, show_external_card_panel};
 use super::viewer_text::{TextUiState, show_text_panel};
 use crate::fs_model::format_size;
 use crate::icons::Icon;
@@ -19,7 +17,7 @@ use crate::viewer::{PreviewData, PreviewPayload, ViewJobSpec};
 enum ViewerUiState {
     Text(TextUiState),
     Binary(BinaryUiState),
-    ExternalCard(ExternalCardUiState),
+    ExternalCard,
 }
 
 pub struct ViewerState {
@@ -34,20 +32,12 @@ impl ViewerState {
         let ui_state = match &data.payload {
             PreviewPayload::Text(t) => ViewerUiState::Text(TextUiState::new(&t.content)),
             PreviewPayload::Binary(b) => ViewerUiState::Binary(BinaryUiState::new(b)),
-            PreviewPayload::ExternalCard(_) => {
-                ViewerUiState::ExternalCard(ExternalCardUiState::default())
-            }
+            PreviewPayload::ExternalCard(_) => ViewerUiState::ExternalCard,
         };
         Self {
             data,
             ui_state,
             confirm_dangerous_open: false,
-        }
-    }
-
-    pub fn poll(&mut self) {
-        if let ViewerUiState::ExternalCard(card_ui) = &mut self.ui_state {
-            card_ui.poll();
         }
     }
 
@@ -103,7 +93,6 @@ pub fn show_viewer(
             (PreviewPayload::Binary(bin), ViewerUiState::Binary(bin_ui)) => {
                 show_binary_panel(
                     ui,
-                    ctx,
                     theme,
                     bin,
                     state.data.total_bytes,
@@ -111,16 +100,13 @@ pub fn show_viewer(
                     bin_ui,
                 );
             }
-            (PreviewPayload::ExternalCard(card), ViewerUiState::ExternalCard(card_ui)) => {
+            (PreviewPayload::ExternalCard(card), ViewerUiState::ExternalCard) => {
                 show_external_card_panel(
                     ui,
-                    ctx,
                     theme,
                     card,
-                    &state.data.spec.source,
                     state.data.total_bytes,
                     &state.data.motw,
-                    card_ui,
                     icons,
                     &icon_key,
                 );
