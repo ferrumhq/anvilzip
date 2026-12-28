@@ -5,11 +5,11 @@ use std::path::{Path, PathBuf};
 use anvilzip_types::ArchiveFormat;
 use egui::{Button, ComboBox, CornerRadius, Frame, Margin, RichText, Stroke, TextEdit, Ui, Vec2};
 
-use super::add::{AddDialogState, CompressionPreset};
+use super::add::{AddDialogState, CompressionPreset, supports_password};
 use crate::file_ops::unique_archive_output_path;
 use crate::fs_model::display_clean_path;
 use crate::icons::Icon;
-use crate::pack::{MAX_7Z_SOLID_BLOCK_MIB, ZipMode};
+use crate::pack::{MAX_7Z_SOLID_BLOCK_MIB, ZipEncryption, ZipMode};
 use crate::theme::Theme;
 
 const SOLID_BLOCK_CHOICES_MIB: &[u64] = &[16, 32, 64, 128, 256];
@@ -281,13 +281,15 @@ fn render_right_column(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState, c
 }
 
 fn render_password_controls(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState, col_w: f32) {
-    let is_seven_z = state.format == ArchiveFormat::SevenZ;
-    let pwd_label = if is_seven_z && !state.password.is_empty() {
-        "Password set (AES-256)"
-    } else {
-        "Set password..."
+    const UNAVAILABLE: &str = "Encryption is available for .zip and .7z archives";
+    let supported = supports_password(state.format);
+    let has_password = supported && !state.password.is_empty();
+    let pwd_label = match (has_password, state.zip_encryption()) {
+        (false, _) => "Set password...",
+        (true, ZipEncryption::Aes256) => "Password set (AES-256)",
+        (true, ZipEncryption::ZipCrypto) => "Password set (ZipCrypto)",
     };
-    let pwd_btn = Button::new(RichText::new(pwd_label).color(if is_seven_z {
+    let pwd_btn = Button::new(RichText::new(pwd_label).color(if supported {
         theme.text
     } else {
         theme.text_off
@@ -295,30 +297,23 @@ fn render_password_controls(ui: &mut Ui, theme: &Theme, state: &mut AddDialogSta
     .fill(theme.control)
     .stroke(Stroke::new(
         1.0,
-        if is_seven_z && !state.password.is_empty() {
+        if has_password {
             theme.accent
         } else {
             theme.line
         },
     ))
     .corner_radius(CornerRadius::same(4));
-    let btn_resp = ui.add_enabled(is_seven_z, pwd_btn);
-    if !is_seven_z {
-        btn_resp.on_disabled_hover_text("AES-256 encryption is available for .7z archives");
+    let btn_resp = ui.add_enabled(supported, pwd_btn);
+    if !supported {
+        btn_resp.on_disabled_hover_text(UNAVAILABLE);
         ui.add_space(4.0);
-        ui.add(
-            egui::Label::new(
-                RichText::new("AES-256 encryption is available for .7z archives")
-                    .size(12.0)
-                    .color(theme.text_2),
-            )
-            .wrap(),
-        );
+        ui.add(egui::Label::new(RichText::new(UNAVAILABLE).size(12.0).color(theme.text_2)).wrap());
     } else if btn_resp.clicked() {
         state.password_expanded = !state.password_expanded;
     }
 
-    if is_seven_z && state.password_expanded {
+    if supported && state.password_expanded {
         ui.add_space(6.0);
         let field_w = (col_w - 34.0).max(110.0);
         ui.horizontal(|ui| {
@@ -362,7 +357,26 @@ fn render_password_controls(ui: &mut Ui, theme: &Theme, state: &mut AddDialogSta
         if confirm.changed() {
             state.error = None;
         }
+        if state.format == ArchiveFormat::Zip {
+            render_zip_cipher_choice(ui, theme, state);
+        }
     }
+}
+
+fn render_zip_cipher_choice(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState) {
+    ui.add_space(4.0);
+    let allowed = state.zip_codec != ZipMode::Zstd;
+    ui.add_enabled(
+        allowed,
+        egui::Checkbox::new(&mut state.zip_legacy, "ZIP legacy (ZipCrypto)"),
+    )
+    .on_disabled_hover_text("ZipCrypto cannot be combined with Zstandard");
+    let note = if state.zip_legacy && allowed {
+        "ZipCrypto is weak and can be broken. Use it only for Explorer compatibility."
+    } else {
+        "Windows Explorer cannot open AES-encrypted ZIP files."
+    };
+    ui.add(egui::Label::new(RichText::new(note).size(12.0).color(theme.text_2)).wrap());
 }
 
 pub(super) fn choice_button(ui: &mut Ui, theme: &Theme, label: &str, selected: bool) -> bool {

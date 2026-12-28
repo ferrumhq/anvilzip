@@ -73,9 +73,12 @@ pub struct PackArgs {
     /// Solid block size cap in MiB for .7z archives (1-512)
     #[arg(long, value_name = "MIB")]
     pub solid_block_mib: Option<u64>,
-    /// Encrypt output archive with AES-256 (.7z only)
+    /// Encrypt output archive (.zip and .7z; AES-256). File names inside .zip stay readable
     #[arg(short = 'p', long)]
     pub password: Option<String>,
+    /// Use weak legacy ZIP 2.0 encryption, the only kind Windows Explorer opens (.zip)
+    #[arg(long, requires = "password")]
+    pub zip_crypto: bool,
     /// Include the root directory name when packing a single directory
     #[arg(long)]
     pub include_root: bool,

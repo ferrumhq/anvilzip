@@ -14,7 +14,9 @@ use super::layout::{DialogLayout, modal_max_height};
 use super::misc::{modal_footer_right, modal_frame};
 use crate::fs_model::display_clean_path;
 use crate::icons::Icon;
-use crate::pack::{MAX_7Z_SOLID_BLOCK_MIB, PackJobSpec, SevenZMode, ZipMode, default_pack_threads};
+use crate::pack::{
+    MAX_7Z_SOLID_BLOCK_MIB, PackJobSpec, SevenZMode, ZipEncryption, ZipMode, default_pack_threads,
+};
 use crate::settings::{DefaultCompressionLevel, GuiSettings};
 use crate::theme::Theme;
 
@@ -122,6 +124,10 @@ const fn preset_for(format: ArchiveFormat, chosen: CompressionPreset) -> Compres
     }
 }
 
+pub(super) const fn supports_password(format: ArchiveFormat) -> bool {
+    matches!(format, ArchiveFormat::Zip | ArchiveFormat::SevenZ)
+}
+
 #[allow(clippy::struct_excessive_bools)]
 pub struct AddDialogState {
     pub inputs: Vec<PathBuf>,
@@ -135,6 +141,8 @@ pub struct AddDialogState {
     pub solid_block_mib: u64,
     pub password: Zeroizing<String>,
     pub confirm_password: Zeroizing<String>,
+    /// Opt-in `ZipCrypto` for `.zip`, so that Windows Explorer can open it.
+    pub zip_legacy: bool,
     pub reveal_password: bool,
     pub password_expanded: bool,
     pub threads: usize,
@@ -169,6 +177,7 @@ impl AddDialogState {
             solid_block_mib: 16,
             password: Zeroizing::new(String::new()),
             confirm_password: Zeroizing::new(String::new()),
+            zip_legacy: false,
             reveal_password: false,
             password_expanded: false,
             threads,
@@ -189,13 +198,28 @@ impl AddDialogState {
         self.format = next;
         self.archive_name = swap_archive_extension(&self.archive_name, next);
         self.preset = preset_for(next, self.chosen_preset);
-        if next != ArchiveFormat::SevenZ {
+        if !supports_password(next) {
             self.password = Zeroizing::new(String::new());
             self.confirm_password = Zeroizing::new(String::new());
             self.password_expanded = false;
             self.reveal_password = false;
+            self.zip_legacy = false;
         }
         self.error = None;
+    }
+
+    /// The cipher a `.zip` would get; Zstandard entries have no `ZipCrypto` form.
+    #[must_use]
+    pub(super) fn zip_encryption(&self) -> ZipEncryption {
+        if self.zip_legacy
+            && self.format == ArchiveFormat::Zip
+            && self.zip_codec != ZipMode::Zstd
+            && !self.password.is_empty()
+        {
+            ZipEncryption::ZipCrypto
+        } else {
+            ZipEncryption::Aes256
+        }
     }
 
     pub(super) fn set_zip_codec(&mut self, codec: ZipMode) {
@@ -256,7 +280,7 @@ impl AddDialogState {
         }
         let output_path = self.resolve_output_path()?;
 
-        let password = if self.format == ArchiveFormat::SevenZ && !self.password.is_empty() {
+        let password = if supports_password(self.format) && !self.password.is_empty() {
             if *self.password != *self.confirm_password {
                 return Err("Passwords do not match.".to_owned());
             }
@@ -276,6 +300,7 @@ impl AddDialogState {
             compression_level,
             solid_block_mib: self.solid_block_mib.clamp(1, MAX_7Z_SOLID_BLOCK_MIB),
             password,
+            zip_encryption: self.zip_encryption(),
             threads: self.threads.max(1),
             include_root: self.include_root,
             test_after_creation: self.test_after_creation,

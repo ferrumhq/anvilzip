@@ -4,7 +4,8 @@ use std::sync::atomic::AtomicBool;
 
 use anvilzip_formats::PackReport;
 use anvilzip_formats::pack::{
-    PackMethod, PackOptions, SevenZMode, ZipMode, pack_inputs_to_file, validate_pack_options,
+    PackMethod, PackOptions, SevenZMode, ZipEncryption, ZipMode, pack_inputs_to_file,
+    validate_pack_options,
 };
 use anvilzip_types::{AnvilZipError, ArchiveFormat, Result};
 use zeroize::Zeroizing;
@@ -25,6 +26,17 @@ pub fn run(args: &PackArgs) -> Result<()> {
     if format == ArchiveFormat::Zip && args.zip_zstd {
         eprintln!(
             "warning: ZIP Zstandard (method 93) archives cannot be opened by Windows 11 Explorer (zipfldr.dll)"
+        );
+    }
+
+    if format == ArchiveFormat::Zip && args.password.is_some() {
+        eprintln!(
+            "warning: {}",
+            if args.zip_crypto {
+                "ZipCrypto is weak and can be broken. Use it only for Explorer compatibility."
+            } else {
+                "Windows Explorer cannot open AES-encrypted ZIP files."
+            }
         );
     }
 
@@ -57,6 +69,11 @@ pub fn run(args: &PackArgs) -> Result<()> {
 fn build_pack_options(args: &PackArgs, format: ArchiveFormat) -> Result<PackOptions> {
     if args.zip_zstd && format != ArchiveFormat::Zip {
         return Err(invalid_input("--zip-zstd is only valid for .zip archives"));
+    }
+    if args.zip_crypto && format != ArchiveFormat::Zip {
+        return Err(invalid_input(
+            "--zip-crypto is only valid for .zip archives",
+        ));
     }
     if args.solid_block_mib.is_some() && format != ArchiveFormat::SevenZ {
         return Err(invalid_input(
@@ -123,6 +140,11 @@ fn build_pack_options(args: &PackArgs, format: ArchiveFormat) -> Result<PackOpti
             .password
             .as_deref()
             .map(|pw| Zeroizing::new(pw.to_owned())),
+        zip_encryption: if args.zip_crypto {
+            ZipEncryption::ZipCrypto
+        } else {
+            ZipEncryption::Aes256
+        },
     })
 }
 

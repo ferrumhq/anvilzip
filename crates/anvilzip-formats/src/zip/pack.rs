@@ -1,5 +1,7 @@
 #[path = "pack_batch.rs"]
 mod pack_batch;
+#[path = "pack_encrypted.rs"]
+mod pack_encrypted;
 #[path = "pigz.rs"]
 mod pigz;
 #[path = "raw_writer.rs"]
@@ -21,6 +23,8 @@ use crate::common::{
     collect_directory, read_modified_unix_secs, read_prefix,
 };
 use crate::zip::{ZipCompression, ZipPackOptions};
+
+pub use self::pack_encrypted::pack_entries_encrypted;
 
 const MAX_PARALLEL_BATCH_FILES: usize = 2048;
 const MAX_PARALLEL_BATCH_BYTES: u64 = 64 * 1024 * 1024;

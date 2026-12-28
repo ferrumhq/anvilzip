@@ -24,7 +24,17 @@ pub use extract_parallel::{
     extract_many_from_shared_file, extract_many_from_shared_file_with_password,
     extract_shared_file, extract_shared_file_with_password,
 };
-pub use pack::{pack_directory, pack_entries_to_writer};
+pub use pack::{pack_directory, pack_entries_encrypted, pack_entries_to_writer};
+
+/// Cipher applied when a `.zip` archive is created with a password.
+///
+/// Only [`ZipEncryption::ZipCrypto`] opens in Windows Explorer, and it is weak.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ZipEncryption {
+    #[default]
+    Aes256,
+    ZipCrypto,
+}
 
 /// Compression policy for creating `.zip` archives.
 ///
