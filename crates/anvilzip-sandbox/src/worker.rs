@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{self, Seek, SeekFrom};
+use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -15,6 +15,7 @@ use anvilzip_formats::{
 use anvilzip_guard::{ExtractionPolicy, GuardContext, MotwTag};
 use anvilzip_types::{AnvilZipError, ArchiveFormat, EntryMetadata, Result, SafeRelativePath};
 
+use crate::image_preview::{self, DecodedPreview};
 use crate::ipc::{
     ExtractSummary, ExtractionPolicyDto, SandboxSelfTestReport, SandboxStatus, WorkerEnvelope,
     WorkerRequest, WorkerResponse, read_frame, write_entries_chunks_with_format, write_frame,
@@ -106,6 +107,18 @@ fn dispatch_request(
             let mut writer = io::stdout().lock();
             write_frame(&mut writer, &response)
         }
+        WorkerRequest::DecodeImage {
+            image_path,
+            max_edge,
+        } => {
+            let res = open_archive_file(&image_path, inherited_handles)
+                .and_then(|file| image_preview::decode_preview(file, max_edge));
+            let mut writer = io::stdout().lock();
+            match res {
+                Ok(preview) => write_image(&mut writer, &preview),
+                Err(err) => write_frame(&mut writer, &WorkerResponse::from_error(&err)),
+            }
+        }
         WorkerRequest::SelfTest {
             forbidden_path,
             allowed_write_dir,
@@ -119,6 +132,22 @@ fn dispatch_request(
             write_frame(&mut writer, &WorkerResponse::SelfTest(report))
         }
     }
+}
+
+fn write_image<W: Write>(writer: &mut W, preview: &DecodedPreview) -> Result<()> {
+    write_frame(
+        writer,
+        &WorkerResponse::Image {
+            width: preview.width,
+            height: preview.height,
+            source_width: preview.source_width,
+            source_height: preview.source_height,
+            byte_len: preview.rgba.len() as u64,
+        },
+    )?;
+    writer.write_all(&preview.rgba)?;
+    writer.flush()?;
+    Ok(())
 }
 
 #[cfg_attr(not(windows), allow(unused_variables))]
