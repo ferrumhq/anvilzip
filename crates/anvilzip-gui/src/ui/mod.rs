@@ -3,6 +3,8 @@ use std::time::Duration;
 
 use egui::{Pos2, Response, Sense, Shape, Stroke, Ui, Vec2, vec2};
 
+use crate::theme::size;
+
 pub mod address;
 pub mod status;
 pub mod table;
@@ -24,7 +26,7 @@ pub struct NavCaps {
 
 /// Paints an indeterminate spinner throttled to ~20 FPS so loading states avoid saturating CPU.
 pub fn throttled_spinner(ui: &mut Ui) -> Response {
-    let size = ui.style().spacing.interact_size.y;
+    let size = size::CONTROL_H_INLINE;
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     if ui.is_rect_visible(rect) {
         ui.ctx().request_repaint_after(SPINNER_FRAME_INTERVAL);

@@ -42,6 +42,7 @@ pub fn show_address_bar(
         .show_separator_line(false)
         .frame(frame)
         .show(ui, |ui| {
+            ui.spacing_mut().interact_size.y = size::CONTROL_H_INLINE;
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
 

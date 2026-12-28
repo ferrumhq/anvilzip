@@ -622,6 +622,7 @@ fn render_inline_rename(
 ) {
     let edit_id = egui::Id::unique("anvilzip_inline_rename");
     let width = (ui.available_width() - 8.0).max(80.0);
+    ui.spacing_mut().interact_size.y = size::CONTROL_H_INLINE;
     let output = TextEdit::singleline(&mut rename.draft)
         .id(edit_id)
         .desired_width(width)
