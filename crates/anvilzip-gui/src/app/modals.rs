@@ -1,3 +1,4 @@
+use anvilzip_types::ArchiveFormat;
 use egui::{Button, Context, CornerRadius, Frame, Key, Margin, RichText, Stroke, ViewportCommand};
 use zeroize::Zeroizing;
 
@@ -272,6 +273,16 @@ impl AnvilZipApp {
             match show_viewer(ctx, theme, &mut viewer, &mut self.system_icons) {
                 Some(ViewerAction::OpenExternal(spec)) => {
                     self.start_job(JobSpec::View(spec), ctx);
+                }
+                Some(ViewerAction::OpenAsArchive(path)) => {
+                    self.start_archive_list(
+                        path,
+                        None::<ArchiveFormat>,
+                        Vec::new(),
+                        None,
+                        true,
+                        ctx,
+                    );
                 }
                 Some(ViewerAction::Close) => {}
                 None => {
