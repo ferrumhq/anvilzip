@@ -13,7 +13,7 @@ use self::worker::{ArchiveListCache, PendingList, PendingPasswordTarget};
 use crate::dialogs::extract::KnownArchiveRoot;
 use crate::dialogs::{
     AddDialogState, DeleteConfirmState, ExtractDialogState, InfoDialogState, NewFolderDialogState,
-    PasswordDialogState, SettingsDialogState, ViewerState,
+    PasswordDialogState, SettingsDialogState, ViewerState, resolve_compression,
 };
 use crate::file_ops;
 use crate::folder_size::{
@@ -26,7 +26,7 @@ use crate::fs_model::{
 };
 use crate::jobs::{ActiveJob, ExtractJobSpec, JobSpec, TestJobSpec, Toast};
 use crate::launch::GuiLaunchAction;
-use crate::pack::{PackJobSpec, SevenZMode, ZipMode, default_pack_threads};
+use crate::pack::{PackJobSpec, ZipMode, default_pack_threads};
 use crate::settings::GuiSettings;
 use crate::system_icons::SystemIconCache;
 use crate::theme::{SystemThemeObserver, Theme};
@@ -287,6 +287,7 @@ impl AnvilZipApp {
                     allow_degraded_sandbox,
                     password: None,
                     open_destination,
+                    delete_archive: self.settings.delete_archive_after_extract,
                 })
             })
             .collect();
@@ -372,13 +373,18 @@ impl AnvilZipApp {
         } else {
             self.settings.default_threads
         };
+        let (zip_mode, seven_z_mode, compression_level) = resolve_compression(
+            ArchiveFormat::Zip,
+            self.settings.default_compression_level.into(),
+            ZipMode::Deflate,
+        );
         let spec = PackJobSpec {
             inputs: canonical_paths,
             output_path,
             format: ArchiveFormat::Zip,
-            zip_mode: ZipMode::Deflate,
-            seven_z_mode: SevenZMode::Lzma2,
-            compression_level: 6,
+            zip_mode,
+            seven_z_mode,
+            compression_level,
             solid_block_mib: 16,
             password: None,
             threads,

@@ -5,6 +5,7 @@ use anvilzip_types::{ArchiveFormat, SafeRelativePath};
 use egui::{
     Button, CollapsingHeader, Context, CornerRadius, Id, Key, Modal, RichText, Stroke, TextEdit, Ui,
 };
+use tracing::warn;
 use zeroize::Zeroizing;
 
 use super::layout::{DialogLayout, modal_max_height};
@@ -51,6 +52,7 @@ pub struct ExtractDialogState {
     pub create_archive_subdir: bool,
     pub conflict_policy: ConflictPolicy,
     pub open_destination: bool,
+    delete_archive: bool,
     pub security: ExtractSecurityOptions,
     pub error: Option<String>,
 }
@@ -85,6 +87,15 @@ impl ExtractDialogState {
             }
         }
 
+        let offered_dir = match &settings.default_extract_dir {
+            Some(dir) if dir.is_dir() => dir.clone(),
+            Some(dir) => {
+                warn!(path = %dir.display(), "default extraction folder is missing; ignoring it");
+                parent
+            }
+            None => parent,
+        };
+
         Self {
             archive_path,
             format,
@@ -94,10 +105,11 @@ impl ExtractDialogState {
             known_single_root,
             history: history.to_vec(),
             quick_places,
-            destination: display_clean_path(&parent),
+            destination: display_clean_path(&offered_dir),
             create_archive_subdir,
             conflict_policy: settings.default_conflict_policy.to_guard_policy(),
             open_destination: settings.open_destination_after_extract,
+            delete_archive: settings.delete_archive_after_extract,
             security: ExtractSecurityOptions {
                 strict_quotas: settings.strict_extract_quotas,
                 propagate_motw: settings.propagate_motw,
@@ -184,6 +196,7 @@ impl ExtractDialogState {
             allow_degraded_sandbox: self.security.allow_degraded_sandbox,
             password: self.password.clone(),
             open_destination: self.open_destination,
+            delete_archive: self.delete_archive,
         })
     }
 }
@@ -477,6 +490,34 @@ mod tests {
             &["/prev/out".to_owned()],
             &GuiSettings::default(),
         )
+    }
+
+    #[test]
+    fn default_folder_is_offered_only_while_it_exists() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let open = |folder: PathBuf| {
+            ExtractDialogState::new(
+                PathBuf::from("/tmp/bundle.tar.zst"),
+                Some(ArchiveFormat::TarZst),
+                Vec::new(),
+                None,
+                None,
+                KnownArchiveRoot::Unknown,
+                &[],
+                &GuiSettings {
+                    default_extract_dir: Some(folder),
+                    ..GuiSettings::default()
+                },
+            )
+        };
+        assert_eq!(
+            open(dir.path().to_path_buf()).destination,
+            display_clean_path(dir.path())
+        );
+        assert_eq!(
+            open(dir.path().join("gone")).destination,
+            display_clean_path(Path::new("/tmp"))
+        );
     }
 
     #[test]

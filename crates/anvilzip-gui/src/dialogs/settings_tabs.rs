@@ -4,11 +4,13 @@ use egui::{
 };
 
 use super::settings::{SecurityCheckState, SettingsDialogState};
+use crate::fs_model::display_clean_path;
 use crate::icons::Icon;
 use crate::pack::max_pack_threads;
 use crate::security::platform_sandbox_summary;
 use crate::settings::{
-    DefaultArchiveFormat, DefaultConflictPolicy, GuiSettings, ThemeMode, ToolbarStyle,
+    DefaultArchiveFormat, DefaultCompressionLevel, DefaultConflictPolicy, GuiSettings, TRASH_NAME,
+    ThemeMode, ToolbarStyle,
 };
 use crate::theme::Theme;
 use crate::ui::throttled_spinner;
@@ -119,6 +121,47 @@ pub(super) fn render_behavior_tab(ui: &mut Ui, theme: &Theme, settings: &mut Gui
             .size(11.5)
             .color(theme.text_2),
     );
+    ui.add_space(12.0);
+
+    ui.label(RichText::new("Extraction").strong().color(theme.text));
+    ui.add_space(6.0);
+    changed |= render_default_extract_dir(ui, theme, settings);
+    ui.add_space(6.0);
+    changed |= ui
+        .checkbox(
+            &mut settings.delete_archive_after_extract,
+            format!("Move the archive to the {TRASH_NAME} after extracting"),
+        )
+        .changed();
+    changed
+}
+
+fn render_default_extract_dir(ui: &mut Ui, theme: &Theme, settings: &mut GuiSettings) -> bool {
+    let mut changed = false;
+    ui.label(RichText::new("Default destination folder").color(theme.text_2));
+    let shown = settings
+        .default_extract_dir
+        .as_deref()
+        .map_or_else(|| "Next to the archive".to_owned(), display_clean_path);
+    ui.add(egui::Label::new(RichText::new(&shown).color(theme.text)).truncate())
+        .on_hover_text(&shown);
+    ui.horizontal(|ui| {
+        if ui.button("Choose...").clicked() {
+            let mut picker = rfd::FileDialog::new().set_title("Default extraction folder");
+            if let Some(dir) = settings.default_extract_dir.as_deref() {
+                picker = picker.set_directory(dir);
+            }
+            if let Some(dir) = picker.pick_folder() {
+                settings.default_extract_dir = Some(dir);
+                changed = true;
+            }
+        }
+        let has_dir = settings.default_extract_dir.is_some();
+        if ui.add_enabled(has_dir, Button::new("Clear")).clicked() {
+            settings.default_extract_dir = None;
+            changed = true;
+        }
+    });
     changed
 }
 
@@ -141,6 +184,20 @@ pub(super) fn render_archiving_tab(ui: &mut Ui, theme: &Theme, settings: &mut Gu
             (DefaultArchiveFormat::SevenZ, ".7z"),
             (DefaultArchiveFormat::TarZst, ".tar.zst"),
             (DefaultArchiveFormat::Tar, ".tar"),
+        ],
+    );
+    ui.add_space(8.0);
+    ui.label(RichText::new("Default compression level").color(theme.text_2));
+    ui.add_space(4.0);
+    changed |= segmented_row(
+        ui,
+        theme,
+        &mut settings.default_compression_level,
+        &[
+            (DefaultCompressionLevel::Store, "Store"),
+            (DefaultCompressionLevel::Fast, "Fast"),
+            (DefaultCompressionLevel::Normal, "Normal"),
+            (DefaultCompressionLevel::Maximum, "Maximum"),
         ],
     );
     ui.add_space(8.0);

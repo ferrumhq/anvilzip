@@ -1,10 +1,11 @@
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anvilzip_guard::ExtractionPolicy;
 use anvilzip_sandbox::{Broker, CancelHandle, SandboxConfig, SecureTempDir};
@@ -23,6 +24,7 @@ use crate::viewer::{ViewJobSpec, ViewMode, ViewOutcome, ViewSource, run_view_job
 pub const TOAST_DURATION: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ExtractJobSpec {
     pub archive_path: PathBuf,
     pub format: Option<ArchiveFormat>,
@@ -34,6 +36,8 @@ pub struct ExtractJobSpec {
     pub allow_degraded_sandbox: bool,
     pub password: Option<Zeroizing<String>>,
     pub open_destination: bool,
+    /// Move the archive to the trash once everything in it has landed.
+    pub delete_archive: bool,
 }
 
 #[derive(Clone)]
@@ -195,6 +199,7 @@ pub enum JobSuccess {
         dirs: u64,
         bytes: u64,
         open_destination: bool,
+        cleanup: ArchiveCleanup,
     },
     CopiedFromArchive {
         staging_dir: SecureTempDir,
@@ -209,6 +214,68 @@ pub enum JobSuccess {
     Packed(PackOutcome),
     Mutated(ArchiveMutationOutcome),
     Viewed(ViewOutcome),
+}
+
+/// What happened to the source archive of a finished extraction.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ArchiveCleanup {
+    /// Removal was not requested or the job did not qualify for it.
+    Untouched,
+    Trashed(PathBuf),
+    KeptSkipped(u64),
+    Failed(String),
+}
+
+/// Taken before extraction: an archive rewritten meanwhile must not be removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ArchiveStamp {
+    len: u64,
+    modified: SystemTime,
+}
+
+fn archive_stamp(path: &Path) -> Option<ArchiveStamp> {
+    let stamp = fs::metadata(path).and_then(|meta| {
+        Ok(ArchiveStamp {
+            len: meta.len(),
+            modified: meta.modified()?,
+        })
+    });
+    match stamp {
+        Ok(stamp) => Some(stamp),
+        Err(err) => {
+            warn!(path = %path.display(), error = %err, "cannot stamp archive; it will be kept");
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FinishedExtraction<'a> {
+    archive_path: &'a Path,
+    whole_archive: bool,
+    cancelled: bool,
+    skipped: u64,
+    stamp_before: Option<ArchiveStamp>,
+}
+
+fn remove_extracted_archive(
+    done: &FinishedExtraction<'_>,
+    remove: impl FnOnce(&Path) -> Result<(), String>,
+) -> ArchiveCleanup {
+    if !done.whole_archive || done.cancelled {
+        return ArchiveCleanup::Untouched;
+    }
+    if done.skipped > 0 {
+        return ArchiveCleanup::KeptSkipped(done.skipped);
+    }
+    if done.stamp_before.is_none() || done.stamp_before != archive_stamp(done.archive_path) {
+        warn!(path = %done.archive_path.display(), "archive changed during extraction; keeping it");
+        return ArchiveCleanup::Untouched;
+    }
+    match remove(done.archive_path) {
+        Ok(()) => ArchiveCleanup::Trashed(done.archive_path.to_path_buf()),
+        Err(err) => ArchiveCleanup::Failed(err),
+    }
 }
 
 enum JobUpdate {
@@ -410,6 +477,11 @@ fn run_extract_job(
     ctx: &Context,
 ) -> anvilzip_types::Result<JobSuccess> {
     let broker = build_broker(spec.allow_degraded_sandbox);
+    let stamp_before = spec
+        .delete_archive
+        .then(|| archive_stamp(&spec.archive_path))
+        .flatten();
+    let whole_archive = spec.entries.is_empty();
     let (destination, format, bytes_total) = if spec.smart_subdir && spec.entries.is_empty() {
         let (resolved_format, entries) = broker.list_auto_with_cancel(
             &spec.archive_path,
@@ -446,7 +518,7 @@ fn run_extract_job(
         );
     };
 
-    let report = broker.extract_auto_with_progress(
+    let (report, skipped) = broker.extract_auto_counting_skipped(
         &spec.archive_path,
         format,
         &destination,
@@ -457,12 +529,28 @@ fn run_extract_job(
         on_progress,
     )?;
 
+    let cleanup = if spec.delete_archive {
+        let done = FinishedExtraction {
+            archive_path: &spec.archive_path,
+            whole_archive,
+            cancelled: cancel.is_cancelled(),
+            skipped,
+            stamp_before,
+        };
+        remove_extracted_archive(&done, |path| {
+            trash::delete(path).map_err(|err| err.to_string())
+        })
+    } else {
+        ArchiveCleanup::Untouched
+    };
+
     Ok(JobSuccess::Extracted {
         destination,
         files: report.files_extracted,
         dirs: report.dirs_created,
         bytes: report.bytes_written,
         open_destination: spec.open_destination,
+        cleanup,
     })
 }
 
@@ -601,6 +689,64 @@ mod tests {
             encrypted: false,
             unix_mode: None,
         }
+    }
+
+    #[test]
+    fn archive_is_removed_only_after_a_complete_untouched_extraction() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let archive = dir.path().join("a.zip");
+        fs::write(&archive, b"archive").expect("write archive");
+        let complete = FinishedExtraction {
+            archive_path: &archive,
+            whole_archive: true,
+            cancelled: false,
+            skipped: 0,
+            stamp_before: archive_stamp(&archive),
+        };
+        let refuse = |_: &Path| -> Result<(), String> { panic!("must keep the archive") };
+
+        assert_eq!(
+            remove_extracted_archive(&complete, |_| Ok(())),
+            ArchiveCleanup::Trashed(archive.clone())
+        );
+        assert_eq!(
+            remove_extracted_archive(&complete, |_| Err("no bin".to_owned())),
+            ArchiveCleanup::Failed("no bin".to_owned())
+        );
+
+        let partial = FinishedExtraction {
+            whole_archive: false,
+            ..complete
+        };
+        let cancelled = FinishedExtraction {
+            cancelled: true,
+            ..complete
+        };
+        let unstamped = FinishedExtraction {
+            stamp_before: None,
+            ..complete
+        };
+        for done in [&partial, &cancelled, &unstamped] {
+            assert_eq!(
+                remove_extracted_archive(done, refuse),
+                ArchiveCleanup::Untouched
+            );
+        }
+
+        let skipped = FinishedExtraction {
+            skipped: 2,
+            ..complete
+        };
+        assert_eq!(
+            remove_extracted_archive(&skipped, refuse),
+            ArchiveCleanup::KeptSkipped(2)
+        );
+
+        fs::write(&archive, b"rewritten by its own content").expect("rewrite");
+        assert_eq!(
+            remove_extracted_archive(&complete, refuse),
+            ArchiveCleanup::Untouched
+        );
     }
 
     #[test]
