@@ -504,18 +504,27 @@ fn checksum(data: &[u8], seed: u32) -> u32 {
 
 /// MS-DOS date and time, read as UTC like the `.zip` listing does.
 fn dos_to_unix_secs(date: u16, time: u16) -> Option<i64> {
-    let (month, day) = (i64::from((date >> 5) & 0x0F), i64::from(date & 0x1F));
-    if !(1..=12).contains(&month) || day == 0 {
+    let seconds = i64::from(time >> 11) * 3600
+        + i64::from((time >> 5) & 0x3F) * 60
+        + i64::from(time & 0x1F) * 2;
+    civil_to_unix_secs(
+        1980 + i64::from(date >> 9),
+        i64::from((date >> 5) & 0x0F),
+        i64::from(date & 0x1F),
+        seconds,
+    )
+}
+
+/// Seconds since the Unix epoch of a proleptic Gregorian date plus `seconds` into the day.
+pub(crate) fn civil_to_unix_secs(year: i64, month: i64, day: i64, seconds: i64) -> Option<i64> {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }
-    let year = 1980 + i64::from(date >> 9) - i64::from(month <= 2);
+    let year = year - i64::from(month <= 2);
     let (era, year_of_era) = (year / 400, year % 400);
     let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
     let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
     let days = era * 146_097 + day_of_era - 719_468;
-    let seconds = i64::from(time >> 11) * 3600
-        + i64::from((time >> 5) & 0x3F) * 60
-        + i64::from(time & 0x1F) * 2;
     Some(days * 86_400 + seconds)
 }
 

@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use anvilzip_formats::rar;
 use anvilzip_formats::single_stream::{self, StreamCodec};
 use anvilzip_formats::{
-    OffsetReader, SharedOffsetFile, cab, detect, pe, seven_z, tar_bz2, tar_gz, tar_raw, tar_xz,
-    tar_zst, zip,
+    OffsetReader, SharedOffsetFile, cab, detect, iso, pe, seven_z, tar_bz2, tar_gz, tar_raw,
+    tar_xz, tar_zst, zip,
 };
 use anvilzip_guard::{ExtractionPolicy, GuardContext, MotwTag};
 use anvilzip_types::{
@@ -222,6 +222,7 @@ fn handle_list(
         ArchiveFormat::Zst => single_stream::list_reader(reader, StreamCodec::Zst, archive_name)?,
         ArchiveFormat::Pe => pe::list_reader(reader)?,
         ArchiveFormat::Cab => cab::list_reader(reader)?,
+        ArchiveFormat::Iso => iso::list_reader(reader)?,
         #[cfg(feature = "rar")]
         ArchiveFormat::Rar => {
             let (entries, raw) = rar::list_reader_with_comment(reader, password)?;
@@ -365,6 +366,7 @@ fn extract_stream_format<R: io::Read + Seek + Send + 'static>(
             ArchiveFormat::TarBz2 => tar_bz2::extract_reader(stream, guard),
             ArchiveFormat::Pe => pe::extract_reader(stream, guard),
             ArchiveFormat::Cab => cab::extract_reader(stream, guard),
+            ArchiveFormat::Iso => iso::extract_reader(stream, guard),
             #[cfg(feature = "rar")]
             ArchiveFormat::Rar => rar::extract_reader_with_password(stream, password, guard),
             #[cfg(not(feature = "rar"))]
@@ -392,6 +394,7 @@ fn extract_stream_format<R: io::Read + Seek + Send + 'static>(
             ArchiveFormat::TarBz2 => tar_bz2::extract_many_from_reader(stream, targets, guard),
             ArchiveFormat::Pe => pe::extract_many_reader(stream, targets, guard),
             ArchiveFormat::Cab => cab::extract_many_reader(stream, targets, guard),
+            ArchiveFormat::Iso => iso::extract_many_reader(stream, targets, guard),
             #[cfg(feature = "rar")]
             ArchiveFormat::Rar => {
                 rar::extract_many_from_reader_with_password(stream, password, targets, guard)
