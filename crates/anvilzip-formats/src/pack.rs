@@ -10,6 +10,7 @@ use anvilzip_types::{AnvilZipError, MAX_COMMENT_BYTES, Result, SafeRelativePath}
 use tempfile::{Builder, NamedTempFile};
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::age_envelope;
 use crate::common::{
     ARCHIVE_WRITE_BUF_CAPACITY, CachedInputMeta, InputEntry, PackReport, collect_directory,
     is_reparse_point,
@@ -251,18 +252,8 @@ fn validate_encryption(opts: &PackOptions) -> Result<()> {
             _ => return Err(invalid_input("ZipCrypto applies only to .zip archives")),
         }
     }
-    if let Some(pw) = opts.password.as_deref() {
-        if !matches!(
-            opts.method,
-            PackMethod::Zip { .. } | PackMethod::SevenZ { .. }
-        ) {
-            return Err(invalid_input(
-                "password encryption during packing is only supported for .zip and .7z archives",
-            ));
-        }
-        if pw.is_empty() {
-            return Err(invalid_input("password must not be empty"));
-        }
+    if opts.password.as_deref().is_some_and(String::is_empty) {
+        return Err(invalid_input("password must not be empty"));
     }
     Ok(())
 }
@@ -408,7 +399,6 @@ fn write_entries<W: Write + Seek>(
     cancel: &AtomicBool,
 ) -> Result<PackReport> {
     validate_pack_options(opts)?;
-    let mut noop = |_| {};
 
     match opts.method {
         PackMethod::Zip { mode, level } => {
@@ -469,6 +459,31 @@ fn write_entries<W: Write + Seek>(
             }
             res
         }
+        PackMethod::TarZst { .. }
+        | PackMethod::Tar
+        | PackMethod::TarGz { .. }
+        | PackMethod::TarXz { .. }
+        | PackMethod::TarBz2 { .. } => match opts.password.as_deref() {
+            Some(password) => {
+                let mut sealed = age_envelope::encrypt_writer(&mut *writer, password)?;
+                let report = write_tar_family(&mut sealed, entries, opts, cancel)?;
+                sealed.finish()?;
+                Ok(report)
+            }
+            None => write_tar_family(writer, entries, opts, cancel),
+        },
+    }
+}
+
+fn write_tar_family<W: Write>(
+    writer: &mut W,
+    entries: &[InputEntry],
+    opts: &PackOptions,
+    cancel: &AtomicBool,
+) -> Result<PackReport> {
+    let mut noop = |_| {};
+
+    match opts.method {
         PackMethod::TarZst { level } => {
             let mut tz_opts = TarZstPackOptions::default();
             if let Some(lvl) = level {
@@ -488,6 +503,9 @@ fn write_entries<W: Write + Seek>(
         }
         PackMethod::TarBz2 { level } => {
             tar_bz2::pack_entries_to_writer(entries, writer, tar_level(level)?, cancel, &mut noop)
+        }
+        PackMethod::Zip { .. } | PackMethod::SevenZ { .. } => {
+            Err(invalid_input("not a tar-family archive format"))
         }
     }
 }
@@ -796,7 +814,7 @@ mod tests {
         pw_zip.method = PackMethod::Tar;
         assert!(validate_pack_options(&pw_zip).is_err());
         pw_zip.zip_encryption = ZipEncryption::Aes256;
-        assert!(validate_pack_options(&pw_zip).is_err());
+        assert!(validate_pack_options(&pw_zip).is_ok());
 
         let mut empty_pw = base_opts(PackMethod::SevenZ {
             mode: SevenZMode::Lzma2,

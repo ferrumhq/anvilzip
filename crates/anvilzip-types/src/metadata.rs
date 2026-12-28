@@ -35,17 +35,36 @@ const RAR_CONTAINER_EXTENSIONS: &[&str] = &["rar", "cbr", "r00"];
 
 const COMPOUND_TAR_SUFFIXES: &[&str] = &[".tar.zst", ".tar.gz", ".tar.xz", ".tar.bz2"];
 
-/// Strips a compound tar archive suffix (`.tar.zst`, `.tar.gz`, `.tar.xz`, `.tar.bz2`) or a
-/// single trailing extension from `file_name` without allocating.
+/// Password-protected tar archives: the tar stream inside an `age` envelope.
+const ENCRYPTED_TAR_SUFFIXES: &[(&str, ArchiveFormat)] = &[
+    (".tar.age", ArchiveFormat::Tar),
+    (".tar.zst.age", ArchiveFormat::TarZst),
+    (".tar.gz.age", ArchiveFormat::TarGz),
+    (".tar.xz.age", ArchiveFormat::TarXz),
+    (".tar.bz2.age", ArchiveFormat::TarBz2),
+];
+
+/// Removes `suffix` ignoring ASCII case, only if something is left.
+fn strip_suffix_ignore_case<'a>(file_name: &'a str, suffix: &str) -> Option<&'a str> {
+    let prefix_len = file_name.len().checked_sub(suffix.len())?;
+    (prefix_len > 0
+        && file_name.is_char_boundary(prefix_len)
+        && file_name[prefix_len..].eq_ignore_ascii_case(suffix))
+    .then(|| &file_name[..prefix_len])
+}
+
+/// Strips a compound tar archive suffix (`.tar.zst`, `.tar.gz`, `.tar.xz`, `.tar.bz2`, each
+/// optionally followed by `.age`, or `.tar.age`) or a single trailing extension from
+/// `file_name` without allocating.
 #[must_use]
 pub fn strip_archive_suffix(file_name: &str) -> &str {
-    for &suffix in COMPOUND_TAR_SUFFIXES {
-        if let Some(prefix_len) = file_name.len().checked_sub(suffix.len())
-            && prefix_len > 0
-            && file_name.is_char_boundary(prefix_len)
-            && file_name[prefix_len..].eq_ignore_ascii_case(suffix)
-        {
-            return &file_name[..prefix_len];
+    let suffixes = ENCRYPTED_TAR_SUFFIXES
+        .iter()
+        .map(|&(suffix, _)| suffix)
+        .chain(COMPOUND_TAR_SUFFIXES.iter().copied());
+    for suffix in suffixes {
+        if let Some(stem) = strip_suffix_ignore_case(file_name, suffix) {
+            return stem;
         }
     }
     if let Some((stem, ext)) = file_name.rsplit_once('.')
@@ -62,6 +81,13 @@ impl ArchiveFormat {
     pub fn from_path(path: &Path) -> Option<Self> {
         let ext = path.extension()?.to_str()?;
 
+        if ext.eq_ignore_ascii_case("age") {
+            let name = path.file_name()?.to_str()?;
+            return ENCRYPTED_TAR_SUFFIXES
+                .iter()
+                .find(|(suffix, _)| strip_suffix_ignore_case(name, suffix).is_some())
+                .map(|&(_, format)| format);
+        }
         if ext.eq_ignore_ascii_case("tzst") {
             return Some(Self::TarZst);
         }
@@ -271,6 +297,28 @@ mod tests {
                 "expected None for {binary}"
             );
         }
+    }
+
+    #[test]
+    fn password_protected_tar_names_resolve_to_the_inner_format() {
+        for (name, expected) in [
+            ("a.tar.age", Some(ArchiveFormat::Tar)),
+            ("a.tar.zst.age", Some(ArchiveFormat::TarZst)),
+            ("a.TAR.GZ.AGE", Some(ArchiveFormat::TarGz)),
+            ("a.tar.xz.age", Some(ArchiveFormat::TarXz)),
+            ("a.tar.bz2.age", Some(ArchiveFormat::TarBz2)),
+            ("secret.age", None),
+            ("a.zip.age", None),
+            (".tar.age", None),
+        ] {
+            assert_eq!(
+                ArchiveFormat::from_path(Path::new(name)),
+                expected,
+                "{name}"
+            );
+        }
+        assert_eq!(strip_archive_suffix("backup.tar.gz.age"), "backup");
+        assert_eq!(strip_archive_suffix("backup.TAR.AGE"), "backup");
     }
 
     #[test]
