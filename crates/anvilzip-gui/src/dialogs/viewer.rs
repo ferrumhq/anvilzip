@@ -245,7 +245,7 @@ fn show_viewer_header(
 ) {
     ui.horizontal(|ui| {
         icons.paint_icon(ui, icon_key, 20.0);
-        ui.label(RichText::new(&data.spec.display_name).size(18.0).strong());
+        // The badge claims its width first; the name gets what is left and is elided with a tooltip.
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let source_badge = if data.spec.source.is_from_archive() {
                 "Archive  •  Read-only preview"
@@ -260,6 +260,10 @@ fn show_viewer_header(
                 .size(12.0)
                 .color(theme.text_2),
             );
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                let name = RichText::new(&data.spec.display_name).size(18.0).strong();
+                ui.add(egui::Label::new(name).truncate());
+            });
         });
     });
     ui.add_space(4.0);
