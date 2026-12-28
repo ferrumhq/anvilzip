@@ -483,7 +483,8 @@ pub fn pack_entries_to_temp_file<F: FnMut(PackProgress)>(
 ///
 /// # Errors
 ///
-/// Returns validation, I/O, format encoding, or cancellation (`Interrupted`) errors.
+/// Returns validation, I/O, format encoding, or cancellation (`Interrupted`) errors, and
+/// `InvalidInput` when `output_path` names one of the `inputs`.
 /// On cancellation or failure, no partial archive or temporary file is left behind.
 pub fn pack_inputs_to_file<F: FnMut(PackProgress)>(
     inputs: &[PathBuf],
@@ -493,6 +494,7 @@ pub fn pack_inputs_to_file<F: FnMut(PackProgress)>(
     on_progress: F,
 ) -> Result<PackFileOutcome> {
     validate_pack_options(opts)?;
+    ensure_output_is_not_an_input(inputs, output_path)?;
     let collected = collect_inputs(inputs, opts.include_root)?;
     let (pending, outcome) = pack_entries_to_temp_file(
         &collected.entries,
@@ -503,6 +505,22 @@ pub fn pack_inputs_to_file<F: FnMut(PackProgress)>(
     )?;
     pending.persist(output_path)?;
     Ok(outcome)
+}
+
+fn ensure_output_is_not_an_input(inputs: &[PathBuf], output_path: &Path) -> Result<()> {
+    let output = match fs::canonicalize(output_path) {
+        Ok(path) => path,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(AnvilZipError::Io(err)),
+    };
+    for input in inputs {
+        if fs::canonicalize(input)? == output {
+            return Err(invalid_input(
+                "the archive cannot replace a file that is being added",
+            ));
+        }
+    }
+    Ok(())
 }
 
 struct CancelProgressWriter<'a, W, F> {
@@ -708,6 +726,31 @@ mod tests {
         let rendered = format!("{opts:?}");
         assert!(rendered.contains("[REDACTED]"));
         assert!(!rendered.contains("super-secret-value"));
+    }
+
+    #[test]
+    fn refuses_to_replace_an_input_with_the_archive() {
+        let dir = TempDir::new().expect("temp dir");
+        let source = dir.path().join("photos.zip");
+        fs::write(&source, b"original bytes").expect("write source");
+        let same_file = dir.path().join(".").join("photos.zip");
+
+        let opts = base_opts(PackMethod::Zip {
+            mode: ZipMode::Store,
+            level: None,
+        });
+        let flag = AtomicBool::new(false);
+        let err = pack_inputs_to_file(
+            std::slice::from_ref(&source),
+            &same_file,
+            &opts,
+            &flag,
+            |_| {},
+        )
+        .expect_err("output equal to an input must fail");
+
+        assert!(matches!(err, AnvilZipError::Io(e) if e.kind() == io::ErrorKind::InvalidInput));
+        assert_eq!(fs::read(&source).expect("read source"), b"original bytes");
     }
 
     #[test]

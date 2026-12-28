@@ -7,7 +7,9 @@ use egui::{
 };
 use zeroize::Zeroizing;
 
-use super::add_fields::{render_two_columns, suggest_archive_name, swap_archive_extension};
+use super::add_fields::{
+    OutputState, inspect_output, render_two_columns, suggest_archive_name, swap_archive_extension,
+};
 use super::misc::{modal_footer_right, modal_frame};
 use crate::fs_model::display_clean_path;
 use crate::icons::Icon;
@@ -53,6 +55,8 @@ pub struct AddDialogState {
     pub test_after_creation: bool,
     pub delete_sources_after_creation: bool,
     pub needs_initial_focus: bool,
+    /// Output path whose replacement the system save dialog has already confirmed.
+    pub replace_confirmed: Option<PathBuf>,
     pub error: Option<String>,
 }
 
@@ -88,6 +92,7 @@ impl AddDialogState {
             test_after_creation: settings.default_test_after_pack,
             delete_sources_after_creation: false,
             needs_initial_focus: true,
+            replace_confirmed: None,
             error: None,
         }
     }
@@ -296,13 +301,41 @@ pub fn show_add_content(
             .stroke(Stroke::NONE)
             .corner_radius(CornerRadius::same(4));
         if (ui.add_enabled(can_create, create_btn).clicked() || submitted_enter) && can_create {
-            match state.to_job_spec() {
-                Ok(spec) => action = Some(AddDialogAction::Start(Box::new(spec))),
+            match confirmed_job_spec(state) {
+                Ok(Some(spec)) => action = Some(AddDialogAction::Start(Box::new(spec))),
+                Ok(None) => {}
                 Err(msg) => state.error = Some(msg),
             }
         }
     });
     action
+}
+
+/// `Ok(None)` when the user declined to replace an existing archive.
+fn confirmed_job_spec(state: &AddDialogState) -> Result<Option<PackJobSpec>, String> {
+    let spec = state.to_job_spec()?;
+    let proceed = match inspect_output(&spec.inputs, &spec.output_path)? {
+        OutputState::Free => true,
+        OutputState::Exists => {
+            state.replace_confirmed.as_deref() == Some(spec.output_path.as_path())
+                || ask_replace(&spec.output_path)
+        }
+    };
+    Ok(proceed.then_some(spec))
+}
+
+fn ask_replace(output: &Path) -> bool {
+    let name = output.file_name().map_or_else(
+        || display_clean_path(output),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    let answer = rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Warning)
+        .set_title("Replace file")
+        .set_description(format!("Replace \"{name}\"?"))
+        .set_buttons(rfd::MessageButtons::YesNo)
+        .show();
+    answer == rfd::MessageDialogResult::Yes
 }
 
 fn render_header(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState) {
@@ -337,6 +370,7 @@ fn render_header(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState) {
                     state.archive_name =
                         suggest_archive_name(&state.inputs, &state.base_dir, state.format);
                     state.needs_initial_focus = true;
+                    state.replace_confirmed = None;
                     state.error = None;
                 }
             }
@@ -368,6 +402,7 @@ fn render_archive_name_row(ui: &mut Ui, theme: &Theme, state: &mut AddDialogStat
             state.needs_initial_focus = false;
         }
         if edit.changed() {
+            state.replace_confirmed = None;
             state.error = None;
         }
         if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
@@ -420,6 +455,12 @@ fn apply_browsed_path(state: &mut AddDialogState, picked: &Path) {
     } else {
         state.archive_name = display_clean_path(&normalized);
     }
+    // The system dialog only confirmed the path it returned, not one with a corrected extension.
+    state.replace_confirmed = if normalized == Path::new(&cleaned) {
+        state.resolve_output_path().ok()
+    } else {
+        None
+    };
     state.error = None;
 }
 
