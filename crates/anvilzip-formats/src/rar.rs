@@ -43,11 +43,33 @@ pub fn list_reader_with_password<R: Read + Seek + Send + 'static>(
     reader: R,
     password: Option<&str>,
 ) -> Result<Vec<EntryMetadata>> {
-    let archive = open_archive(reader, password)?;
-    archive
+    list_reader_with_comment(reader, password).map(|(entries, _)| entries)
+}
+
+/// Lists entries and returns the archive comment as UTF-8 bytes.
+///
+/// An unreadable comment is logged and left out instead of failing the listing.
+///
+/// # Errors
+///
+/// Returns validation, RAR parsing, or I/O errors.
+pub fn list_reader_with_comment<R: Read + Seek + Send + 'static>(
+    reader: R,
+    password: Option<&str>,
+) -> Result<(Vec<EntryMetadata>, Option<Vec<u8>>)> {
+    let mut archive = open_archive(reader, password)?;
+    let comment = match archive.comment() {
+        Ok(comment) => comment.map(String::into_bytes),
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to read the RAR archive comment");
+            None
+        }
+    };
+    let entries = archive
         .entries()
         .map(|member| member_to_metadata(&member))
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    Ok((entries, comment))
 }
 
 /// Lists all entries in a `.rar` file on disk.

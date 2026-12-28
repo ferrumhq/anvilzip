@@ -18,6 +18,8 @@ pub enum InfoTarget {
         format: ArchiveFormat,
         archive_bytes: u64,
         stats: ArchiveStats,
+        /// Already sanitized for display.
+        comment: Option<String>,
         motw: MotwSummary,
     },
     ArchiveEntry {

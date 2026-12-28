@@ -12,7 +12,7 @@ mod shell_replace;
 pub mod volumes;
 pub mod worker;
 
-pub use broker::{Broker, ImagePreviewPixels, SandboxConfig};
+pub use broker::{ArchiveListing, Broker, ImagePreviewPixels, SandboxConfig};
 pub use cancel::CancelHandle;
 pub use drag_out::{
     DragOutEffects, DragOutOutcome, DragRequest, DragZone, DragZoneAction, run_with_drag_progress,

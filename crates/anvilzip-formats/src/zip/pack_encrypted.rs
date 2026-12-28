@@ -49,6 +49,7 @@ pub fn pack_entries_encrypted<W: Write + Seek>(
     options: &ZipPackOptions,
     encryption: ZipEncryption,
     password: &str,
+    comment: &[u8],
 ) -> Result<PackReport> {
     if password.is_empty() {
         return Err(AnvilZipError::Io(io::Error::new(
@@ -76,6 +77,10 @@ pub fn pack_entries_encrypted<W: Write + Seek>(
         packer.add_file(&resolve_queued_file(entry)?)?;
     }
     let report = packer.report;
+    packer
+        .zip
+        .set_raw_comment(comment.into())
+        .map_err(map_zip_error)?;
     packer.zip.finish().map_err(map_zip_error)?;
     Ok(report)
 }

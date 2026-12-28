@@ -188,6 +188,7 @@ impl AnvilZipApp {
                 format: oa.format,
                 archive_bytes,
                 stats: oa.tree.stats().clone(),
+                comment: oa.tree.comment().map(str::to_owned),
                 motw: inspect_motw(&oa.archive_path),
             };
         }

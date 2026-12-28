@@ -7,8 +7,8 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use std::time::SystemTime;
 
-use anvilzip_sandbox::{Broker, CancelHandle};
-use anvilzip_types::{AnvilZipError, ArchiveFormat, EntryMetadata};
+use anvilzip_sandbox::{ArchiveListing, Broker, CancelHandle};
+use anvilzip_types::{AnvilZipError, ArchiveFormat};
 use egui::Context;
 use tracing::warn;
 use zeroize::Zeroizing;
@@ -115,7 +115,7 @@ pub(super) struct PendingList {
     pub record_history: bool,
     pub fallback_select_on_unsupported: bool,
     pub cancel: CancelHandle,
-    pub rx: Receiver<anvilzip_types::Result<(ArchiveFormat, Vec<EntryMetadata>)>>,
+    pub rx: Receiver<anvilzip_types::Result<ArchiveListing>>,
 }
 
 pub(super) enum PendingPasswordTarget {
@@ -197,7 +197,7 @@ impl AnvilZipApp {
         let (tx, rx) = mpsc::channel();
 
         thread::spawn(move || {
-            let result = Broker::default().list_auto_with_cancel(
+            let result = Broker::default().list_listing_with_cancel(
                 &worker_path,
                 format_hint,
                 worker_pwd,
@@ -238,8 +238,12 @@ impl AnvilZipApp {
         };
 
         match outcome {
-            Ok((resolved_format, entries)) => {
-                let tree = Arc::new(ArchiveTree::from_entries(&entries));
+            Ok(listing) => {
+                let resolved_format = listing.format;
+                let tree = Arc::new(
+                    ArchiveTree::from_entries(&listing.entries)
+                        .with_comment(listing.comment.as_deref()),
+                );
                 if finished.password_used.is_none()
                     && tree.stats().encrypted_entries == 0
                     && let Some(cache_key) = finished.cache_key

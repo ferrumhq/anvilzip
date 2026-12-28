@@ -162,6 +162,16 @@ where
         spec,
         cancel_flag,
         on_progress,
+        |archive_path, password| {
+            broker
+                .list_listing_with_cancel(
+                    archive_path,
+                    Some(ArchiveFormat::Zip),
+                    password.cloned(),
+                    Some(cancel),
+                )
+                .map(|listing| listing.comment)
+        },
         |archive_path, format, dest, policy, password, progress_cb| {
             broker.extract_with_progress(
                 archive_path,
@@ -178,14 +188,16 @@ where
 }
 
 #[allow(clippy::too_many_lines)]
-fn run_archive_mutation_job_with_extractor<F, E>(
+fn run_archive_mutation_job_with_extractor<F, C, E>(
     spec: &ArchiveMutationJobSpec,
     cancel_flag: &Arc<AtomicBool>,
     mut on_progress: F,
+    read_comment: C,
     mut extract_in_sandbox: E,
 ) -> Result<ArchiveMutationOutcome>
 where
     F: FnMut(JobProgress),
+    C: FnOnce(&Path, Option<&Zeroizing<String>>) -> Result<Option<Vec<u8>>>,
     E: FnMut(
         &Path,
         ArchiveFormat,
@@ -200,7 +212,11 @@ where
     check_cancelled(cancel_flag)?;
     prevalidate_op(&spec.archive_path, &spec.op)?;
 
-    let pack_opts = build_pack_options(spec)?;
+    let mut pack_opts = build_pack_options(spec)?;
+    // Only `.zip` carries a comment; its raw bytes are copied over without re-encoding.
+    if spec.format == ArchiveFormat::Zip {
+        pack_opts.comment = read_comment(&spec.archive_path, spec.password.as_ref())?;
+    }
     validate_pack_options(&pack_opts)?;
     let archive_name = file_name_string(&spec.archive_path);
 
@@ -567,6 +583,7 @@ fn build_pack_options(spec: &ArchiveMutationJobSpec) -> Result<PackOptions> {
             .then(|| spec.password.clone())
             .flatten(),
         zip_encryption: ZipEncryption::Aes256,
+        comment: None,
     })
 }
 

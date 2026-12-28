@@ -79,6 +79,9 @@ pub struct PackArgs {
     /// Use weak legacy ZIP 2.0 encryption, the only kind Windows Explorer opens (.zip)
     #[arg(long, requires = "password")]
     pub zip_crypto: bool,
+    /// Archive comment (.zip only)
+    #[arg(long, value_name = "TEXT")]
+    pub comment: Option<String>,
     /// Include the root directory name when packing a single directory
     #[arg(long)]
     pub include_root: bool,

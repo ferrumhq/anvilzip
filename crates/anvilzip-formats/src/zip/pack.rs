@@ -62,13 +62,28 @@ pub fn pack_entries_to_writer<W: Write + Seek>(
     entries: &[InputEntry],
     options: &ZipPackOptions,
 ) -> Result<PackReport> {
-    pack_entries_with_memory_limit(writer, entries, options, MAX_IN_MEMORY_FILE_BYTES)
+    pack_entries_with_comment(writer, entries, options, &[])
+}
+
+/// Packs like [`pack_entries_to_writer`] and stores `comment` as the archive comment.
+///
+/// # Errors
+///
+/// Returns [`AnvilZipError::Io`] or ZIP encoding errors, including an oversized comment.
+pub fn pack_entries_with_comment<W: Write + Seek>(
+    writer: W,
+    entries: &[InputEntry],
+    options: &ZipPackOptions,
+    comment: &[u8],
+) -> Result<PackReport> {
+    pack_entries_with_memory_limit(writer, entries, options, comment, MAX_IN_MEMORY_FILE_BYTES)
 }
 
 fn pack_entries_with_memory_limit<W: Write + Seek>(
     writer: W,
     entries: &[InputEntry],
     options: &ZipPackOptions,
+    comment: &[u8],
     max_in_memory_file_bytes: u64,
 ) -> Result<PackReport> {
     let deflate_level = resolve_deflate_level(options)?;
@@ -121,7 +136,7 @@ fn pack_entries_with_memory_limit<W: Write + Seek>(
     }
 
     batch.flush(&mut zip, &mut ctx, &mut report)?;
-    zip.finish()?;
+    zip.finish(comment)?;
     Ok(report)
 }
 
@@ -596,7 +611,7 @@ mod tests {
             ..ZipPackOptions::compatible()
         };
         let mut out = Cursor::new(Vec::new());
-        let report = pack_entries_with_memory_limit(&mut out, &entries, &opts, 2048).unwrap();
+        let report = pack_entries_with_memory_limit(&mut out, &entries, &opts, &[], 2048).unwrap();
         assert_eq!((report.files_compressed, report.files_stored), (5, 0));
 
         let listed = list_reader(Cursor::new(out.get_ref())).unwrap();

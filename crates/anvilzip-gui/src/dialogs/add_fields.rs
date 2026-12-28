@@ -3,7 +3,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use anvilzip_types::ArchiveFormat;
-use egui::{Button, ComboBox, CornerRadius, Frame, Margin, RichText, Stroke, TextEdit, Ui, Vec2};
+use egui::{
+    Button, ComboBox, CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, TextEdit, Ui, Vec2,
+};
 
 use super::add::{AddDialogState, CompressionPreset, supports_password};
 use crate::file_ops::unique_archive_output_path;
@@ -31,6 +33,28 @@ pub(super) fn render_two_columns(ui: &mut Ui, theme: &Theme, state: &mut AddDial
             render_right_column(ui, theme, state, right_w);
         });
     });
+    if state.format == ArchiveFormat::Zip {
+        render_comment_field(ui, theme, state);
+    }
+}
+
+fn render_comment_field(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState) {
+    ui.add_space(10.0);
+    ui.label(RichText::new("Comment").color(theme.text_2));
+    ui.add_space(4.0);
+    ScrollArea::vertical()
+        .id_salt("add_comment")
+        .max_height(72.0)
+        .show(ui, |ui| {
+            let edit = ui.add(
+                TextEdit::multiline(&mut state.comment)
+                    .desired_rows(2)
+                    .desired_width(f32::INFINITY),
+            );
+            if edit.changed() {
+                state.error = None;
+            }
+        });
 }
 
 fn render_left_column(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState, col_w: f32) {

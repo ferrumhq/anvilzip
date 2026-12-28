@@ -366,7 +366,14 @@ impl<W: Write + Seek> RawZipWriter<W> {
         Ok(())
     }
 
-    pub(super) fn finish(mut self) -> Result<W> {
+    /// Writes the central directory and end record; `comment` becomes the archive comment.
+    pub(super) fn finish(mut self, comment: &[u8]) -> Result<W> {
+        let comment_len = u16::try_from(comment.len()).map_err(|_| {
+            AnvilZipError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the .zip comment is longer than 65535 bytes",
+            ))
+        })?;
         let cd_offset = self.position;
         let entries = std::mem::take(&mut self.entries);
         let entry_count = entries.len() as u64;
@@ -411,7 +418,9 @@ impl<W: Write + Seek> RawZipWriter<W> {
         eocd[10..12].copy_from_slice(&eocd_entries.to_le_bytes());
         eocd[12..16].copy_from_slice(&eocd_cd_size.to_le_bytes());
         eocd[16..20].copy_from_slice(&eocd_cd_offset.to_le_bytes());
+        eocd[20..22].copy_from_slice(&comment_len.to_le_bytes());
         self.write_all_tracked(&eocd)?;
+        self.write_all_tracked(comment)?;
 
         Ok(self.writer)
     }

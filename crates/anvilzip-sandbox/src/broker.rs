@@ -62,6 +62,14 @@ impl SandboxConfig {
     }
 }
 
+/// What the worker reports about an archive: its container, entries and raw comment bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveListing {
+    pub format: ArchiveFormat,
+    pub entries: Vec<EntryMetadata>,
+    pub comment: Option<Vec<u8>>,
+}
+
 /// Host-side coordinator that spawns an isolated OS-sandboxed worker process for every
 /// untrusted archive operation and communicates with it over bounded length-prefixed JSON IPC.
 #[derive(Debug, Clone, Default)]
@@ -134,6 +142,22 @@ impl Broker {
         password: Option<Zeroizing<String>>,
         cancel: Option<&CancelHandle>,
     ) -> Result<(ArchiveFormat, Vec<EntryMetadata>)> {
+        self.list_listing_with_cancel(archive_path, format_hint, password, cancel)
+            .map(|listing| (listing.format, listing.entries))
+    }
+
+    /// Like [`Broker::list_auto_with_cancel`], also returning the archive comment.
+    ///
+    /// # Errors
+    ///
+    /// Returns validation, format, sandbox, cancellation (`Interrupted`), IPC, or I/O errors.
+    pub fn list_listing_with_cancel(
+        &self,
+        archive_path: &Path,
+        format_hint: Option<ArchiveFormat>,
+        password: Option<Zeroizing<String>>,
+        cancel: Option<&CancelHandle>,
+    ) -> Result<ArchiveListing> {
         let canonical_archive = fs::canonicalize(archive_path)?;
         let mut envelope = WorkerEnvelope {
             sandbox: SandboxPolicy {
@@ -152,16 +176,20 @@ impl Broker {
         };
 
         let max_entries = self.config.max_list_entries;
-        let (detected_format, entries) = self.execute_with(&mut envelope, cancel, |stdout| {
+        let reply = self.execute_with(&mut envelope, cancel, |stdout| {
             read_list_stream(stdout, max_entries)
         })?;
-        let resolved_format =
-            detected_format
-                .or(format_hint)
-                .ok_or_else(|| AnvilZipError::CorruptArchive {
-                    context: "sandbox worker did not report resolved archive format".to_owned(),
-                })?;
-        Ok((resolved_format, entries))
+        let format = reply
+            .format
+            .or(format_hint)
+            .ok_or_else(|| AnvilZipError::CorruptArchive {
+                context: "sandbox worker did not report resolved archive format".to_owned(),
+            })?;
+        Ok(ArchiveListing {
+            format,
+            entries: reply.entries,
+            comment: reply.comment,
+        })
     }
 
     /// Extracts all entries from `archive_path` into `dest_root` inside an isolated worker,

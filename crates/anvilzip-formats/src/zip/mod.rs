@@ -18,13 +18,15 @@ pub use extract::{
     extract_many_from_reader_with_password, extract_one_from_file,
     extract_one_from_file_with_password, extract_one_from_reader,
     extract_one_from_reader_with_password, extract_reader, extract_reader_with_password, list_file,
-    list_reader,
+    list_reader, list_reader_with_comment,
 };
 pub use extract_parallel::{
     extract_many_from_shared_file, extract_many_from_shared_file_with_password,
     extract_shared_file, extract_shared_file_with_password,
 };
-pub use pack::{pack_directory, pack_entries_encrypted, pack_entries_to_writer};
+pub use pack::{
+    pack_directory, pack_entries_encrypted, pack_entries_to_writer, pack_entries_with_comment,
+};
 
 /// Cipher applied when a `.zip` archive is created with a password.
 ///

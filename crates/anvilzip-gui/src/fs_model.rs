@@ -6,7 +6,7 @@ use std::time::UNIX_EPOCH;
 
 use anvilzip_sandbox::{SystemVolume, VolumeKind};
 use anvilzip_types::{
-    ArchiveFormat, CompressionMethod, EntryKind, EntryMetadata, SafeRelativePath,
+    ArchiveFormat, CompressionMethod, EntryKind, EntryMetadata, SafeRelativePath, sanitize_comment,
 };
 use tracing::warn;
 
@@ -276,9 +276,24 @@ pub struct ArchiveTree {
     root: DirNode,
     all_entries: Vec<BrowserRow>,
     stats: ArchiveStats,
+    comment: Option<String>,
 }
 
 impl ArchiveTree {
+    /// Attaches the archive comment, keeping only its safe-to-display text.
+    #[must_use]
+    pub fn with_comment(mut self, raw: Option<&[u8]>) -> Self {
+        self.comment = raw
+            .map(sanitize_comment)
+            .filter(|text| !text.trim().is_empty());
+        self
+    }
+
+    #[must_use]
+    pub fn comment(&self) -> Option<&str> {
+        self.comment.as_deref()
+    }
+
     #[must_use]
     pub fn from_entries(entries: &[EntryMetadata]) -> Self {
         let mut tree = Self::default();

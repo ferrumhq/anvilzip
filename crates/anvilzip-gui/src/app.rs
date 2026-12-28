@@ -388,6 +388,7 @@ impl AnvilZipApp {
             solid_block_mib: 16,
             password: None,
             zip_encryption: ZipEncryption::Aes256,
+            comment: None,
             threads,
             include_root,
             test_after_creation: false,

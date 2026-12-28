@@ -13,12 +13,14 @@ use anvilzip_formats::{
     zip,
 };
 use anvilzip_guard::{ExtractionPolicy, GuardContext, MotwTag};
-use anvilzip_types::{AnvilZipError, ArchiveFormat, EntryMetadata, Result, SafeRelativePath};
+use anvilzip_types::{
+    AnvilZipError, ArchiveFormat, EntryMetadata, MAX_COMMENT_BYTES, Result, SafeRelativePath,
+};
 
 use crate::image_preview::{self, DecodedPreview};
 use crate::ipc::{
     ExtractSummary, ExtractionPolicyDto, SandboxSelfTestReport, SandboxStatus, WorkerEnvelope,
-    WorkerRequest, WorkerResponse, read_frame, write_entries_chunks_with_format, write_frame,
+    WorkerRequest, WorkerResponse, read_frame, write_entries_chunks_with_comment, write_frame,
 };
 use crate::platform::{apply_worker_sandbox, query_volume_space};
 
@@ -72,9 +74,12 @@ fn dispatch_request(
             );
             let mut writer = io::stdout().lock();
             match res {
-                Ok((resolved_format, entries)) => {
-                    write_entries_chunks_with_format(&mut writer, Some(resolved_format), &entries)
-                }
+                Ok((resolved_format, entries, comment)) => write_entries_chunks_with_comment(
+                    &mut writer,
+                    Some(resolved_format),
+                    comment.as_deref(),
+                    &entries,
+                ),
                 Err(err) => write_frame(&mut writer, &WorkerResponse::from_error(&err)),
             }
         }
@@ -179,19 +184,32 @@ fn resolve_container(
     }
 }
 
+fn bounded_comment(comment: Vec<u8>) -> Option<Vec<u8>> {
+    if comment.len() > MAX_COMMENT_BYTES {
+        tracing::warn!(len = comment.len(), "dropping an oversized archive comment");
+        return None;
+    }
+    Some(comment)
+}
+
 fn handle_list(
     archive_path: &Path,
     inherited_handles: &[(PathBuf, u64)],
     format: Option<ArchiveFormat>,
     password: Option<&str>,
-) -> Result<(ArchiveFormat, Vec<EntryMetadata>)> {
+) -> Result<(ArchiveFormat, Vec<EntryMetadata>, Option<Vec<u8>>)> {
     let mut file = open_archive_file(archive_path, inherited_handles)?;
     let detected = resolve_container(&mut file, format)?;
     let offset_reader = OffsetReader::new(file, detected.offset)?;
     let reader = io::BufReader::with_capacity(LIST_BUF_CAPACITY, offset_reader);
     let archive_name = archive_path.file_name().and_then(|n| n.to_str());
+    let mut comment = None;
     let entries = match detected.format {
-        ArchiveFormat::Zip => zip::list_reader(reader)?,
+        ArchiveFormat::Zip => {
+            let (entries, raw) = zip::list_reader_with_comment(reader)?;
+            comment = raw;
+            entries
+        }
         ArchiveFormat::SevenZ => seven_z::list_reader_with_password(reader, password)?,
         ArchiveFormat::Tar => tar_raw::list_reader(reader)?,
         ArchiveFormat::TarZst => tar_zst::list_reader(reader)?,
@@ -204,7 +222,11 @@ fn handle_list(
         ArchiveFormat::Zst => single_stream::list_reader(reader, StreamCodec::Zst, archive_name)?,
         ArchiveFormat::Pe => pe::list_reader(reader)?,
         #[cfg(feature = "rar")]
-        ArchiveFormat::Rar => rar::list_reader_with_password(reader, password)?,
+        ArchiveFormat::Rar => {
+            let (entries, raw) = rar::list_reader_with_comment(reader, password)?;
+            comment = raw;
+            entries
+        }
         #[cfg(not(feature = "rar"))]
         ArchiveFormat::Rar => {
             return Err(AnvilZipError::UnsupportedFormat(
@@ -212,7 +234,7 @@ fn handle_list(
             ));
         }
     };
-    Ok((detected.format, entries))
+    Ok((detected.format, entries, comment.and_then(bounded_comment)))
 }
 
 #[derive(Clone, Copy)]

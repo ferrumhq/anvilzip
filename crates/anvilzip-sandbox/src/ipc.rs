@@ -283,6 +283,9 @@ pub enum WorkerResponse {
     EntriesChunk {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         format: Option<ArchiveFormat>,
+        /// Raw archive comment, sent with the final chunk only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        comment: Option<Vec<u8>>,
         entries: Vec<EntryMetadata>,
         done: bool,
     },
@@ -329,6 +332,8 @@ enum EntriesChunkRef<'a> {
     EntriesChunk {
         #[serde(skip_serializing_if = "Option::is_none")]
         format: Option<ArchiveFormat>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        comment: Option<&'a [u8]>,
         entries: &'a [EntryMetadata],
         done: bool,
     },
@@ -398,9 +403,25 @@ pub fn write_entries_chunks_with_format<W: Write>(
     format: Option<ArchiveFormat>,
     entries: &[EntryMetadata],
 ) -> Result<()> {
+    write_entries_chunks_with_comment(writer, format, None, entries)
+}
+
+/// Like [`write_entries_chunks_with_format`], adding the raw archive `comment` to the final frame.
+///
+/// # Errors
+///
+/// Returns an error if serialization fails, a single entry exceeds [`MAX_IPC_FRAME_BYTES`],
+/// or writing to `writer` fails.
+pub fn write_entries_chunks_with_comment<W: Write>(
+    writer: &mut W,
+    format: Option<ArchiveFormat>,
+    comment: Option<&[u8]>,
+    entries: &[EntryMetadata],
+) -> Result<()> {
     write_entries_chunks_with_limits(
         writer,
         format,
+        comment,
         entries,
         MAX_LIST_CHUNK_ENTRIES,
         MAX_LIST_CHUNK_FRAME_BYTES,
@@ -410,6 +431,7 @@ pub fn write_entries_chunks_with_format<W: Write>(
 pub(crate) fn write_entries_chunks_with_limits<W: Write>(
     writer: &mut W,
     format: Option<ArchiveFormat>,
+    comment: Option<&[u8]>,
     entries: &[EntryMetadata],
     max_chunk_entries: usize,
     target_frame_bytes: usize,
@@ -420,6 +442,7 @@ pub(crate) fn write_entries_chunks_with_limits<W: Write>(
             writer,
             &EntriesChunkRef::EntriesChunk {
                 format,
+                comment,
                 entries: &[],
                 done: true,
             },
@@ -433,6 +456,7 @@ pub(crate) fn write_entries_chunks_with_limits<W: Write>(
             let done = offset + count == entries.len();
             let payload = serialize_frame(&EntriesChunkRef::EntriesChunk {
                 format,
+                comment: comment.filter(|_| done),
                 entries: &entries[offset..offset + count],
                 done,
             })?;
