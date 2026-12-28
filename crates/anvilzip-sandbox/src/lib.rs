@@ -13,7 +13,8 @@ pub mod worker;
 pub use broker::{Broker, SandboxConfig};
 pub use cancel::CancelHandle;
 pub use drag_out::{
-    DragOutEffects, DragOutOutcome, DragRequest, DragZone, DragZoneAction, start_os_file_drag,
+    DragOutEffects, DragOutOutcome, DragRequest, DragZone, DragZoneAction, run_with_drag_progress,
+    start_os_file_drag,
 };
 pub use integration::{
     CONTEXT_MENU_ITEMS, ContextMenuItemSpec, FORMAT_ASSOC_GROUPS, FormatAssocGroup,

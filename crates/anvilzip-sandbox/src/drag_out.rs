@@ -6,6 +6,9 @@ use std::path::PathBuf;
 
 use anvilzip_types::Result;
 
+use crate::cancel::CancelHandle;
+use crate::ipc::ExtractSummary;
+
 #[cfg(windows)]
 mod windows;
 
@@ -83,6 +86,45 @@ pub fn start_os_file_drag(request: DragRequest<'_>) -> Result<DragOutOutcome> {
     {
         drop(request);
         Ok(DragOutOutcome::Unsupported)
+    }
+}
+
+/// Runs `work` for [`DragRequest::materialize`] without freezing the window that started the
+/// drag.
+///
+/// On Windows `work` runs on another thread while the caller waits; after half a second a system
+/// progress dialog appears, and its `Cancel` button or Escape triggers `cancel`. `work` reports
+/// progress through its argument; `total_bytes` of `None` shows an indeterminate bar. Elsewhere
+/// `work` is called directly.
+///
+/// # Errors
+///
+/// Returns the error of `work`, `Interrupted` if `cancel` was triggered, or an I/O error if the
+/// thread cannot be started or panics.
+pub fn run_with_drag_progress<T, F>(
+    title: &str,
+    total_bytes: Option<u64>,
+    cancel: &CancelHandle,
+    work: F,
+) -> Result<T>
+where
+    T: Send,
+    F: FnOnce(&mut dyn FnMut(ExtractSummary)) -> Result<T> + Send,
+{
+    #[cfg(windows)]
+    {
+        windows::progress::run(title, total_bytes, cancel, work)
+    }
+    #[cfg(not(windows))]
+    {
+        // Only the Windows wait has something to show or cancel.
+        tracing::debug!(
+            title,
+            ?total_bytes,
+            ?cancel,
+            "running without a progress dialog"
+        );
+        work(&mut |_| {})
     }
 }
 
@@ -177,6 +219,45 @@ mod tests {
             .iter()
             .map(|&c| u16::from_le_bytes(c))
             .collect()
+    }
+
+    #[test]
+    fn drag_progress_returns_the_result_of_the_work() {
+        let cancel = CancelHandle::new();
+        let value = run_with_drag_progress("test", Some(10), &cancel, |progress| {
+            progress(ExtractSummary {
+                files_extracted: 1,
+                dirs_created: 0,
+                bytes_written: 10,
+            });
+            Ok(7)
+        })
+        .unwrap();
+        assert_eq!(value, 7);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn drag_progress_discards_the_result_after_cancellation() {
+        let cancel = CancelHandle::new();
+        let result = run_with_drag_progress("test", None, &cancel, |_| {
+            cancel.cancel();
+            Ok(())
+        });
+        assert!(matches!(
+            result,
+            Err(anvilzip_types::AnvilZipError::Io(err))
+                if err.kind() == std::io::ErrorKind::Interrupted
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn drag_progress_turns_a_panic_into_an_error() {
+        let cancel = CancelHandle::new();
+        let result: Result<()> =
+            run_with_drag_progress("test", None, &cancel, |_| panic!("worker failure"));
+        assert!(result.is_err());
     }
 
     #[test]

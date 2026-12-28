@@ -1,4 +1,5 @@
 mod overlay;
+pub(super) mod progress;
 mod shell;
 
 use std::cell::{Cell, RefCell};
