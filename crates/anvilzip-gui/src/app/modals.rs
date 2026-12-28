@@ -1,11 +1,10 @@
-use egui::{
-    Align, Button, Context, CornerRadius, Frame, Key, Layout, Margin, RichText, Stroke,
-    ViewportCommand,
-};
+use egui::{Button, Context, CornerRadius, Frame, Key, Margin, RichText, Stroke, ViewportCommand};
 use zeroize::Zeroizing;
 
+use super::AnvilZipApp;
 use super::worker::PendingPasswordTarget;
-use super::{AnvilZipApp, StandalonePhase};
+use crate::dialogs::layout::{DIALOG_MARGIN, DialogLayout};
+use crate::dialogs::modal_footer_right;
 use crate::dialogs::{
     AddDialogAction, DeleteConfirmAction, ExtractDialogAction, NewFolderAction, PasswordAction,
     ViewerAction, show_add_content, show_add_dialog, show_delete_confirm_dialog,
@@ -15,7 +14,11 @@ use crate::dialogs::{
 };
 use crate::icons::Icon;
 use crate::jobs::JobSpec;
+use crate::launch::StandalonePhase;
 use crate::theme::Theme;
+
+const TASKBAR_AND_TITLE_RESERVE: f32 = 96.0;
+const MIN_STANDALONE_HEIGHT: f32 = 180.0;
 
 impl AnvilZipApp {
     pub(super) fn show_standalone_surface(
@@ -29,26 +32,51 @@ impl AnvilZipApp {
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
         }
-        if self.standalone_phase != phase {
-            self.standalone_phase = phase;
-            if let Some(next) = phase {
-                let size = next.inner_size();
-                ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(size[0], size[1])));
-            }
-        }
-
         let escape_pressed =
             ctx.input(|i| i.key_pressed(Key::Escape)) && !egui::Popup::is_any_open(ctx);
 
+        let mut natural_height = 0.0;
         egui::CentralPanel::default()
             .frame(
                 Frame::NONE
                     .fill(theme.flyout)
-                    .inner_margin(Margin::same(18)),
+                    .inner_margin(Margin::same(DIALOG_MARGIN)),
             )
             .show(ui, |ui| {
-                self.render_standalone_panel_body(ui, ctx, theme, escape_pressed);
+                let mut layout = DialogLayout::begin(ui, ui.available_height());
+                self.render_standalone_panel_body(ui, ctx, theme, escape_pressed, &mut layout);
+                natural_height = layout.natural_height();
             });
+
+        if let Some(phase) = phase
+            && natural_height > 0.0
+        {
+            self.fit_standalone_window(ctx, phase, natural_height);
+        }
+    }
+
+    /// Sizes the window from the measured content, never from the panel it is stretched to.
+    fn fit_standalone_window(&mut self, ctx: &Context, phase: StandalonePhase, natural: f32) {
+        // egui reports the monitor, not its work area; leave room for the taskbar and title bar.
+        let max_height = ctx
+            .input(|i| i.viewport().monitor_size)
+            .map_or(f32::INFINITY, |m| m.y - TASKBAR_AND_TITLE_RESERVE);
+        let height = (natural + 2.0 * f32::from(DIALOG_MARGIN))
+            .ceil()
+            .min(max_height)
+            .max(MIN_STANDALONE_HEIGHT);
+        let wanted = egui::vec2(phase.inner_size()[0], height);
+        let differs = |a: egui::Vec2, b: egui::Vec2| (a - b).abs().max_elem() > 2.0;
+        // Only a change in what the content needs is sent, so a manual resize is left alone.
+        if self
+            .standalone_request
+            .is_none_or(|last| differs(last, wanted))
+        {
+            if differs(ctx.content_rect().size(), wanted) {
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(wanted));
+            }
+            self.standalone_request = Some(wanted);
+        }
     }
 
     const fn current_standalone_phase(&self) -> Option<StandalonePhase> {
@@ -73,9 +101,10 @@ impl AnvilZipApp {
         ctx: &Context,
         theme: &Theme,
         escape_pressed: bool,
+        layout: &mut DialogLayout,
     ) {
         if let Some(mut dialog) = self.add_dialog.take() {
-            match show_add_content(ui, theme, &mut dialog) {
+            match show_add_content(ui, theme, &mut dialog, layout) {
                 Some(AddDialogAction::Start(spec)) => {
                     self.start_job(JobSpec::Pack(spec), ctx);
                     ctx.request_repaint();
@@ -91,7 +120,7 @@ impl AnvilZipApp {
                 }
             }
         } else if let Some(mut dialog) = self.extract_dialog.take() {
-            match show_extract_content(ui, theme, &mut dialog) {
+            match show_extract_content(ui, theme, &mut dialog, layout) {
                 Some(ExtractDialogAction::Start(spec)) => {
                     if let Some(base) = dialog.base_destination_path() {
                         self.settings.record_extract_destination(&base);
@@ -111,7 +140,7 @@ impl AnvilZipApp {
                 }
             }
         } else if let Some(mut dialog) = self.password_dialog.take() {
-            match show_password_content(ui, theme, &mut dialog) {
+            match show_password_content(ui, theme, &mut dialog, layout) {
                 Some(PasswordAction::Submit(password)) => {
                     self.handle_password_submit(password, ctx);
                     ctx.request_repaint();
@@ -128,12 +157,12 @@ impl AnvilZipApp {
             }
         } else if let Some(job) = &mut self.active_job {
             job.backgrounded = false;
-            show_progress_content(ui, theme, job, false);
+            show_progress_content(ui, theme, job, false, layout);
             if job.cancelling {
                 self.batch_queue = None;
             }
         } else if let Some(err) = self.banner_error.clone()
-            && show_standalone_error_card(ui, theme, &err, escape_pressed)
+            && show_standalone_error_card(ui, theme, &err, escape_pressed, layout)
         {
             self.banner_error = None;
             ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -328,18 +357,20 @@ fn show_standalone_error_card(
     theme: &Theme,
     err: &str,
     escape_pressed: bool,
+    layout: &mut DialogLayout,
 ) -> bool {
     ui.horizontal(|ui| {
         ui.add(Icon::Warning.image(20.0, theme.danger));
         ui.label(RichText::new("Operation failed").size(18.0).strong());
     });
     ui.add_space(10.0);
-    ui.add(egui::Label::new(RichText::new(err).color(theme.text)).wrap());
-    ui.add_space(16.0);
+    layout.body(ui, |ui| {
+        ui.add(egui::Label::new(RichText::new(err).color(theme.text)).wrap());
+    });
 
     let mut close = escape_pressed || ui.input(|i| i.key_pressed(Key::Enter));
-    ui.horizontal(|ui| {
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+    layout.footer(ui, |ui| {
+        modal_footer_right(ui, |ui| {
             let ok_btn = Button::new(RichText::new("OK").color(theme.on_accent))
                 .fill(theme.accent)
                 .stroke(Stroke::NONE)
