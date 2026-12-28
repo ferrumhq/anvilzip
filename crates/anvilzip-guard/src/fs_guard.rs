@@ -153,9 +153,11 @@ pub(crate) fn open_guarded_dest_file(
             let is_dir =
                 ensure_contained_or_via_parent(dest_path, canonical_root, canonicalize_restricted)?;
             match conflict_policy {
-                ConflictPolicy::Fail => Err(AnvilZipError::FileAlreadyExists {
-                    path: dest_path.to_path_buf(),
-                }),
+                ConflictPolicy::Fail | ConflictPolicy::Ask => {
+                    Err(AnvilZipError::FileAlreadyExists {
+                        path: dest_path.to_path_buf(),
+                    })
+                }
                 ConflictPolicy::Skip => Ok(None),
                 ConflictPolicy::Overwrite => {
                     if is_dir {

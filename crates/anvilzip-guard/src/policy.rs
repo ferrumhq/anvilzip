@@ -52,6 +52,9 @@ pub enum ConflictPolicy {
     Fail,
     Skip,
     Overwrite,
+    /// Let the user decide at commit time. Behaves as [`ConflictPolicy::Fail`] wherever
+    /// there is no one to ask, including inside the worker's empty staging directory.
+    Ask,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

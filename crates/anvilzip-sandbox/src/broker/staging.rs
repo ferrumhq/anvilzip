@@ -148,7 +148,7 @@ impl StagingDir {
         // Reject the whole tree before the first entry reaches the destination.
         verify_clean_staging_tree(&self.path, canonical_dest, None)?;
 
-        if conflict_policy == ConflictPolicy::Fail {
+        if matches!(conflict_policy, ConflictPolicy::Fail | ConflictPolicy::Ask) {
             prescan_conflicts(&self.path, canonical_dest, &self.path, canonical_dest)?;
         }
 
@@ -350,7 +350,7 @@ fn merge_or_create_dir(
 }
 
 fn non_dir_conflict_error(dst_dir: &Path, conflict_policy: ConflictPolicy) -> AnvilZipError {
-    if conflict_policy == ConflictPolicy::Fail {
+    if matches!(conflict_policy, ConflictPolicy::Fail | ConflictPolicy::Ask) {
         AnvilZipError::FileAlreadyExists {
             path: dst_dir.to_path_buf(),
         }
@@ -402,7 +402,10 @@ fn move_regular_file(
         Err(err) => return Err(AnvilZipError::Io(err)),
     }
 
-    if matches!(conflict_policy, ConflictPolicy::Fail | ConflictPolicy::Skip) {
+    if matches!(
+        conflict_policy,
+        ConflictPolicy::Fail | ConflictPolicy::Ask | ConflictPolicy::Skip
+    ) {
         return match move_file_noreplace(src_file, dst_file) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
@@ -440,7 +443,7 @@ fn handle_existing_file_target(
         return Some(Err(err));
     }
     match conflict_policy {
-        ConflictPolicy::Fail => Some(Err(AnvilZipError::FileAlreadyExists {
+        ConflictPolicy::Fail | ConflictPolicy::Ask => Some(Err(AnvilZipError::FileAlreadyExists {
             path: dst_file.to_path_buf(),
         })),
         ConflictPolicy::Skip if dst_meta.is_file() => Some(remove_staged_file(src_file)),
