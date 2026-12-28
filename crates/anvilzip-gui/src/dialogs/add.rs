@@ -2,9 +2,7 @@ use std::path::{Path, PathBuf};
 
 use anvilzip_types::{ArchiveFormat, MAX_COMMENT_BYTES, strip_archive_suffix};
 use egui::text::{CCursor, CCursorRange};
-use egui::{
-    Align, Button, Context, CornerRadius, Id, Key, Layout, Modal, RichText, Stroke, TextEdit, Ui,
-};
+use egui::{Align, Context, Id, Key, Layout, Modal, RichText, TextEdit, Ui};
 use zeroize::Zeroizing;
 
 use super::add_fields::{
@@ -19,6 +17,7 @@ use crate::pack::{
 };
 use crate::settings::{DefaultCompressionLevel, GuiSettings};
 use crate::theme::Theme;
+use crate::ui::controls::{primary_button, secondary_button, text_field};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompressionPreset {
@@ -383,19 +382,12 @@ pub fn show_add_content(
             ui.add_space(8.0);
         }
         modal_footer_right(ui, |ui| {
-            if ui.button("Cancel").clicked() {
+            if secondary_button(ui, theme, "Cancel", None).clicked() {
                 action = Some(AddDialogAction::Cancel);
             }
             let can_create = !state.inputs.is_empty() && !state.archive_name.trim().is_empty();
-            let create_btn = Button::new(RichText::new("Create").color(theme.on_accent))
-                .fill(if can_create {
-                    theme.accent
-                } else {
-                    theme.control
-                })
-                .stroke(Stroke::NONE)
-                .corner_radius(CornerRadius::same(4));
-            if (ui.add_enabled(can_create, create_btn).clicked() || submitted_enter) && can_create {
+            let create = primary_button(ui, theme, "Create", can_create);
+            if (create.clicked() || submitted_enter) && can_create {
                 match confirmed_job_spec(state) {
                     Ok(Some(spec)) => action = Some(AddDialogAction::Start(Box::new(spec))),
                     Ok(None) => {}
@@ -481,13 +473,13 @@ fn render_archive_name_row(ui: &mut Ui, theme: &Theme, state: &mut AddDialogStat
     ui.label(RichText::new("Archive name").color(theme.text_2));
     ui.add_space(4.0);
     let mut submitted_enter = false;
-    let input_w = (ui.available_width() - 84.0).max(180.0);
+    let input_w = (ui.available_width() - 94.0).max(180.0);
 
     ui.horizontal(|ui| {
-        let mut output = TextEdit::singleline(&mut state.archive_name)
+        let field = TextEdit::singleline(&mut state.archive_name)
             .desired_width(input_w)
-            .hint_text("Archive name")
-            .show(ui);
+            .hint_text("Archive name");
+        let mut output = text_field(ui, theme, field);
         let edit = output.response;
         if state.needs_initial_focus {
             edit.request_focus();
@@ -506,7 +498,7 @@ fn render_archive_name_row(ui: &mut Ui, theme: &Theme, state: &mut AddDialogStat
         if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
             submitted_enter = true;
         }
-        if ui.button("Browse...").clicked() {
+        if secondary_button(ui, theme, "Browse...", None).clicked() {
             let current = state
                 .resolve_output_path()
                 .unwrap_or_else(|_| state.base_dir.clone());
