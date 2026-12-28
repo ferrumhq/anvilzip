@@ -1024,3 +1024,96 @@ fn cli_handles_single_stream_gz_renamed_tar_gz_and_bzip2_zip() {
         "zip bzip2 cli test"
     );
 }
+
+#[test]
+fn encrypted_tar_password_flow() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("secret_src");
+    fs::create_dir_all(src.join("vault")).unwrap();
+    fs::write(src.join("vault/note.txt"), b"top-secret-cli-payload").unwrap();
+    let src_s = src.to_str().unwrap();
+
+    for name in ["vault.tar.gz.age", "vault.tar.zst.age"] {
+        let archive = dir.path().join(name);
+        let archive_s = archive.to_str().unwrap();
+        assert_ok(
+            &anvilzip(&["pack", archive_s, src_s, "-p", "tar-secret", "--quiet"]),
+            "pack encrypted tar",
+        );
+
+        for (args, expected) in [
+            (vec!["list", archive_s], "requires a password"),
+            (
+                vec!["list", archive_s, "-p", "wrong-pass"],
+                "incorrect password",
+            ),
+        ] {
+            let out = anvilzip(&args);
+            assert!(!out.status.success(), "{name}");
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(err.contains(expected), "{name}: {err}");
+        }
+        let listed = anvilzip(&["list", archive_s, "-p", "tar-secret"]);
+        assert_ok(&listed, "list encrypted tar");
+        assert!(String::from_utf8_lossy(&listed.stdout).contains("vault/note.txt"));
+
+        let all = dir.path().join(format!("{name}.all"));
+        assert_ok(
+            &anvilzip(&[
+                "unpack",
+                archive_s,
+                "-o",
+                all.to_str().unwrap(),
+                "-p",
+                "tar-secret",
+                "--quiet",
+            ]),
+            "unpack encrypted tar",
+        );
+        let one = dir.path().join(format!("{name}.one"));
+        assert_ok(
+            &anvilzip(&[
+                "extract-one",
+                archive_s,
+                "vault/note.txt",
+                "-o",
+                one.to_str().unwrap(),
+                "-p",
+                "tar-secret",
+                "--quiet",
+            ]),
+            "extract-one encrypted tar",
+        );
+        for out in [all, one] {
+            assert_eq!(
+                fs::read(out.join("vault/note.txt")).unwrap(),
+                b"top-secret-cli-payload"
+            );
+        }
+    }
+}
+
+#[test]
+fn encrypted_tar_requires_the_age_name() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("note.txt");
+    fs::write(&src, b"data").unwrap();
+    let src_s = src.to_str().unwrap();
+
+    for (name, password, hint) in [
+        ("plain.tar.gz", Some("secret"), "plain.tar.gz.age"),
+        ("short.tgz", Some("secret"), "short.tar.gz.age"),
+        ("sealed.tar.zst.age", None, "sealed.tar.zst`"),
+    ] {
+        let archive = dir.path().join(name);
+        let mut args = vec!["pack", archive.to_str().unwrap(), src_s];
+        if let Some(password) = password {
+            args.extend(["-p", password]);
+        }
+        let out = anvilzip(&args);
+        assert!(!out.status.success(), "{name}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(hint), "{name}: {err}");
+        assert!(!archive.exists(), "{name}");
+    }
+}
