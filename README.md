@@ -2,6 +2,10 @@
 
 AnvilZip is an open-source, security-first archive manager written in Rust for Windows and Linux, supporting standards-compatible `.zip`, `.7z`, seekable `.tar.zst`, `.tar`, `.tar.gz`/`.tar.xz`/`.tar.bz2`, single-file `.gz`/`.bz2`/`.xz`/`.zst` streams, read-only `.cab` and `.iso`, opt-in read-only `.rar`, and sandboxed content auto-detection for ZIP-based packages, SFX executables, and PE images.
 
+## Status
+
+AnvilZip is an early pre-release (alpha): expect bugs and changes between versions. The binaries are not signed, so Windows shows a SmartScreen warning when you run them. Compare each download with `SHA256SUMS.txt` from the release page.
+
 ## Architecture Principles
 
 - **Memory-safe core:** All parsing, validation, entropy, format, CLI, and GUI crates enforce `#![forbid(unsafe_code)]`, typed `Result<T, AnvilZipError>` returns, and zero panics in library code. `unsafe` is restricted strictly to OS sandboxing FFI calls inside `anvilzip-sandbox`.
