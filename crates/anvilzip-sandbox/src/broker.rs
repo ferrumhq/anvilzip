@@ -17,7 +17,7 @@ use crate::ipc::{
 };
 use crate::platform::{query_volume_space, spawn_sandboxed_worker};
 
-mod staging;
+pub(crate) mod staging;
 mod staging_names;
 mod stream;
 use self::staging::StagingDir;
@@ -456,7 +456,7 @@ impl Broker {
 
         // Worker has already exited and its temporary ACL grant has been revoked;
         // commit validated staging entries (applying trusted broker-side MoTW) into the target.
-        match commit_target {
+        let left = match commit_target {
             StagingCommitTarget::NewDir {
                 canonical_parent,
                 leaf,
@@ -466,15 +466,17 @@ impl Broker {
                 policy.conflict_policy,
                 source_motw.as_ref(),
             )?,
-            StagingCommitTarget::ExistingDir(canonical_dest) => {
-                staging.commit_to(
-                    &canonical_dest,
-                    policy.conflict_policy,
-                    source_motw.as_ref(),
-                )?;
-            }
-        }
-        Ok(report)
+            StagingCommitTarget::ExistingDir(canonical_dest) => staging.commit_to(
+                &canonical_dest,
+                policy.conflict_policy,
+                source_motw.as_ref(),
+            )?,
+        };
+        Ok(ExtractReport {
+            files_extracted: report.files_extracted.saturating_sub(left.files),
+            bytes_written: report.bytes_written.saturating_sub(left.bytes),
+            ..report
+        })
     }
 
     /// Spawns a locked-down worker with no allowed filesystem paths and no network access

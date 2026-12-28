@@ -36,14 +36,14 @@ const IID_IUNKNOWN: GUID = GUID::from_u128(0x0000_0000_0000_0000_C000_0000_0000_
 const IID_IDROPSOURCE: GUID = GUID::from_u128(0x0000_0121_0000_0000_C000_0000_0000_0046);
 
 #[repr(C)]
-struct UnknownVtbl {
+pub(crate) struct UnknownVtbl {
     query_interface:
         unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
     add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
     release: unsafe extern "system" fn(*mut c_void) -> u32,
 }
 
-fn check_hr(hr: HRESULT, what: &str) -> Result<()> {
+pub(crate) fn check_hr(hr: HRESULT, what: &str) -> Result<()> {
     if hr >= 0 {
         return Ok(());
     }
@@ -53,27 +53,27 @@ fn check_hr(hr: HRESULT, what: &str) -> Result<()> {
 }
 
 /// One owned reference to a COM object provided by the system.
-struct ComPtr(NonNull<c_void>);
+pub(crate) struct ComPtr(NonNull<c_void>);
 
 impl ComPtr {
     /// # Safety
     ///
     /// When `hr` is a success code, `raw` must be an owned COM interface pointer or null.
-    unsafe fn from_created(hr: HRESULT, raw: *mut c_void, what: &str) -> Result<Self> {
+    pub(crate) unsafe fn from_created(hr: HRESULT, raw: *mut c_void, what: &str) -> Result<Self> {
         check_hr(hr, what)?;
         NonNull::new(raw).map(Self).ok_or_else(|| {
             AnvilZipError::Io(io::Error::other(format!("{what} returned no interface")))
         })
     }
 
-    fn as_ptr(&self) -> *mut c_void {
+    pub(crate) fn as_ptr(&self) -> *mut c_void {
         self.0.as_ptr()
     }
 
     /// # Safety
     ///
     /// `T` must describe a prefix of the object's vtable.
-    unsafe fn vtbl<T>(&self) -> &T {
+    pub(crate) unsafe fn vtbl<T>(&self) -> &T {
         // SAFETY: A COM object starts with a pointer to its vtable, which outlives the object.
         unsafe { &**self.0.as_ptr().cast::<*const T>() }
     }

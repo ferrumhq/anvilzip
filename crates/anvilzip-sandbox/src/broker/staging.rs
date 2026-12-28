@@ -9,6 +9,7 @@ use anvilzip_types::{AnvilZipError, Result};
 
 use crate::broker::staging_names::ensure_staged_name_safe;
 use crate::qos::{DirEntryKind, visit_dir_entries};
+use crate::shell_replace::{LeftBehind, ShellMover, merge_with_prompt, move_with_shell_prompt};
 
 #[path = "staging_fs.rs"]
 mod staging_fs;
@@ -17,8 +18,9 @@ mod staging_fs;
 use staging_fs::apply_broker_motw_preserving_mtime;
 use staging_fs::{
     cleanup_staging_dir, ensure_not_symlink_or_reparse, ensure_single_normal_component,
-    reject_symlink_or_reparse, remove_staged_file, verify_clean_staging_tree,
+    remove_staged_file,
 };
+pub(crate) use staging_fs::{reject_symlink_or_reparse, verify_clean_staging_tree};
 
 static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -75,7 +77,7 @@ impl StagingDir {
         target_name: &OsStr,
         conflict_policy: ConflictPolicy,
         source_motw: Option<&MotwTag>,
-    ) -> Result<()> {
+    ) -> Result<LeftBehind> {
         let src_meta = ensure_not_symlink_or_reparse(&self.path, canonical_parent)?;
         if !src_meta.is_dir() {
             return Err(AnvilZipError::RootEscape {
@@ -90,7 +92,7 @@ impl StagingDir {
         match rename_dir_noreplace(&self.path, &dest_dir) {
             Ok(()) => {
                 self.cleaned = true;
-                Ok(())
+                Ok(LeftBehind::default())
             }
             Err(rename_err)
                 if matches!(
@@ -121,15 +123,31 @@ impl StagingDir {
     /// # Errors
     ///
     /// Returns [`AnvilZipError::FileAlreadyExists`] when `conflict_policy` is
-    /// [`ConflictPolicy::Fail`] and a destination path already exists,
-    /// [`AnvilZipError::RootEscape`] if any source or existing destination path is
-    /// a symlink/reparse point, or [`AnvilZipError::Io`] on filesystem errors.
+    /// [`ConflictPolicy::Fail`] (or [`ConflictPolicy::Ask`] with no way to ask) and a
+    /// destination path already exists, [`AnvilZipError::RootEscape`] if any source or
+    /// existing destination path is a symlink/reparse point, or [`AnvilZipError::Io`] on
+    /// filesystem errors and user cancellation.
     pub(super) fn commit_to(
+        self,
+        canonical_dest: &Path,
+        conflict_policy: ConflictPolicy,
+        source_motw: Option<&MotwTag>,
+    ) -> Result<LeftBehind> {
+        self.commit_to_with(
+            canonical_dest,
+            conflict_policy,
+            source_motw,
+            &move_with_shell_prompt,
+        )
+    }
+
+    fn commit_to_with(
         mut self,
         canonical_dest: &Path,
         conflict_policy: ConflictPolicy,
         source_motw: Option<&MotwTag>,
-    ) -> Result<()> {
+        mover: ShellMover<'_>,
+    ) -> Result<LeftBehind> {
         let src_meta = ensure_not_symlink_or_reparse(&self.path, canonical_dest)?;
         if !src_meta.is_dir() {
             return Err(AnvilZipError::RootEscape {
@@ -149,7 +167,21 @@ impl StagingDir {
         verify_clean_staging_tree(&self.path, canonical_dest, None)?;
 
         if matches!(conflict_policy, ConflictPolicy::Fail | ConflictPolicy::Ask) {
-            prescan_conflicts(&self.path, canonical_dest, &self.path, canonical_dest)?;
+            match prescan_conflicts(&self.path, canonical_dest, &self.path, canonical_dest) {
+                Err(conflict @ AnvilZipError::FileAlreadyExists { .. })
+                    if conflict_policy == ConflictPolicy::Ask =>
+                {
+                    // Dropping `self` removes whatever stays in staging.
+                    return merge_with_prompt(
+                        &self.path,
+                        canonical_dest,
+                        source_motw,
+                        conflict,
+                        mover,
+                    );
+                }
+                scanned => scanned?,
+            }
         }
 
         move_dir_contents(
@@ -164,11 +196,11 @@ impl StagingDir {
         match fs::remove_dir(&self.path) {
             Ok(()) => {
                 self.cleaned = true;
-                Ok(())
+                Ok(LeftBehind::default())
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 self.cleaned = true;
-                Ok(())
+                Ok(LeftBehind::default())
             }
             Err(err) => Err(AnvilZipError::Io(err)),
         }
@@ -510,6 +542,7 @@ mod fast_commit_tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::shell_replace::ShellMoveOutcome;
 
     #[test]
     fn commit_as_new_dir_renames_cleanly_and_falls_back_on_race() {
@@ -572,5 +605,39 @@ mod fast_commit_tests {
         assert!(matches!(err, AnvilZipError::FileAlreadyExists { .. }));
         assert!(!staging_conflict_path.exists());
         assert_eq!(fs::read(&raced_file).unwrap(), b"regular");
+    }
+
+    fn staged(dest: &Path) -> StagingDir {
+        let staging = StagingDir::create_in(dest).unwrap();
+        fs::write(staging.path().join("a.txt"), b"incoming").unwrap();
+        staging
+    }
+
+    #[test]
+    fn ask_without_collisions_never_prompts() {
+        let dir = TempDir::new().unwrap();
+        let dest = fs::canonicalize(dir.path()).unwrap();
+        let no_prompt = |_: &[PathBuf], _: &Path| panic!("nothing to ask about");
+        let left = staged(&dest)
+            .commit_to_with(&dest, ConflictPolicy::Ask, None, &no_prompt)
+            .unwrap();
+        assert_eq!(left, LeftBehind::default());
+        assert_eq!(fs::read(dest.join("a.txt")).unwrap(), b"incoming");
+    }
+
+    #[test]
+    fn ask_prompts_on_collision_and_removes_skipped_files() {
+        let dir = TempDir::new().unwrap();
+        let dest = fs::canonicalize(dir.path()).unwrap();
+        fs::write(dest.join("a.txt"), b"existing").unwrap();
+        let staging = staged(&dest);
+        let staging_path = staging.path().to_path_buf();
+        let skip_all = |_: &[PathBuf], _: &Path| Ok(ShellMoveOutcome::Completed);
+        let left = staging
+            .commit_to_with(&dest, ConflictPolicy::Ask, None, &skip_all)
+            .unwrap();
+        assert_eq!(left, LeftBehind { files: 1, bytes: 8 });
+        assert_eq!(fs::read(dest.join("a.txt")).unwrap(), b"existing");
+        assert!(!staging_path.exists());
     }
 }
