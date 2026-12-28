@@ -21,10 +21,9 @@ pub mod text_model;
 pub use classify::ExternalCategory;
 pub use classify::{
     HEX_DUMP_HEADER, MAX_HEX_DUMP_BYTES, MAX_INLINE_TEXT_BYTES, PROBE_BYTES, PreviewKind,
-    classify_preview_kind, compute_sha256_bytes, compute_sha256_reader, decode_utf8_prefix,
-    format_hex_dump_lines,
+    classify_preview_kind, decode_utf8_prefix, format_hex_dump_lines,
 };
-pub use external::{HashPoll, PendingHash, VIEWER_WATCH_FLAG, run_viewer_watch_stdio};
+pub use external::{VIEWER_WATCH_FLAG, run_viewer_watch_stdio};
 use external::{launch_external_and_watch, shred_on_error};
 
 #[derive(Clone)]
@@ -95,7 +94,6 @@ pub struct TextPreview {
 
 pub struct BinaryPreview {
     pub format_label: &'static str,
-    pub sha256_hex: String,
     pub hex_bytes: Vec<u8>,
     pub hex_truncated: bool,
 }
@@ -263,6 +261,9 @@ pub(crate) fn load_preview_from_path(
     let total_bytes = fs::metadata(path)?.len();
     let probe = read_up_to(path, PROBE_BYTES)?;
     let kind = classify_preview_kind(&spec.display_name, total_bytes, &probe);
+    if cancel.is_some_and(CancelHandle::is_cancelled) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "operation cancelled").into());
+    }
 
     let payload = match kind {
         PreviewKind::Text => {
@@ -275,11 +276,11 @@ pub(crate) fn load_preview_from_path(
                     line_count,
                 })
             } else {
-                build_binary_preview(path, &probe, total_bytes, "Unknown binary format", cancel)?
+                build_binary_preview(&probe, total_bytes, "Unknown binary format")
             }
         }
         PreviewKind::Binary { format_label } => {
-            build_binary_preview(path, &probe, total_bytes, format_label, cancel)?
+            build_binary_preview(&probe, total_bytes, format_label)
         }
         PreviewKind::ExternalCard {
             category: _,
@@ -297,27 +298,16 @@ pub(crate) fn load_preview_from_path(
 }
 
 fn build_binary_preview(
-    path: &Path,
     probe: &[u8],
     total_bytes: u64,
     format_label: &'static str,
-    cancel: Option<&CancelHandle>,
-) -> Result<PreviewPayload> {
-    let sha256_hex = if total_bytes <= probe.len() as u64 {
-        compute_sha256_bytes(probe)
-    } else {
-        let mut file = fs::File::open(path)?;
-        compute_sha256_reader(&mut file, cancel)?
-    };
+) -> PreviewPayload {
     let hex_len = probe.len().min(MAX_HEX_DUMP_BYTES);
-    let hex_bytes = probe[..hex_len].to_vec();
-    let hex_truncated = total_bytes > hex_len as u64;
-    Ok(PreviewPayload::Binary(BinaryPreview {
+    PreviewPayload::Binary(BinaryPreview {
         format_label,
-        sha256_hex,
-        hex_bytes,
-        hex_truncated,
-    }))
+        hex_bytes: probe[..hex_len].to_vec(),
+        hex_truncated: total_bytes > hex_len as u64,
+    })
 }
 
 fn read_up_to(path: &Path, limit: usize) -> io::Result<Vec<u8>> {

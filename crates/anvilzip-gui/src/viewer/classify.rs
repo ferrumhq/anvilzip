@@ -1,9 +1,3 @@
-use std::io::{self, Read};
-
-use anvilzip_sandbox::CancelHandle;
-use anvilzip_types::{AnvilZipError, Result};
-use sha2::{Digest, Sha256};
-
 use super::magic::detect_magic_format;
 
 pub const MAX_INLINE_TEXT_BYTES: usize = 2 * 1024 * 1024;
@@ -206,51 +200,7 @@ pub fn decode_utf8_prefix(bytes: &[u8], total_bytes: u64) -> Option<(String, boo
     }
 }
 
-#[must_use]
-pub fn compute_sha256_bytes(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    encode_hex_lower(&hasher.finalize())
-}
-
-/// Computes the SHA-256 digest of `reader` in streaming 64 KiB chunks.
-///
-/// # Errors
-///
-/// Returns an `Interrupted` I/O error if `cancel` is triggered or any underlying read error.
-pub fn compute_sha256_reader<R: Read>(
-    reader: &mut R,
-    cancel: Option<&CancelHandle>,
-) -> Result<String> {
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        if cancel.is_some_and(CancelHandle::is_cancelled) {
-            return Err(AnvilZipError::Io(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "operation cancelled",
-            )));
-        }
-        let read = reader.read(&mut buf)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buf[..read]);
-    }
-    Ok(encode_hex_lower(&hasher.finalize()))
-}
-
-const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
-
-fn encode_hex_lower(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        out.push(char::from(HEX_LOWER[usize::from(byte >> 4)]));
-        out.push(char::from(HEX_LOWER[usize::from(byte & 0x0F)]));
-    }
-    out
-}
 
 fn push_hex_u32(out: &mut String, value: usize) {
     for shift in (0..8).rev() {
