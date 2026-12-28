@@ -1,13 +1,16 @@
+use std::cell::Cell;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use anvilzip_guard::ExtractionPolicy;
 use anvilzip_sandbox::{
     Broker, DragOutEffects, DragOutOutcome, DragRequest, DragZone, DragZoneAction, SandboxConfig,
     SecureTempDir, start_os_file_drag,
 };
-use anvilzip_types::{AnvilZipError, Result, SafeRelativePath};
+use anvilzip_types::{AnvilZipError, ArchiveFormat, Result, SafeRelativePath};
 use egui::{Color32, Context, Rect};
 use tracing::warn;
+use zeroize::Zeroizing;
 
 use super::{AnvilZipApp, Location};
 use crate::file_ops;
@@ -258,12 +261,6 @@ impl AnvilZipApp {
             return;
         }
 
-        let archive_path = oa.archive_path.clone();
-        let format = oa.format;
-        let password = oa.password.clone();
-        let policy = self.extraction_policy_from_settings();
-        let allow_degraded_sandbox = self.settings.allow_degraded_sandbox;
-
         let planned = SecureTempDir::new().and_then(|staging_dir| {
             let paths = roots
                 .iter()
@@ -279,27 +276,21 @@ impl AnvilZipApp {
             }
         };
 
-        let staging_path = staging_dir.path().to_path_buf();
-        let expected = paths.clone();
+        let extraction = DragExtraction {
+            archive_path: oa.archive_path.clone(),
+            format: oa.format,
+            entries,
+            password: oa.password.clone(),
+            policy: self.extraction_policy_from_settings(),
+            allow_degraded_sandbox: self.settings.allow_degraded_sandbox,
+            staging_path: staging_dir.path().to_path_buf(),
+            expected: paths.clone(),
+        };
+        let extracted = Cell::new(false);
+        let was_extracted = &extracted;
         let materialize = move || {
-            let broker = Broker::new(SandboxConfig {
-                allow_degraded_sandbox,
-                ..SandboxConfig::default()
-            });
-            broker.extract_many(
-                &archive_path,
-                format,
-                &entries,
-                &staging_path,
-                &policy,
-                password,
-            )?;
-            if let Some(missing) = expected.iter().find(|path| !path.exists()) {
-                return Err(AnvilZipError::Io(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("{} was not extracted", file_name_string(missing)),
-                )));
-            }
+            extraction.run()?;
+            was_extracted.set(true);
             Ok(())
         };
 
@@ -311,11 +302,12 @@ impl AnvilZipApp {
             highlight_rgb: [0; 3],
             materialize: Some(Box::new(materialize)),
         });
-        // Zeroizing large files takes long enough to freeze the UI. If the spawn fails,
-        // the dropped closure wipes the directory on this thread instead.
-        let wipe = std::thread::Builder::new().name("anvilzip-drag-wipe".to_owned());
-        if let Err(err) = wipe.spawn(move || staging_dir.wipe_with_retries()) {
-            warn!(error = %err, "failed to spawn drag-out wipe thread");
+        // Kept for every outcome: `Cancelled` also covers a receiver that took the path but
+        // answered `DROPEFFECT_NONE`.
+        if let Some(unused) =
+            keep_if_extracted(staging_dir, extracted.get(), &mut self.drag_staging)
+        {
+            wipe_in_background(unused);
         }
 
         match outcome {
@@ -332,5 +324,96 @@ impl AnvilZipApp {
                 self.banner_error = Some(format!("Drag-out extraction failed: {err}"));
             }
         }
+    }
+}
+
+/// Everything needed to unpack the dragged entries once a drop is accepted.
+struct DragExtraction {
+    archive_path: PathBuf,
+    format: ArchiveFormat,
+    entries: Vec<SafeRelativePath>,
+    password: Option<Zeroizing<String>>,
+    policy: ExtractionPolicy,
+    allow_degraded_sandbox: bool,
+    staging_path: PathBuf,
+    /// Paths already promised to the drop target.
+    expected: Vec<PathBuf>,
+}
+
+impl DragExtraction {
+    fn run(self) -> Result<()> {
+        let broker = Broker::new(SandboxConfig {
+            allow_degraded_sandbox: self.allow_degraded_sandbox,
+            ..SandboxConfig::default()
+        });
+        broker.extract_many(
+            &self.archive_path,
+            self.format,
+            &self.entries,
+            &self.staging_path,
+            &self.policy,
+            self.password,
+        )?;
+        if let Some(missing) = self.expected.iter().find(|path| !path.exists()) {
+            return Err(AnvilZipError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{} was not extracted", file_name_string(missing)),
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Returns the directory back when nothing was extracted into it and it can be wiped now.
+fn keep_if_extracted(
+    staging_dir: SecureTempDir,
+    extracted: bool,
+    kept: &mut Vec<SecureTempDir>,
+) -> Option<SecureTempDir> {
+    if !extracted {
+        return Some(staging_dir);
+    }
+    kept.push(staging_dir);
+    None
+}
+
+fn wipe_in_background(staging_dir: SecureTempDir) {
+    // Zeroizing large files takes long enough to freeze the UI. If the spawn fails,
+    // the dropped closure wipes the directory on this thread instead.
+    let wipe = std::thread::Builder::new().name("anvilzip-drag-wipe".to_owned());
+    if let Err(err) = wipe.spawn(move || staging_dir.wipe_with_retries()) {
+        warn!(error = %err, "failed to spawn drag-out wipe thread");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracted_staging_lives_until_the_list_is_cleared() {
+        let staging = SecureTempDir::new().expect("staging dir");
+        let file = staging.path().join("report.txt");
+        std::fs::write(&file, b"payload").expect("write staged file");
+        let mut kept = Vec::new();
+
+        assert!(keep_if_extracted(staging, true, &mut kept).is_none());
+        assert_eq!(std::fs::read(&file).expect("staged file"), b"payload");
+
+        kept.clear();
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn untouched_staging_is_handed_back_for_wiping() {
+        let staging = SecureTempDir::new().expect("staging dir");
+        let path = staging.path().to_path_buf();
+        let mut kept = Vec::new();
+
+        let unused = keep_if_extracted(staging, false, &mut kept).expect("directory to wipe");
+        assert!(kept.is_empty());
+
+        unused.wipe_with_retries();
+        assert!(!path.exists());
     }
 }
