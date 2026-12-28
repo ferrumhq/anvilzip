@@ -2,14 +2,11 @@ use std::path::{Path, PathBuf};
 
 use anvilzip_guard::{ConflictPolicy, ExtractionPolicy};
 use anvilzip_types::{ArchiveFormat, SafeRelativePath};
-use egui::{
-    Button, CollapsingHeader, Context, CornerRadius, Id, Key, Modal, RichText, Stroke, TextEdit, Ui,
-};
+use egui::{Button, CollapsingHeader, Context, CornerRadius, Key, RichText, Stroke, TextEdit, Ui};
 use tracing::warn;
 use zeroize::Zeroizing;
 
-use super::layout::{DialogLayout, modal_max_height};
-use super::misc::{modal_footer_right, modal_frame};
+use super::layout::{DialogLayout, FooterNote, dialog_title, show_modal};
 use crate::fs_model::{archive_stem, display_clean_path};
 use crate::icons::Icon;
 use crate::jobs::ExtractJobSpec;
@@ -213,17 +210,11 @@ pub fn show_extract_dialog(
     state: &mut ExtractDialogState,
 ) -> Option<ExtractDialogAction> {
     let mut action = None;
-    let modal = Modal::new(Id::unique("extract_dialog"))
-        .backdrop_color(theme.scrim)
-        .frame(modal_frame(theme));
-
-    let resp = modal.show(ctx, |ui| {
-        ui.set_width(500.0);
-        let mut layout = DialogLayout::begin(ui, modal_max_height(ui.ctx()));
-        action = show_extract_content(ui, theme, state, &mut layout);
+    let close = show_modal(ctx, theme, "extract_dialog", 500.0, |ui, layout| {
+        action = show_extract_content(ui, theme, state, layout);
     });
 
-    if resp.should_close() && action.is_none() {
+    if close && action.is_none() {
         action = Some(ExtractDialogAction::Cancel);
     }
     action
@@ -236,11 +227,14 @@ pub fn show_extract_content(
     layout: &mut DialogLayout,
 ) -> Option<ExtractDialogAction> {
     let mut action = None;
-    ui.horizontal(|ui| {
-        ui.add(Icon::Extract.image(20.0, theme.accent));
-        ui.label(RichText::new("Extract").size(18.0).strong());
-    });
-    ui.add_space(4.0);
+    dialog_title(
+        ui,
+        |ui| {
+            ui.add(Icon::Extract.image(20.0, theme.accent));
+        },
+        "Extract",
+        |_| {},
+    );
 
     let name = state.archive_path.file_name().map_or_else(
         || state.archive_path.display().to_string(),
@@ -296,22 +290,24 @@ pub fn show_extract_content(
         submitted
     });
 
-    layout.footer(ui, |ui| {
-        if let Some(err) = &state.error {
-            ui.label(RichText::new(err).color(theme.danger));
-            ui.add_space(8.0);
+    let can_extract = state.base_destination_path().is_some();
+    let error = state.error.clone();
+    let note = match &error {
+        _ if !can_extract => FooterNote::Reason("Choose a destination folder."),
+        Some(err) => FooterNote::Error(err),
+        None => FooterNote::None,
+    };
+    layout.buttons(ui, theme, note, |ui| {
+        if secondary_button(ui, theme, "Cancel", None).clicked() {
+            action = Some(ExtractDialogAction::Cancel);
         }
-        modal_footer_right(ui, |ui| {
-            if secondary_button(ui, theme, "Cancel", None).clicked() {
-                action = Some(ExtractDialogAction::Cancel);
+        let extract = primary_button(ui, theme, "Extract", can_extract);
+        if (extract.clicked() || submitted_enter) && can_extract {
+            match state.to_job_spec() {
+                Ok(spec) => action = Some(ExtractDialogAction::Start(Box::new(spec))),
+                Err(msg) => state.error = Some(msg),
             }
-            if primary_button(ui, theme, "Extract", true).clicked() || submitted_enter {
-                match state.to_job_spec() {
-                    Ok(spec) => action = Some(ExtractDialogAction::Start(Box::new(spec))),
-                    Err(msg) => state.error = Some(msg),
-                }
-            }
-        });
+        }
     });
     action
 }

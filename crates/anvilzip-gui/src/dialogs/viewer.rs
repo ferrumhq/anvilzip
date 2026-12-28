@@ -2,12 +2,9 @@ use std::path::{Path, PathBuf};
 
 use anvilzip_guard::is_dangerous_extension;
 use anvilzip_types::SafeRelativePath;
-use egui::{
-    Align, Button, Context, CornerRadius, Frame, Id, Layout, Margin, Modal, RichText, Stroke,
-};
+use egui::{Context, CornerRadius, Frame, Margin, RichText, Stroke};
 
-use super::layout::{DialogLayout, modal_max_height};
-use super::misc::{modal_footer_right, modal_frame};
+use super::layout::{FooterNote, dialog_title, modal_footer_right, show_modal};
 use super::viewer_panels::{
     BinaryUiState, ImageUiState, show_binary_panel, show_external_card_panel, show_image_panel,
 };
@@ -16,6 +13,7 @@ use crate::fs_model::format_size;
 use crate::icons::Icon;
 use crate::system_icons::{IconKey, SystemIconCache};
 use crate::theme::Theme;
+use crate::ui::controls::{danger_outline_button, primary_button, secondary_button};
 use crate::viewer::{PreviewData, PreviewPayload, ViewJobSpec, ViewSource};
 
 enum ViewerUiState {
@@ -99,57 +97,59 @@ pub fn show_viewer(
         (ctx.content_rect().width() - 96.0).clamp(640.0, 920.0)
     };
 
-    let modal = Modal::new(Id::unique("builtin_file_viewer"))
-        .backdrop_color(theme.scrim)
-        .frame(modal_frame(theme));
+    let close = show_modal(
+        ctx,
+        theme,
+        "builtin_file_viewer",
+        modal_width,
+        |ui, layout| {
+            let icon_key =
+                IconKey::for_view_source(&state.data.spec.display_name, &state.data.spec.source);
+            show_viewer_header(ui, theme, &state.data, icons, &icon_key);
+            ui.add_space(10.0);
 
-    let resp = modal.show(ctx, |ui| {
-        ui.set_width(modal_width);
-        let mut layout = DialogLayout::begin(ui, modal_max_height(ui.ctx()));
-        let icon_key =
-            IconKey::for_view_source(&state.data.spec.display_name, &state.data.spec.source);
-        show_viewer_header(ui, theme, &state.data, icons, &icon_key);
-        ui.add_space(10.0);
+            layout.body(ui, |ui| match (&state.data.payload, &mut state.ui_state) {
+                (PreviewPayload::Text(text), ViewerUiState::Text(text_ui)) => {
+                    show_text_panel(ui, ctx, theme, text, state.data.total_bytes, text_ui);
+                }
+                (PreviewPayload::Binary(bin), ViewerUiState::Binary(bin_ui)) => {
+                    show_binary_panel(
+                        ui,
+                        theme,
+                        bin,
+                        state.data.total_bytes,
+                        &state.data.motw,
+                        bin_ui,
+                    );
+                }
+                (PreviewPayload::Image(image), ViewerUiState::Image(image_ui)) => {
+                    show_image_panel(ui, theme, image, &state.data.motw, image_ui);
+                }
+                (PreviewPayload::ExternalCard(card), ViewerUiState::ExternalCard) => {
+                    show_external_card_panel(
+                        ui,
+                        theme,
+                        card,
+                        state.data.total_bytes,
+                        &state.data.motw,
+                        icons,
+                        &icon_key,
+                    );
+                }
+                _ => {}
+            });
 
-        layout.body(ui, |ui| match (&state.data.payload, &mut state.ui_state) {
-            (PreviewPayload::Text(text), ViewerUiState::Text(text_ui)) => {
-                show_text_panel(ui, ctx, theme, text, state.data.total_bytes, text_ui);
-            }
-            (PreviewPayload::Binary(bin), ViewerUiState::Binary(bin_ui)) => {
-                show_binary_panel(
-                    ui,
-                    theme,
-                    bin,
-                    state.data.total_bytes,
-                    &state.data.motw,
-                    bin_ui,
-                );
-            }
-            (PreviewPayload::Image(image), ViewerUiState::Image(image_ui)) => {
-                show_image_panel(ui, theme, image, &state.data.motw, image_ui);
-            }
-            (PreviewPayload::ExternalCard(card), ViewerUiState::ExternalCard) => {
-                show_external_card_panel(
-                    ui,
-                    theme,
-                    card,
-                    state.data.total_bytes,
-                    &state.data.motw,
-                    icons,
-                    &icon_key,
-                );
-            }
-            _ => {}
-        });
-
-        layout.footer(ui, |ui| {
             if state.confirm_dangerous_open {
-                show_dangerous_open_confirm(ui, theme, state, &mut action);
+                layout.footer(ui, |ui| {
+                    show_dangerous_open_confirm(ui, theme, state, &mut action);
+                });
             } else {
-                show_viewer_footer(ui, theme, state, &mut action, &mut open_requested);
+                layout.buttons(ui, theme, FooterNote::None, |ui| {
+                    show_viewer_footer(ui, theme, state, &mut action, &mut open_requested);
+                });
             }
-        });
-    });
+        },
+    );
 
     if open_requested {
         if state.requires_external_confirmation() {
@@ -161,7 +161,7 @@ pub fn show_viewer(
         }
     }
 
-    if resp.should_close() && action.is_none() {
+    if close && action.is_none() {
         if state.confirm_dangerous_open {
             state.confirm_dangerous_open = false;
         } else if let ViewerUiState::Text(text_ui) = &mut state.ui_state
@@ -183,35 +183,23 @@ fn show_viewer_footer(
     action: &mut Option<ViewerAction>,
     open_requested: &mut bool,
 ) {
-    let is_external_card = matches!(state.data.payload, PreviewPayload::ExternalCard(_));
-    modal_footer_right(ui, |ui| {
-        if ui.button("Close").clicked() {
-            *action = Some(ViewerAction::Close);
-        }
-        let open_ext = if is_external_card {
-            Button::new(RichText::new("Open in external app").color(theme.on_accent))
-                .fill(theme.accent)
-                .stroke(Stroke::NONE)
-                .corner_radius(CornerRadius::same(4))
-        } else {
-            Button::new(RichText::new("Open in external app").color(theme.text))
-                .fill(theme.control)
-                .stroke(Stroke::new(1.0, theme.line))
-                .corner_radius(CornerRadius::same(4))
-        };
-        if ui.add(open_ext).clicked() {
-            *open_requested = true;
-        }
-        if let Some(path) = local_executable(&state.data) {
-            let browse = Button::new(RichText::new("Open as archive").color(theme.text))
-                .fill(theme.control)
-                .stroke(Stroke::new(1.0, theme.line))
-                .corner_radius(CornerRadius::same(4));
-            if ui.add(browse).clicked() {
-                *action = Some(ViewerAction::OpenAsArchive(path.to_path_buf()));
-            }
-        }
-    });
+    if secondary_button(ui, theme, "Close", None).clicked() {
+        *action = Some(ViewerAction::Close);
+    }
+    let label = "Open in external app";
+    let open = if matches!(state.data.payload, PreviewPayload::ExternalCard(_)) {
+        primary_button(ui, theme, label, true)
+    } else {
+        secondary_button(ui, theme, label, None)
+    };
+    if open.clicked() {
+        *open_requested = true;
+    }
+    if let Some(path) = local_executable(&state.data)
+        && secondary_button(ui, theme, "Open as archive", None).clicked()
+    {
+        *action = Some(ViewerAction::OpenAsArchive(path.to_path_buf()));
+    }
 }
 
 fn show_dangerous_open_confirm(
@@ -243,14 +231,10 @@ fn show_dangerous_open_confirm(
             });
             ui.add_space(8.0);
             modal_footer_right(ui, |ui| {
-                if ui.button("Cancel").clicked() {
+                if secondary_button(ui, theme, "Cancel", None).clicked() {
                     state.confirm_dangerous_open = false;
                 }
-                let confirm_btn = Button::new(RichText::new("Open anyway").color(theme.danger))
-                    .fill(theme.control)
-                    .stroke(Stroke::new(1.0, theme.danger))
-                    .corner_radius(CornerRadius::same(4));
-                if ui.add(confirm_btn).clicked() {
+                if danger_outline_button(ui, theme, "Open anyway").clicked() {
                     *action = Some(ViewerAction::OpenExternal(Box::new(
                         state.data.spec.with_force_external(),
                     )));
@@ -266,30 +250,22 @@ fn show_viewer_header(
     icons: &mut SystemIconCache,
     icon_key: &IconKey,
 ) {
-    ui.horizontal(|ui| {
-        icons.paint_icon(ui, icon_key, 20.0);
-        // The badge claims its width first; the name gets what is left and is elided with a tooltip.
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let source_badge = if data.spec.source.is_from_archive() {
-                "Archive  •  Read-only preview"
-            } else {
-                "Read-only preview"
-            };
-            ui.label(
-                RichText::new(format!(
-                    "{}  •  {source_badge}",
-                    format_size(data.total_bytes)
-                ))
-                .size(12.0)
-                .color(theme.text_2),
-            );
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                let name = RichText::new(&data.spec.display_name).size(18.0).strong();
-                ui.add(egui::Label::new(name).truncate());
-            });
-        });
-    });
-    ui.add_space(4.0);
+    let source_badge = if data.spec.source.is_from_archive() {
+        "Archive  •  Read-only preview"
+    } else {
+        "Read-only preview"
+    };
+    let badge = format!("{}  •  {source_badge}", format_size(data.total_bytes));
+    dialog_title(
+        ui,
+        |ui| {
+            icons.paint_icon(ui, icon_key, 20.0);
+        },
+        &data.spec.display_name,
+        |ui| {
+            ui.label(RichText::new(badge).size(12.0).color(theme.text_2));
+        },
+    );
     ui.add(
         egui::Label::new(
             RichText::new(data.spec.source.display_location())

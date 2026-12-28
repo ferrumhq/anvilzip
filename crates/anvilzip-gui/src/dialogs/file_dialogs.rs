@@ -2,14 +2,14 @@ use std::path::PathBuf;
 
 use anvilzip_types::ArchiveFormat;
 use egui::text::{CCursor, CCursorRange};
-use egui::{Button, Context, CornerRadius, Id, Key, Modal, RichText, Stroke, TextEdit};
+use egui::{Context, Key, RichText, TextEdit};
 
-use super::layout::{DialogLayout, modal_max_height};
-use super::misc::{modal_footer_right, modal_frame};
+use super::layout::{FooterNote, dialog_title, show_modal};
 use crate::fs_model::display_clean_path;
 use crate::icons::Icon;
 use crate::mutate::ArchiveDeleteTarget;
 use crate::theme::Theme;
+use crate::ui::controls::{danger_button, primary_button, secondary_button, text_field};
 
 #[derive(Debug, Clone)]
 pub enum NewFolderTarget {
@@ -77,15 +77,15 @@ pub fn show_new_folder_dialog(
     state: &mut NewFolderDialogState,
 ) -> Option<NewFolderAction> {
     let mut action = None;
-    let modal = Modal::new(Id::unique("new_folder_dialog"))
-        .backdrop_color(theme.scrim)
-        .frame(modal_frame(theme));
-
-    let resp = modal.show(ctx, |ui| {
-        ui.set_width(400.0);
-        let mut layout = DialogLayout::begin(ui, modal_max_height(ui.ctx()));
-        ui.label(RichText::new("New folder").size(18.0).strong());
-        ui.add_space(4.0);
+    let close = show_modal(ctx, theme, "new_folder_dialog", 400.0, |ui, layout| {
+        dialog_title(
+            ui,
+            |ui| {
+                ui.add(Icon::NewFolder.image(20.0, theme.accent));
+            },
+            "New folder",
+            |_| {},
+        );
         ui.label(
             RichText::new(state.location_label())
                 .size(12.0)
@@ -94,10 +94,10 @@ pub fn show_new_folder_dialog(
         ui.add_space(10.0);
 
         let enter = layout.body(ui, |ui| {
-            let mut output = TextEdit::singleline(&mut state.name)
-                .desired_width(380.0)
-                .hint_text("Folder name")
-                .show(ui);
+            let field = TextEdit::singleline(&mut state.name)
+                .desired_width(f32::INFINITY)
+                .hint_text("Folder name");
+            let mut output = text_field(ui, theme, field);
             if !state.focus_requested {
                 output.response.request_focus();
                 let len = state.name.chars().count();
@@ -112,40 +112,31 @@ pub fn show_new_folder_dialog(
             if edit.changed() {
                 state.error = None;
             }
-            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-
-            if let Some(err) = &state.error {
-                ui.add_space(6.0);
-                ui.label(RichText::new(err).color(theme.danger));
-            }
-            enter
+            edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
         });
 
-        layout.footer(ui, |ui| {
-            modal_footer_right(ui, |ui| {
-                if ui.button("Cancel").clicked() {
-                    action = Some(NewFolderAction::Cancel);
-                }
-                let can_create = !state.name.trim().is_empty();
-                let create_btn = Button::new(RichText::new("Create").color(theme.on_accent))
-                    .fill(if can_create {
-                        theme.accent
-                    } else {
-                        theme.control
-                    })
-                    .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(4));
-                if (ui.add_enabled(can_create, create_btn).clicked() || enter) && can_create {
-                    action = Some(NewFolderAction::Create {
-                        target: state.target.clone(),
-                        name: state.name.clone(),
-                    });
-                }
-            });
+        let can_create = !state.name.trim().is_empty();
+        let error = state.error.clone();
+        let note = match &error {
+            _ if !can_create => FooterNote::Reason("Enter a folder name."),
+            Some(err) => FooterNote::Error(err),
+            None => FooterNote::None,
+        };
+        layout.buttons(ui, theme, note, |ui| {
+            if secondary_button(ui, theme, "Cancel", None).clicked() {
+                action = Some(NewFolderAction::Cancel);
+            }
+            let create = primary_button(ui, theme, "Create", can_create).clicked();
+            if (create || enter) && can_create {
+                action = Some(NewFolderAction::Create {
+                    target: state.target.clone(),
+                    name: state.name.clone(),
+                });
+            }
         });
     });
 
-    if resp.should_close() && action.is_none() {
+    if close && action.is_none() {
         action = Some(NewFolderAction::Cancel);
     }
     action
@@ -180,10 +171,6 @@ pub fn show_delete_confirm_dialog(
     state: &DeleteConfirmState,
 ) -> Option<DeleteConfirmAction> {
     let mut action = None;
-    let modal = Modal::new(Id::unique("delete_confirm_dialog"))
-        .backdrop_color(theme.scrim)
-        .frame(modal_frame(theme));
-
     let is_archive = matches!(state.target, DeleteTarget::Archive { .. });
     let is_permanent = matches!(
         state.target,
@@ -194,21 +181,22 @@ pub fn show_delete_confirm_dialog(
             }
     );
 
-    let resp = modal.show(ctx, |ui| {
-        ui.set_width(420.0);
-        let mut layout = DialogLayout::begin(ui, modal_max_height(ui.ctx()));
-        ui.horizontal(|ui| {
-            ui.add(Icon::Warning.image(20.0, theme.danger));
-            let title = if is_archive {
-                "Delete from archive?"
-            } else if is_permanent {
-                "Permanently delete?"
-            } else {
-                "Move to Recycle Bin / Trash?"
-            };
-            ui.label(RichText::new(title).size(18.0).strong());
-        });
-        ui.add_space(10.0);
+    let close = show_modal(ctx, theme, "delete_confirm_dialog", 420.0, |ui, layout| {
+        let title = if is_archive {
+            "Delete from archive?"
+        } else if is_permanent {
+            "Permanently delete?"
+        } else {
+            "Move to Recycle Bin / Trash?"
+        };
+        dialog_title(
+            ui,
+            |ui| {
+                ui.add(Icon::Warning.image(20.0, theme.danger));
+            },
+            title,
+            |_| {},
+        );
 
         layout.body(ui, |ui| {
             let message = if state.names.len() == 1 {
@@ -228,30 +216,26 @@ pub fn show_delete_confirm_dialog(
             }
         });
 
-        layout.footer(ui, |ui| {
-            modal_footer_right(ui, |ui| {
-                if ui.button("Cancel").clicked() {
-                    action = Some(DeleteConfirmAction::Cancel);
-                }
-                let confirm_label = if is_archive {
-                    "Delete from archive"
-                } else if is_permanent {
-                    "Delete permanently"
-                } else {
-                    "Delete"
-                };
-                let del_btn = Button::new(RichText::new(confirm_label).color(theme.on_accent))
-                    .fill(theme.danger)
-                    .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(4));
-                if ui.add(del_btn).clicked() || ui.input(|i| i.key_pressed(Key::Enter)) {
-                    action = Some(DeleteConfirmAction::Confirm);
-                }
-            });
+        layout.buttons(ui, theme, FooterNote::None, |ui| {
+            if secondary_button(ui, theme, "Cancel", None).clicked() {
+                action = Some(DeleteConfirmAction::Cancel);
+            }
+            let confirm_label = if is_archive {
+                "Delete from archive"
+            } else if is_permanent {
+                "Delete permanently"
+            } else {
+                "Delete"
+            };
+            if danger_button(ui, theme, confirm_label).clicked()
+                || ui.input(|i| i.key_pressed(Key::Enter))
+            {
+                action = Some(DeleteConfirmAction::Confirm);
+            }
         });
     });
 
-    if resp.should_close() && action.is_none() {
+    if close && action.is_none() {
         action = Some(DeleteConfirmAction::Cancel);
     }
     action

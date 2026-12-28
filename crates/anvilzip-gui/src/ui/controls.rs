@@ -361,10 +361,22 @@ pub fn secondary_button(
     button(ui, theme, ButtonKind::Secondary, label, trailing, true)
 }
 
+/// The filled button that confirms a deletion.
+pub fn danger_button(ui: &mut Ui, theme: &Theme, label: &str) -> Response {
+    button(ui, theme, ButtonKind::Danger, label, None, true)
+}
+
+/// A risky but non-destructive choice, such as opening an executable anyway.
+pub fn danger_outline_button(ui: &mut Ui, theme: &Theme, label: &str) -> Response {
+    button(ui, theme, ButtonKind::DangerOutline, label, None, true)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ButtonKind {
     Primary,
     Secondary,
+    Danger,
+    DangerOutline,
 }
 
 fn button(
@@ -380,6 +392,9 @@ fn button(
         (false, _) => theme.text_off,
         (true, ButtonKind::Primary) => theme.on_accent,
         (true, ButtonKind::Secondary) => theme.text,
+        // The window surface contrasts with `danger` in both themes, whatever the accent is.
+        (true, ButtonKind::Danger) => theme.flyout,
+        (true, ButtonKind::DangerOutline) => theme.danger,
     };
     let font = TextStyle::Button.resolve(ui.style());
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font, ink);
@@ -404,6 +419,12 @@ fn button(
         (true, ButtonKind::Secondary) if down => (widgets.active.bg_fill, Some(theme.line_strong)),
         (true, ButtonKind::Secondary) if over => (widgets.hovered.bg_fill, Some(theme.line_strong)),
         (true, ButtonKind::Secondary) => (theme.control, Some(theme.line_strong)),
+        (true, ButtonKind::Danger) if down => (theme.danger.gamma_multiply(0.8), None),
+        (true, ButtonKind::Danger) if over => (theme.danger.gamma_multiply(0.9), None),
+        (true, ButtonKind::Danger) => (theme.danger, None),
+        (true, ButtonKind::DangerOutline) if down => (widgets.active.bg_fill, Some(theme.danger)),
+        (true, ButtonKind::DangerOutline) if over => (widgets.hovered.bg_fill, Some(theme.danger)),
+        (true, ButtonKind::DangerOutline) => (theme.control, Some(theme.danger)),
     };
     let radius = CornerRadius::same(size::RADIUS_CONTROL);
     ui.painter().rect_filled(rect, radius, fill);

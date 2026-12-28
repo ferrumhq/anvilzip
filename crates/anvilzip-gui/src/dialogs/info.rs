@@ -1,16 +1,17 @@
 use std::path::PathBuf;
 
 use anvilzip_types::{ArchiveFormat, CompressionMethod};
-use egui::{Context, CornerRadius, Frame, Id, Margin, Modal, RichText, ScrollArea, Stroke, Ui};
+use egui::{Context, CornerRadius, Frame, Margin, RichText, Stroke, Ui};
 
 use super::info_props::render_properties_section;
-use super::misc::{modal_footer_right, modal_frame};
+use super::layout::{FooterNote, dialog_title, show_modal};
 use crate::folder_size::{FolderSizeEngine, FolderSizeHandle, FolderSizePoll, FolderSizeStats};
 use crate::fs_model::{ArchiveStats, RowKind};
 use crate::icons::Icon;
 use crate::security::MotwSummary;
 use crate::system_icons::{IconKey, SystemIconCache};
 use crate::theme::Theme;
+use crate::ui::controls::secondary_button;
 
 pub enum InfoTarget {
     OpenArchive {
@@ -128,45 +129,33 @@ pub fn show_info_dialog(
     icons: &mut SystemIconCache,
 ) -> bool {
     let mut close = false;
-    let modal = Modal::new(Id::unique("info_properties_dialog"))
-        .backdrop_color(theme.scrim)
-        .frame(modal_frame(theme));
-
-    let resp = modal.show(ctx, |ui| {
-        ui.set_width(500.0);
-        ui.horizontal(|ui| {
-            if let Some(icon_key) = IconKey::for_info_target(&state.target) {
-                icons.paint_icon(ui, &icon_key, 20.0);
-            } else {
-                ui.add(Icon::Info.image(20.0, theme.accent));
-            }
-            ui.label(RichText::new("Properties").size(18.0).strong());
-        });
-        ui.add_space(10.0);
-
-        ScrollArea::vertical()
-            .max_height(420.0)
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                render_properties_section(ui, theme, &state.target, &state.folder_size);
-                if let Some(zone_label) = present_motw_zone(&state.target) {
-                    ui.add_space(10.0);
-                    render_motw_banner(ui, theme, zone_label);
+    let dismissed = show_modal(ctx, theme, "info_properties_dialog", 500.0, |ui, layout| {
+        dialog_title(
+            ui,
+            |ui| {
+                if let Some(icon_key) = IconKey::for_info_target(&state.target) {
+                    icons.paint_icon(ui, &icon_key, 20.0);
+                } else {
+                    ui.add(Icon::Info.image(20.0, theme.accent));
                 }
-            });
+            },
+            "Properties",
+            |_| {},
+        );
 
-        ui.add_space(12.0);
-        modal_footer_right(ui, |ui| {
-            if ui.button("Close").clicked() {
-                close = true;
+        layout.body(ui, |ui| {
+            render_properties_section(ui, theme, &state.target, &state.folder_size);
+            if let Some(zone_label) = present_motw_zone(&state.target) {
+                ui.add_space(10.0);
+                render_motw_banner(ui, theme, zone_label);
             }
+        });
+
+        layout.buttons(ui, theme, FooterNote::None, |ui| {
+            close = secondary_button(ui, theme, "Close", None).clicked();
         });
     });
-
-    if resp.should_close() {
-        close = true;
-    }
-    close
+    close || dismissed
 }
 
 fn present_motw_zone(target: &InfoTarget) -> Option<&str> {

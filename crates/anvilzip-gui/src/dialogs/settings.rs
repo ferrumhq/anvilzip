@@ -1,13 +1,10 @@
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 
-use egui::{
-    Align, Button, Color32, Context, CornerRadius, Id, Layout, Modal, RichText, Stroke, Ui, Vec2,
-};
+use egui::{Align, Button, Color32, Context, CornerRadius, Layout, RichText, Stroke, Ui, Vec2};
 use tracing::warn;
 
-use super::layout::{DialogLayout, modal_max_height};
-use super::misc::{modal_footer_right, modal_frame};
+use super::layout::{FooterNote, dialog_title, show_modal};
 use super::settings_integration::{IntegrationTabState, render_integration_tab};
 use super::settings_tabs::{
     render_archiving_tab, render_behavior_tab, render_interface_tab, render_security_tab,
@@ -15,6 +12,7 @@ use super::settings_tabs::{
 use crate::security::{SecurityVerifyReport, run_security_self_test};
 use crate::settings::GuiSettings;
 use crate::theme::Theme;
+use crate::ui::controls::secondary_button;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum SettingsTab {
@@ -119,15 +117,8 @@ pub fn show_settings_dialog(
     state.poll_integration();
 
     let mut changed = false;
-    let modal = Modal::new(Id::unique("settings_dialog"))
-        .backdrop_color(theme.scrim)
-        .frame(modal_frame(theme));
-
-    let resp = modal.show(ctx, |ui| {
-        ui.set_width(680.0);
-        let mut layout = DialogLayout::begin(ui, modal_max_height(ui.ctx()));
-        ui.label(RichText::new("Settings").size(18.0).strong());
-        ui.add_space(10.0);
+    let close = show_modal(ctx, theme, "settings_dialog", 680.0, |ui, layout| {
+        dialog_title(ui, |_| {}, "Settings", |_| {});
 
         layout.body(ui, |ui| {
             ui.horizontal_top(|ui| {
@@ -166,24 +157,15 @@ pub fn show_settings_dialog(
             });
         });
 
-        layout.footer(ui, |ui| {
-            let footer_sep = ui.available_rect_before_wrap();
-            ui.painter().hline(
-                footer_sep.x_range(),
-                footer_sep.top(),
-                Stroke::new(1.0, theme.line),
-            );
-            ui.add_space(10.0);
-            modal_footer_right(ui, |ui| {
-                if ui.button("Close").clicked() {
-                    state.open = false;
-                    state.integration.on_dialog_closed();
-                }
-            });
+        layout.buttons(ui, theme, FooterNote::None, |ui| {
+            if secondary_button(ui, theme, "Close", None).clicked() {
+                state.open = false;
+                state.integration.on_dialog_closed();
+            }
         });
     });
 
-    if resp.should_close() {
+    if close {
         state.open = false;
         state.integration.on_dialog_closed();
     }

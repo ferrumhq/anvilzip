@@ -2,14 +2,13 @@ use std::path::{Path, PathBuf};
 
 use anvilzip_types::{ArchiveFormat, MAX_COMMENT_BYTES, strip_archive_suffix};
 use egui::text::{CCursor, CCursorRange};
-use egui::{Align, Context, Id, Key, Layout, Modal, RichText, TextEdit, Ui};
+use egui::{Context, Key, RichText, TextEdit, Ui};
 use zeroize::Zeroizing;
 
 use super::add_fields::{
     OutputState, inspect_output, render_two_columns, suggest_archive_name, swap_archive_extension,
 };
-use super::layout::{DialogLayout, modal_max_height};
-use super::misc::{modal_footer_right, modal_frame};
+use super::layout::{DialogLayout, FooterNote, dialog_title, show_modal};
 use crate::fs_model::display_clean_path;
 use crate::icons::Icon;
 use crate::pack::{
@@ -345,17 +344,11 @@ pub fn show_add_dialog(
     state: &mut AddDialogState,
 ) -> Option<AddDialogAction> {
     let mut action = None;
-    let modal = Modal::new(Id::unique("add_dialog"))
-        .backdrop_color(theme.scrim)
-        .frame(modal_frame(theme));
-
-    let resp = modal.show(ctx, |ui| {
-        ui.set_width(560.0);
-        let mut layout = DialogLayout::begin(ui, modal_max_height(ui.ctx()));
-        action = show_add_content(ui, theme, state, &mut layout);
+    let close = show_modal(ctx, theme, "add_dialog", 560.0, |ui, layout| {
+        action = show_add_content(ui, theme, state, layout);
     });
 
-    if resp.should_close() && action.is_none() {
+    if close && action.is_none() {
         action = Some(AddDialogAction::Cancel);
     }
     action
@@ -370,31 +363,31 @@ pub fn show_add_content(
     let mut action = None;
 
     render_header(ui, theme, state);
-    ui.add_space(10.0);
     let submitted_enter = render_archive_name_row(ui, theme, state);
     ui.add_space(12.0);
 
     layout.body(ui, |ui| render_two_columns(ui, theme, state));
 
-    layout.footer(ui, |ui| {
-        if let Some(err) = &state.error {
-            ui.label(RichText::new(err).color(theme.danger));
-            ui.add_space(8.0);
+    let can_create = !state.inputs.is_empty() && !state.archive_name.trim().is_empty();
+    let error = state.error.clone();
+    let note = match &error {
+        _ if state.inputs.is_empty() => FooterNote::Reason("Choose files to archive."),
+        _ if !can_create => FooterNote::Reason("Enter a name for the archive."),
+        Some(err) => FooterNote::Error(err),
+        None => FooterNote::None,
+    };
+    layout.buttons(ui, theme, note, |ui| {
+        if secondary_button(ui, theme, "Cancel", None).clicked() {
+            action = Some(AddDialogAction::Cancel);
         }
-        modal_footer_right(ui, |ui| {
-            if secondary_button(ui, theme, "Cancel", None).clicked() {
-                action = Some(AddDialogAction::Cancel);
+        let create = primary_button(ui, theme, "Create", can_create);
+        if (create.clicked() || submitted_enter) && can_create {
+            match confirmed_job_spec(state) {
+                Ok(Some(spec)) => action = Some(AddDialogAction::Start(Box::new(spec))),
+                Ok(None) => {}
+                Err(msg) => state.error = Some(msg),
             }
-            let can_create = !state.inputs.is_empty() && !state.archive_name.trim().is_empty();
-            let create = primary_button(ui, theme, "Create", can_create);
-            if (create.clicked() || submitted_enter) && can_create {
-                match confirmed_job_spec(state) {
-                    Ok(Some(spec)) => action = Some(AddDialogAction::Start(Box::new(spec))),
-                    Ok(None) => {}
-                    Err(msg) => state.error = Some(msg),
-                }
-            }
-        });
+        }
     });
     action
 }
@@ -435,11 +428,14 @@ fn render_header(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState) {
         ),
         many => format!("{} items selected", many.len()),
     };
-    ui.horizontal(|ui| {
-        ui.add(Icon::Add.image(20.0, theme.accent));
-        ui.label(RichText::new("Add to archive").size(18.0).strong());
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.small_button("Choose files...").clicked() {
+    dialog_title(
+        ui,
+        |ui| {
+            ui.add(Icon::Add.image(20.0, theme.accent));
+        },
+        "Add to archive",
+        |ui| {
+            if secondary_button(ui, theme, "Choose files...", None).clicked() {
                 let mut picker = rfd::FileDialog::new().set_title("Select files to archive");
                 if let Some(parent) = state.inputs.first().and_then(|p| p.parent())
                     && parent.is_dir()
@@ -462,11 +458,13 @@ fn render_header(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState) {
                     state.error = None;
                 }
             }
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            // A long file name must not push the title out of the row.
+            ui.scope(|ui| {
+                ui.set_max_width(ui.available_width() * 0.45);
                 ui.add(egui::Label::new(RichText::new(summary).color(theme.text_2)).truncate());
             });
-        });
-    });
+        },
+    );
 }
 
 fn render_archive_name_row(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState) -> bool {
