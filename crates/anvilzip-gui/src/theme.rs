@@ -103,6 +103,9 @@ pub mod size {
     pub const SEGMENT_PAD: f32 = 10.0;
     pub const SEGMENT_GAP: f32 = 2.0;
     pub const CHEVRON: f32 = 12.0;
+    pub const BUTTON_PAD: f32 = 12.0;
+    pub const BUTTON_GAP: f32 = 6.0;
+    pub const RECENT_W: f32 = 420.0;
     pub const SWITCH: [f32; 2] = [36.0, 18.0];
     pub const SWITCH_KNOB: f32 = 10.0;
     pub const SWITCH_KNOB_PRESSED: f32 = 13.0;
