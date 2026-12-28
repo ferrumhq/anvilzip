@@ -109,10 +109,13 @@ pub fn check_archive_mutable(
             "Editing self-extracting, multi-volume, or mismatched containers is not supported",
         );
     }
-    if format == ArchiveFormat::Zip && is_encrypted {
-        return Err(
-            "Editing encrypted .zip archives is not supported to avoid stripping encryption",
-        );
+    // Rebuilding would drop the encryption; only `.7z` keeps it. A drop onto a closed
+    // archive has not listed it yet, so the `.age` name counts on its own.
+    let sealed_name = archive_path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("age"));
+    if sealed_name || (is_encrypted && format != ArchiveFormat::SevenZ) {
+        return Err("Password-protected .zip and tar archives cannot be edited yet.");
     }
     Ok(())
 }

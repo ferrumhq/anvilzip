@@ -203,6 +203,36 @@ fn test_after_creation_verifies_archive_and_marks_outcome() {
 }
 
 #[test]
+fn test_after_creation_receives_the_tar_password() {
+    let (dir, src) = sample_dir();
+    let out = dir.path().join("sealed.tar.gz.age");
+    let flag = Arc::new(AtomicBool::new(false));
+
+    let mut spec = base_spec(vec![src], out.clone(), ArchiveFormat::TarGz);
+    spec.password = Some(Zeroizing::new("hunter2!".to_owned()));
+    spec.test_after_creation = true;
+
+    let mut verified_password = None;
+    run_pack_job_with_verifier(
+        &spec,
+        &flag,
+        |_| {},
+        |_path, _format, password, _expected_bytes, _total_files, _progress| {
+            verified_password = password;
+            Ok(())
+        },
+    )
+    .expect("pack encrypted tar");
+
+    assert_eq!(
+        verified_password,
+        Some(Zeroizing::new("hunter2!".to_owned()))
+    );
+    let written = fs::read(out).expect("read archive");
+    assert!(written.starts_with(b"age-encryption.org/v1\n"));
+}
+
+#[test]
 fn default_pack_threads_reserves_one_thread_for_gui() {
     let expected =
         std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(1).clamp(1, 64));

@@ -7,7 +7,7 @@ use egui::{
     Button, ComboBox, CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, TextEdit, Ui, Vec2,
 };
 
-use super::add::{AddDialogState, CompressionPreset, supports_password};
+use super::add::{AddDialogState, CompressionPreset, is_tar_family};
 use crate::file_ops::unique_archive_output_path;
 use crate::fs_model::display_clean_path;
 use crate::icons::Icon;
@@ -305,39 +305,32 @@ fn render_right_column(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState, c
 }
 
 fn render_password_controls(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState, col_w: f32) {
-    const UNAVAILABLE: &str = "Encryption is available for .zip and .7z archives";
-    let supported = supports_password(state.format);
-    let has_password = supported && !state.password.is_empty();
-    let pwd_label = match (has_password, state.zip_encryption()) {
-        (false, _) => "Set password...",
-        (true, ZipEncryption::Aes256) => "Password set (AES-256)",
-        (true, ZipEncryption::ZipCrypto) => "Password set (ZipCrypto)",
-    };
-    let pwd_btn = Button::new(RichText::new(pwd_label).color(if supported {
-        theme.text
+    let has_password = !state.password.is_empty();
+    let pwd_label = if !has_password {
+        "Set password..."
+    } else if is_tar_family(state.format) {
+        "Password set (age)"
+    } else if state.zip_encryption() == ZipEncryption::ZipCrypto {
+        "Password set (ZipCrypto)"
     } else {
-        theme.text_off
-    }))
-    .fill(theme.control)
-    .stroke(Stroke::new(
-        1.0,
-        if has_password {
-            theme.accent
-        } else {
-            theme.line
-        },
-    ))
-    .corner_radius(CornerRadius::same(4));
-    let btn_resp = ui.add_enabled(supported, pwd_btn);
-    if !supported {
-        btn_resp.on_disabled_hover_text(UNAVAILABLE);
-        ui.add_space(4.0);
-        ui.add(egui::Label::new(RichText::new(UNAVAILABLE).size(12.0).color(theme.text_2)).wrap());
-    } else if btn_resp.clicked() {
+        "Password set (AES-256)"
+    };
+    let pwd_btn = Button::new(RichText::new(pwd_label).color(theme.text))
+        .fill(theme.control)
+        .stroke(Stroke::new(
+            1.0,
+            if has_password {
+                theme.accent
+            } else {
+                theme.line
+            },
+        ))
+        .corner_radius(CornerRadius::same(4));
+    if ui.add(pwd_btn).clicked() {
         state.password_expanded = !state.password_expanded;
     }
 
-    if supported && state.password_expanded {
+    if state.password_expanded {
         ui.add_space(6.0);
         let field_w = (col_w - 34.0).max(110.0);
         ui.horizontal(|ui| {
@@ -384,7 +377,23 @@ fn render_password_controls(ui: &mut Ui, theme: &Theme, state: &mut AddDialogSta
         if state.format == ArchiveFormat::Zip {
             render_zip_cipher_choice(ui, theme, state);
         }
+        render_envelope_note(ui, theme, state);
     }
+}
+
+fn render_envelope_note(ui: &mut Ui, theme: &Theme, state: &AddDialogState) {
+    if !is_tar_family(state.format) || state.password.is_empty() {
+        return;
+    }
+    let Ok(path) = state.resolve_output_path() else {
+        return;
+    };
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return;
+    };
+    ui.add_space(4.0);
+    let note = format!("Saved as \"{name}\". Only AnvilZip and age-compatible tools can open it.");
+    ui.add(egui::Label::new(RichText::new(note).size(12.0).color(theme.text_2)).wrap());
 }
 
 fn render_zip_cipher_choice(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState) {
@@ -495,6 +504,10 @@ pub(super) fn swap_archive_extension(raw: &str, next: ArchiveFormat) -> String {
     let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
         return format!("{trimmed}.{ext}");
     };
+    let file_name = match file_name.rsplit_once('.') {
+        Some((stem, last)) if !stem.is_empty() && last.eq_ignore_ascii_case("age") => stem,
+        _ => file_name,
+    };
     let stripped = if ArchiveFormat::from_path(Path::new(file_name)).is_some() {
         anvilzip_types::strip_archive_suffix(file_name)
     } else {
@@ -515,6 +528,17 @@ const fn format_extension(format: ArchiveFormat) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn swapping_the_format_drops_the_age_suffix() {
+        for (input, next, expected) in [
+            ("a.tar.gz.age", ArchiveFormat::Zip, "a.zip"),
+            ("a.tar.age", ArchiveFormat::TarZst, "a.tar.zst"),
+            ("a.tar.AGE", ArchiveFormat::SevenZ, "a.7z"),
+        ] {
+            assert_eq!(swap_archive_extension(input, next), expected);
+        }
+    }
 
     #[test]
     fn suggests_pure_filename_without_parent_path() {

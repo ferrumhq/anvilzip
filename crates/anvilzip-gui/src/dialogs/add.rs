@@ -124,8 +124,16 @@ const fn preset_for(format: ArchiveFormat, chosen: CompressionPreset) -> Compres
     }
 }
 
-pub(super) const fn supports_password(format: ArchiveFormat) -> bool {
-    matches!(format, ArchiveFormat::Zip | ArchiveFormat::SevenZ)
+/// Tar formats take a password as an outer `age` envelope, saved as `*.tar.*.age`.
+pub(super) const fn is_tar_family(format: ArchiveFormat) -> bool {
+    matches!(
+        format,
+        ArchiveFormat::Tar
+            | ArchiveFormat::TarZst
+            | ArchiveFormat::TarGz
+            | ArchiveFormat::TarXz
+            | ArchiveFormat::TarBz2
+    )
 }
 
 #[allow(clippy::struct_excessive_bools)]
@@ -201,11 +209,7 @@ impl AddDialogState {
         self.format = next;
         self.archive_name = swap_archive_extension(&self.archive_name, next);
         self.preset = preset_for(next, self.chosen_preset);
-        if !supports_password(next) {
-            self.password = Zeroizing::new(String::new());
-            self.confirm_password = Zeroizing::new(String::new());
-            self.password_expanded = false;
-            self.reveal_password = false;
+        if is_tar_family(next) {
             self.zip_legacy = false;
         }
         self.error = None;
@@ -274,6 +278,16 @@ impl AddDialogState {
                 self.format,
             ));
         }
+        // The name has to say whether the content is encrypted.
+        let sealed = is_tar_family(self.format) && !self.password.is_empty();
+        let named_sealed = output_path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("age"));
+        if sealed && !named_sealed {
+            output_path.as_mut_os_string().push(".age");
+        } else if !sealed && named_sealed {
+            output_path.set_extension("");
+        }
         Ok(output_path)
     }
 
@@ -283,13 +297,12 @@ impl AddDialogState {
         }
         let output_path = self.resolve_output_path()?;
 
-        let password = if supports_password(self.format) && !self.password.is_empty() {
-            if *self.password != *self.confirm_password {
-                return Err("Passwords do not match.".to_owned());
-            }
-            Some(self.password.clone())
-        } else {
+        let password = if self.password.is_empty() {
             None
+        } else if *self.password != *self.confirm_password {
+            return Err("Passwords do not match.".to_owned());
+        } else {
+            Some(self.password.clone())
         };
 
         let comment = (self.format == ArchiveFormat::Zip && !self.comment.trim().is_empty())
@@ -541,11 +554,10 @@ fn apply_browsed_path(state: &mut AddDialogState, picked: &Path) {
         state.archive_name = display_clean_path(&normalized);
     }
     // The system dialog only confirmed the path it returned, not one with a corrected extension.
-    state.replace_confirmed = if normalized == Path::new(&cleaned) {
-        state.resolve_output_path().ok()
-    } else {
-        None
-    };
+    state.replace_confirmed = state
+        .resolve_output_path()
+        .ok()
+        .filter(|resolved| resolved.file_name() == Path::new(&cleaned).file_name());
     state.error = None;
 }
 
@@ -662,9 +674,9 @@ mod tests {
 
         state.set_format(ArchiveFormat::TarZst);
         assert_eq!(state.archive_name, "sample.tar.zst");
-        assert!(state.password.is_empty());
-        assert!(state.confirm_password.is_empty());
-        assert!(!state.password_expanded);
+        assert_eq!(*state.password, "secret");
+        assert_eq!(*state.confirm_password, "secret");
+        assert!(state.password_expanded);
         assert_eq!(state.resolved_compression().2, 19);
         state.set_preset(CompressionPreset::Store);
         assert_eq!(state.preset, CompressionPreset::Maximum);
@@ -722,5 +734,33 @@ mod tests {
         );
         let spec = state.to_job_spec().expect("absolute job spec");
         assert_eq!(spec.output_path, PathBuf::from(&state.archive_name));
+    }
+
+    #[test]
+    fn password_protected_tar_is_saved_with_the_age_suffix() {
+        let mut state = new_state();
+        state.set_format(ArchiveFormat::TarGz);
+        state.password = Zeroizing::new("secret".to_owned());
+        state.confirm_password = Zeroizing::new("secret".to_owned());
+        let name = |state: &AddDialogState| {
+            let path = state.resolve_output_path().unwrap();
+            path.file_name().unwrap().to_string_lossy().into_owned()
+        };
+
+        assert_eq!(name(&state), "sample.tar.gz.age");
+        state.archive_name = "sample.tar.gz.AGE".to_owned();
+        assert_eq!(name(&state), "sample.tar.gz.AGE");
+        state.set_format(ArchiveFormat::Tar);
+        assert_eq!(state.archive_name, "sample.tar");
+        assert_eq!(name(&state), "sample.tar.age");
+        assert!(state.to_job_spec().unwrap().password.is_some());
+
+        state.set_format(ArchiveFormat::SevenZ);
+        assert_eq!(name(&state), "sample.7z");
+
+        state.set_format(ArchiveFormat::Tar);
+        state.password = Zeroizing::new(String::new());
+        state.archive_name = "typed.tar.age".to_owned();
+        assert_eq!(name(&state), "typed.tar");
     }
 }
