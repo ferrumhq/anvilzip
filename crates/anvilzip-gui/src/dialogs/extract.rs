@@ -356,7 +356,6 @@ fn render_destination_picker(ui: &mut Ui, theme: &Theme, state: &mut ExtractDial
             egui::Popup::menu(&recent)
                 .gap(f32::from(size::MENU_PAD))
                 .show(|ui| {
-                    ui.set_max_width(size::RECENT_W);
                     ui.spacing_mut().item_spacing.y = 0.0;
                     let mut picked = None;
                     for entry in &state.history {

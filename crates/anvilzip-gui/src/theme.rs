@@ -105,7 +105,8 @@ pub mod size {
     pub const CHEVRON: f32 = 12.0;
     pub const BUTTON_PAD: f32 = 12.0;
     pub const BUTTON_GAP: f32 = 6.0;
-    pub const RECENT_W: f32 = 420.0;
+    /// Widest a popup row grows to before its text is cut off.
+    pub const ROW_MAX_W: f32 = 420.0;
     pub const FIELD_MARGIN: [i8; 2] = [8, 5];
     pub const SWITCH: [f32; 2] = [36.0, 18.0];
     pub const SWITCH_KNOB: f32 = 10.0;

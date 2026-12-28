@@ -323,6 +323,9 @@ fn render_password_controls(ui: &mut Ui, theme: &Theme, state: &mut AddDialogSta
         ui.add_space(6.0);
         let field_w = (col_w - size::CONTROL_H - ui.spacing().item_spacing.x).max(110.0);
         ui.horizontal(|ui| {
+            // Keeps the eye button square: the default side padding would push it past the column.
+            let pad = (size::CONTROL_H - size::MENU_ICON) / 2.0;
+            ui.spacing_mut().button_padding.x = pad;
             let field = TextEdit::singleline(&mut *state.password)
                 .password(!state.reveal_password)
                 .desired_width(field_w)
@@ -335,7 +338,7 @@ fn render_password_controls(ui: &mut Ui, theme: &Theme, state: &mut AddDialogSta
             } else {
                 Icon::Eye
             };
-            let toggle = Button::image(eye.image(16.0, theme.text_2))
+            let toggle = Button::image(eye.image(size::MENU_ICON, theme.text_2))
                 .fill(theme.control)
                 .stroke(Stroke::new(1.0, theme.line))
                 .min_size(Vec2::splat(size::CONTROL_H));
