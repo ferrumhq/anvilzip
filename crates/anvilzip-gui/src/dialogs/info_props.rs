@@ -16,7 +16,7 @@ pub(super) fn render_properties_section(
 ) {
     ui.scope(|ui| {
         ui.style_mut().interaction.selectable_labels = true;
-        section_frame(ui, theme, "Properties", |ui| {
+        framed(ui, theme, |ui| {
             Grid::new("info_props_grid")
                 .num_columns(2)
                 .spacing([14.0, 6.0])
@@ -117,7 +117,9 @@ pub(super) fn render_properties_section(
 /// Untrusted text: a plain, selectable label with no links or markup.
 fn render_comment(ui: &mut Ui, theme: &Theme, comment: &str) {
     ui.add_space(10.0);
-    section_frame(ui, theme, "Comment", |ui| {
+    ui.label(RichText::new("Comment").strong().color(theme.text));
+    ui.add_space(4.0);
+    framed(ui, theme, |ui| {
         ScrollArea::vertical()
             .id_salt("info_archive_comment")
             .max_height(140.0)
@@ -225,9 +227,6 @@ fn render_open_archive_props(
         "Ratio",
         &format_ratio(packed, stats.uncompressed_bytes),
     );
-    if stats.uncompressed_bytes > 0 {
-        render_ratio_bar(ui, theme, packed, stats.uncompressed_bytes);
-    }
     prop_row(ui, theme, "Methods", &format_methods(&stats.methods));
     let enc = if stats.encrypted_entries > 0 {
         format!("Yes ({} encrypted entries)", stats.encrypted_entries)
@@ -237,9 +236,7 @@ fn render_open_archive_props(
     prop_row(ui, theme, "Encryption", &enc);
 }
 
-pub(super) fn section_frame(ui: &mut Ui, theme: &Theme, title: &str, body: impl FnOnce(&mut Ui)) {
-    ui.label(RichText::new(title).strong().color(theme.text));
-    ui.add_space(4.0);
+fn framed(ui: &mut Ui, theme: &Theme, body: impl FnOnce(&mut Ui)) {
     Frame::NONE
         .fill(theme.panel)
         .stroke(Stroke::new(1.0, theme.line))
@@ -254,37 +251,6 @@ pub(super) fn section_frame(ui: &mut Ui, theme: &Theme, title: &str, body: impl 
 fn prop_row(ui: &mut Ui, theme: &Theme, label: &str, value: &str) {
     ui.label(RichText::new(label).color(theme.text_2));
     ui.add(egui::Label::new(RichText::new(value).color(theme.text)).wrap());
-    ui.end_row();
-}
-
-fn render_ratio_bar(ui: &mut Ui, theme: &Theme, packed: u64, uncompressed: u64) {
-    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-    let frac = (packed as f64 / uncompressed as f64).clamp(0.0, 1.0) as f32;
-    let saved_pct = ((1.0 - frac) * 100.0).max(0.0);
-    ui.label(RichText::new("Compression").color(theme.text_2));
-    ui.horizontal(|ui| {
-        let bar_size = egui::Vec2::new(180.0, 10.0);
-        let (rect, _) = ui.allocate_exact_size(bar_size, egui::Sense::hover());
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(4), theme.control);
-        let filled = egui::Rect::from_min_size(
-            rect.min,
-            egui::Vec2::new((rect.width() * frac).max(3.0), rect.height()),
-        );
-        ui.painter()
-            .rect_filled(filled, CornerRadius::same(4), theme.accent);
-        ui.painter().rect_stroke(
-            rect,
-            CornerRadius::same(4),
-            Stroke::new(1.0, theme.line),
-            egui::StrokeKind::Inside,
-        );
-        ui.label(
-            RichText::new(format!("saved {saved_pct:.0}%"))
-                .size(11.5)
-                .color(theme.text_2),
-        );
-    });
     ui.end_row();
 }
 

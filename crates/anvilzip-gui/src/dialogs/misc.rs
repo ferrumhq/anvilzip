@@ -1,10 +1,10 @@
-use egui::{Button, Context, Key, RichText, TextEdit, Ui, Vec2};
+use egui::{Context, Key, RichText, Ui};
 use zeroize::Zeroizing;
 
 use super::layout::{DialogLayout, FooterNote, dialog_title, show_modal};
 use crate::icons::Icon;
 use crate::theme::Theme;
-use crate::ui::controls::{primary_button, secondary_button};
+use crate::ui::controls::{password_row, primary_button, secondary_button};
 
 pub struct PasswordDialogState {
     pub archive_name: String,
@@ -72,38 +72,14 @@ pub fn show_password_content(
         }
         ui.add_space(10.0);
 
-        let input_w = (ui.available_width() - 36.0).max(160.0);
-        ui.horizontal(|ui| {
-            let edit = TextEdit::singleline(&mut *state.input)
-                .password(!state.reveal)
-                .hint_text("Password")
-                .desired_width(input_w);
-            let edit_resp = ui.add(edit);
-            if state.needs_focus {
-                edit_resp.request_focus();
-                state.needs_focus = false;
-            }
-            if edit_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                submitted_enter = true;
-            }
-
-            let eye = if state.reveal {
-                Icon::EyeOff
-            } else {
-                Icon::Eye
-            };
-            if ui
-                .add(Button::image(eye.image(16.0, theme.text_2)).min_size(Vec2::splat(28.0)))
-                .on_hover_text(if state.reveal {
-                    "Hide password"
-                } else {
-                    "Show password"
-                })
-                .clicked()
-            {
-                state.reveal = !state.reveal;
-            }
-        });
+        let field = password_row(ui, theme, &mut state.input, &mut state.reveal, "Password");
+        if state.needs_focus {
+            field.request_focus();
+            state.needs_focus = false;
+        }
+        if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+            submitted_enter = true;
+        }
     });
 
     let can_submit = !state.input.is_empty();

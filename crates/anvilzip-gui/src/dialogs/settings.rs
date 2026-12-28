@@ -1,26 +1,21 @@
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 
-use egui::{Align, Button, Color32, Context, CornerRadius, Layout, RichText, Stroke, Ui, Vec2};
+use egui::{Align, Color32, Context, Layout, vec2};
 use tracing::warn;
 
 use super::layout::{FooterNote, dialog_title, show_modal};
-use super::settings_integration::{IntegrationTabState, render_integration_tab};
-use super::settings_tabs::{
-    render_archiving_tab, render_behavior_tab, render_interface_tab, render_security_tab,
-};
+use super::settings_integration::{IntegrationTabState, TAB_HEIGHT, render_integration_tab};
+use super::settings_tabs::render_general_tab;
 use crate::security::{SecurityVerifyReport, run_security_self_test};
 use crate::settings::GuiSettings;
 use crate::theme::Theme;
-use crate::ui::controls::secondary_button;
+use crate::ui::controls::{secondary_button, segmented};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum SettingsTab {
     #[default]
-    Interface,
-    Behavior,
-    Archiving,
-    Security,
+    General,
     Integration,
 }
 
@@ -42,7 +37,7 @@ impl Default for SettingsDialogState {
     fn default() -> Self {
         Self {
             open: false,
-            tab: SettingsTab::Interface,
+            tab: SettingsTab::General,
             security: SecurityCheckState::Idle,
             integration: IntegrationTabState::default(),
         }
@@ -117,43 +112,31 @@ pub fn show_settings_dialog(
     state.poll_integration();
 
     let mut changed = false;
-    let close = show_modal(ctx, theme, "settings_dialog", 680.0, |ui, layout| {
+    let close = show_modal(ctx, theme, "settings_dialog", 520.0, |ui, layout| {
         dialog_title(ui, |_| {}, "Settings", |_| {});
+        let tabs = [
+            (SettingsTab::General, "General"),
+            (SettingsTab::Integration, "Integration"),
+        ];
+        if let Some(tab) = segmented(ui, theme, state.tab, &tabs) {
+            state.tab = tab;
+        }
+        ui.add_space(6.0);
 
         layout.body(ui, |ui| {
-            ui.horizontal_top(|ui| {
-                let sidebar_rect = render_sidebar(ui, theme, &mut state.tab);
-                ui.add_space(10.0);
-                let content_rect = ui
-                    .vertical(|ui| {
-                        ui.set_width(510.0);
-                        ui.set_min_height(350.0_f32.min(ui.available_height()));
-                        match state.tab {
-                            SettingsTab::Interface => {
-                                changed |= render_interface_tab(ui, theme, settings, system_accent);
-                            }
-                            SettingsTab::Behavior => {
-                                changed |= render_behavior_tab(ui, theme, settings);
-                            }
-                            SettingsTab::Archiving => {
-                                changed |= render_archiving_tab(ui, theme, settings);
-                            }
-                            SettingsTab::Security => {
-                                changed |= render_security_tab(ui, ctx, theme, settings, state);
-                            }
-                            SettingsTab::Integration => {
-                                render_integration_tab(ui, ctx, theme, &mut state.integration);
-                            }
-                        }
-                    })
-                    .response
-                    .rect;
-                // Paint divider with measured pane height; ui.separator() expands to viewport height inside Modal.
-                let sep_x = f32::midpoint(sidebar_rect.max.x, content_rect.min.x);
-                let y_range = sidebar_rect.top().min(content_rect.top())
-                    ..=sidebar_rect.bottom().max(content_rect.bottom());
-                ui.painter()
-                    .vline(sep_x, y_range, Stroke::new(1.0, theme.line));
+            // Both tabs take the same height, so switching does not resize the window.
+            let size = vec2(ui.available_width(), ui.available_height().min(TAB_HEIGHT));
+            ui.allocate_ui_with_layout(size, Layout::top_down(Align::Min), |ui| {
+                ui.set_min_size(size);
+                match state.tab {
+                    SettingsTab::General => {
+                        changed |=
+                            render_general_tab(ui, ctx, theme, settings, system_accent, state);
+                    }
+                    SettingsTab::Integration => {
+                        render_integration_tab(ui, ctx, theme, &mut state.integration);
+                    }
+                }
             });
         });
 
@@ -172,40 +155,41 @@ pub fn show_settings_dialog(
     changed
 }
 
-fn render_sidebar(ui: &mut Ui, theme: &Theme, active: &mut SettingsTab) -> egui::Rect {
-    ui.vertical(|ui| {
-        ui.set_width(148.0);
-        for (tab, label) in [
-            (SettingsTab::Interface, "Interface"),
-            (SettingsTab::Behavior, "Files & Behavior"),
-            (SettingsTab::Archiving, "Archiving"),
-            (SettingsTab::Security, "Security & Sandbox"),
-            (SettingsTab::Integration, "Integration"),
-        ] {
-            let selected = *active == tab;
-            let fill = if selected {
-                theme.selected
-            } else {
-                Color32::TRANSPARENT
+#[cfg(test)]
+mod tests {
+    use egui::{CentralPanel, Pos2, RawInput, Rect};
+
+    use super::*;
+    use crate::theme::LIGHT;
+
+    #[test]
+    fn general_list_fits_the_settings_window() {
+        const WIDTH: f32 = 520.0;
+        let mut state = SettingsDialogState::default();
+        let mut settings = GuiSettings {
+            allow_degraded_sandbox: true,
+            default_extract_dir: Some("a".repeat(200).into()),
+            ..GuiSettings::default()
+        };
+        let ctx = Context::default();
+        LIGHT.apply_to_ctx(&ctx, false);
+        let mut width = 0.0;
+        for _ in 0..3 {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 900.0))),
+                ..RawInput::default()
             };
-            let stroke = if selected {
-                Stroke::new(1.0, theme.accent)
-            } else {
-                Stroke::NONE
-            };
-            let fg = if selected { theme.text } else { theme.text_2 };
-            let btn = Button::new(RichText::new(label).color(fg))
-                .fill(fill)
-                .stroke(stroke)
-                .corner_radius(CornerRadius::same(4))
-                .min_size(Vec2::new(144.0, 28.0));
-            ui.with_layout(Layout::top_down_justified(Align::LEFT), |ui| {
-                if ui.add(btn).clicked() {
-                    *active = tab;
-                }
+            let mut output = ctx.run_ui(input, |ui| {
+                CentralPanel::default().show(ui, |ui| {
+                    ui.allocate_ui(vec2(WIDTH, 800.0), |ui| {
+                        ui.set_width(WIDTH);
+                        render_general_tab(ui, &ctx, &LIGHT, &mut settings, None, &mut state);
+                        width = ui.min_rect().width();
+                    });
+                });
             });
+            output.textures_delta.clear();
         }
-    })
-    .response
-    .rect
+        assert!(width <= WIDTH + 0.5, "{width}");
+    }
 }
