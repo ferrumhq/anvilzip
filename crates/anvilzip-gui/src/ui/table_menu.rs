@@ -1,18 +1,10 @@
-use egui::{Align, Button, Color32, Layout, RichText, Stroke, Ui, Vec2};
+use egui::Ui;
 
 use crate::fs_model::{BrowserRow, RowKind};
+use crate::icons::Icon;
 use crate::theme::Theme;
+use crate::ui::controls::{configure_menu, menu_row, menu_separator};
 use crate::ui::table::{TableAction, TableView};
-
-const MENU_W: f32 = 210.0;
-const MENU_ROW_H: f32 = 22.0;
-
-fn configure_menu_ui(ui: &mut Ui) {
-    ui.set_width(MENU_W);
-    ui.set_max_width(MENU_W);
-    ui.spacing_mut().item_spacing.y = 2.0;
-    ui.spacing_mut().button_padding = Vec2::new(8.0, 2.0);
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowContextCommand {
@@ -43,7 +35,7 @@ pub(super) fn render_row_context_menu(
     view: &TableView<'_>,
     action: &mut Option<TableAction>,
 ) {
-    configure_menu_ui(ui);
+    configure_menu(ui);
     let multi = view.selected.len() > 1 && view.selected.contains(&item.key);
     if view.flags.is_computer {
         if let Some(command) = render_computer_row_context_menu(ui, theme, multi) {
@@ -65,59 +57,73 @@ pub(super) fn render_row_context_menu(
             || (!in_archive && matches!(item.kind, RowKind::Archive(_))));
     let can_view = !multi && matches!(item.kind, RowKind::File);
 
-    if can_open && menu_row(ui, theme, "Open", "Enter", true) {
+    if can_open && menu_row(ui, theme, Some(Icon::FolderOpen), "Open", "Enter", true) {
         chosen = Some(RowContextCommand::Open);
     }
     if !in_archive
         && !multi
         && matches!(item.kind, RowKind::File)
-        && menu_row(ui, theme, "Open as archive", "Ctrl+PgDn", !view.busy)
+        && menu_row(ui, theme, None, "Open as archive", "Ctrl+PgDn", !view.busy)
     {
         chosen = Some(RowContextCommand::OpenAsArchive);
     }
-    if can_view && menu_row(ui, theme, "View", "Alt+V", !view.busy) {
+    if can_view && menu_row(ui, theme, Some(Icon::View), "View", "Alt+V", !view.busy) {
         chosen = Some(RowContextCommand::View);
     }
     if can_open || can_view {
-        ui.separator();
+        menu_separator(ui);
     }
 
-    if menu_row(ui, theme, "Copy", "Ctrl+C", !view.busy) {
+    if menu_row(ui, theme, Some(Icon::Copy), "Copy", "Ctrl+C", !view.busy) {
         chosen = Some(RowContextCommand::CopyFiles);
     }
-    if menu_row(ui, theme, "Copy path", "Ctrl+Shift+C", true) {
+    if menu_row(ui, theme, None, "Copy path", "Ctrl+Shift+C", true) {
         chosen = Some(RowContextCommand::CopyPaths);
     }
-    if !in_archive && menu_row(ui, theme, "Paste", "Ctrl+V", !view.busy) {
+    if !in_archive && menu_row(ui, theme, Some(Icon::Paste), "Paste", "Ctrl+V", !view.busy) {
         chosen = Some(RowContextCommand::PasteFiles);
     }
 
-    ui.separator();
+    menu_separator(ui);
     if let Some(cmd) = render_archive_context_section(ui, theme, item, view, multi) {
         chosen = Some(cmd);
     }
 
     if !in_archive || can_mutate {
-        ui.separator();
+        menu_separator(ui);
         if !multi
             && (!in_archive || !matches!(item.kind, RowKind::Link))
-            && menu_row(ui, theme, "Rename", "F2", !view.busy)
+            && menu_row(ui, theme, Some(Icon::Rename), "Rename", "F2", !view.busy)
         {
             chosen = Some(RowContextCommand::Rename);
         }
-        if menu_row(ui, theme, "Delete", "Del", !view.busy) {
+        if menu_row(ui, theme, Some(Icon::Delete), "Delete", "Del", !view.busy) {
             chosen = Some(RowContextCommand::Delete);
         }
-        if menu_row(ui, theme, "New folder...", "Ctrl+Shift+N", !view.busy) {
+        if menu_row(
+            ui,
+            theme,
+            Some(Icon::NewFolder),
+            "New folder...",
+            "Ctrl+Shift+N",
+            !view.busy,
+        ) {
             chosen = Some(RowContextCommand::NewFolder);
         }
     }
 
-    ui.separator();
-    if menu_row(ui, theme, "Select all", "Ctrl+A", true) {
+    menu_separator(ui);
+    if menu_row(
+        ui,
+        theme,
+        Some(Icon::SelectAll),
+        "Select all",
+        "Ctrl+A",
+        true,
+    ) {
         chosen = Some(RowContextCommand::SelectAll);
     }
-    if menu_row(ui, theme, "Properties...", "Alt+I", true) {
+    if menu_row(ui, theme, Some(Icon::Info), "Properties...", "Alt+I", true) {
         chosen = Some(RowContextCommand::Info);
     }
 
@@ -153,23 +159,55 @@ fn render_archive_context_section(
         && selected_rows.all(|r| matches!(r.kind, RowKind::Archive(_)));
 
     let mut chosen = None;
-    if !in_archive && menu_row(ui, theme, "Add to archive...", "Alt+A", !view.busy) {
+    if !in_archive
+        && menu_row(
+            ui,
+            theme,
+            Some(Icon::Add),
+            "Add to archive...",
+            "Alt+A",
+            !view.busy,
+        )
+    {
         chosen = Some(RowContextCommand::AddArchive);
     }
-    if can_mutate && menu_row(ui, theme, "Add files...", "Alt+A", !view.busy) {
+    if can_mutate
+        && menu_row(
+            ui,
+            theme,
+            Some(Icon::Add),
+            "Add files...",
+            "Alt+A",
+            !view.busy,
+        )
+    {
         chosen = Some(RowContextCommand::AddArchive);
     }
     if can_archive_ops || all_selected_archives {
-        if menu_row(ui, theme, "Extract here", "Alt+W", !view.busy) {
+        if menu_row(
+            ui,
+            theme,
+            Some(Icon::Extract),
+            "Extract here",
+            "Alt+W",
+            !view.busy,
+        ) {
             chosen = Some(RowContextCommand::ExtractHere);
         }
-        if menu_row(ui, theme, "Extract to subfolder", "", !view.busy) {
+        if menu_row(ui, theme, None, "Extract to subfolder", "", !view.busy) {
             chosen = Some(RowContextCommand::ExtractToSubdir);
         }
-        if can_archive_ops && menu_row(ui, theme, "Extract to...", "Alt+E", !view.busy) {
+        if can_archive_ops && menu_row(ui, theme, None, "Extract to...", "Alt+E", !view.busy) {
             chosen = Some(RowContextCommand::ExtractDialog);
         }
-        if menu_row(ui, theme, "Test archive", "Alt+T", !view.busy) {
+        if menu_row(
+            ui,
+            theme,
+            Some(Icon::Test),
+            "Test archive",
+            "Alt+T",
+            !view.busy,
+        ) {
             chosen = Some(RowContextCommand::TestArchive);
         }
     }
@@ -182,20 +220,27 @@ fn render_computer_row_context_menu(
     multi: bool,
 ) -> Option<RowContextCommand> {
     let mut chosen = None;
-    if !multi && menu_row(ui, theme, "Open", "Enter", true) {
+    if !multi && menu_row(ui, theme, Some(Icon::FolderOpen), "Open", "Enter", true) {
         chosen = Some(RowContextCommand::Open);
     }
     if !multi {
-        ui.separator();
+        menu_separator(ui);
     }
-    if menu_row(ui, theme, "Copy path", "Ctrl+Shift+C", true) {
+    if menu_row(ui, theme, None, "Copy path", "Ctrl+Shift+C", true) {
         chosen = Some(RowContextCommand::CopyPaths);
     }
-    ui.separator();
-    if menu_row(ui, theme, "Select all", "Ctrl+A", true) {
+    menu_separator(ui);
+    if menu_row(
+        ui,
+        theme,
+        Some(Icon::SelectAll),
+        "Select all",
+        "Ctrl+A",
+        true,
+    ) {
         chosen = Some(RowContextCommand::SelectAll);
     }
-    if menu_row(ui, theme, "Properties...", "Alt+I", true) {
+    if menu_row(ui, theme, Some(Icon::Info), "Properties...", "Alt+I", true) {
         chosen = Some(RowContextCommand::Info);
     }
     chosen
@@ -207,44 +252,86 @@ pub(super) fn render_empty_context_menu(
     view: &TableView<'_>,
     action: &mut Option<TableAction>,
 ) {
-    configure_menu_ui(ui);
+    configure_menu(ui);
     let mut chosen = None;
     if view.flags.is_computer {
-        if menu_row(ui, theme, "Refresh", "F5", !view.busy) {
+        if menu_row(ui, theme, Some(Icon::Refresh), "Refresh", "F5", !view.busy) {
             chosen = Some(RowContextCommand::Refresh);
         }
     } else if view.flags.in_archive {
         if view.flags.can_mutate_archive {
-            if menu_row(ui, theme, "Add files...", "Alt+A", !view.busy) {
+            if menu_row(
+                ui,
+                theme,
+                Some(Icon::Add),
+                "Add files...",
+                "Alt+A",
+                !view.busy,
+            ) {
                 chosen = Some(RowContextCommand::AddArchive);
             }
-            if menu_row(ui, theme, "New folder...", "Ctrl+Shift+N", !view.busy) {
+            if menu_row(
+                ui,
+                theme,
+                Some(Icon::NewFolder),
+                "New folder...",
+                "Ctrl+Shift+N",
+                !view.busy,
+            ) {
                 chosen = Some(RowContextCommand::NewFolder);
             }
-            ui.separator();
+            menu_separator(ui);
         }
-        if menu_row(ui, theme, "Extract all...", "Alt+E", !view.busy) {
+        if menu_row(
+            ui,
+            theme,
+            Some(Icon::Extract),
+            "Extract all...",
+            "Alt+E",
+            !view.busy,
+        ) {
             chosen = Some(RowContextCommand::ExtractDialog);
         }
-        if menu_row(ui, theme, "Test archive", "Alt+T", !view.busy) {
+        if menu_row(
+            ui,
+            theme,
+            Some(Icon::Test),
+            "Test archive",
+            "Alt+T",
+            !view.busy,
+        ) {
             chosen = Some(RowContextCommand::TestArchive);
         }
     } else {
-        if menu_row(ui, theme, "Paste", "Ctrl+V", !view.busy) {
+        if menu_row(ui, theme, Some(Icon::Paste), "Paste", "Ctrl+V", !view.busy) {
             chosen = Some(RowContextCommand::PasteFiles);
         }
-        if menu_row(ui, theme, "New folder...", "Ctrl+Shift+N", !view.busy) {
+        if menu_row(
+            ui,
+            theme,
+            Some(Icon::NewFolder),
+            "New folder...",
+            "Ctrl+Shift+N",
+            !view.busy,
+        ) {
             chosen = Some(RowContextCommand::NewFolder);
         }
-        if menu_row(ui, theme, "Refresh", "F5", !view.busy) {
+        if menu_row(ui, theme, Some(Icon::Refresh), "Refresh", "F5", !view.busy) {
             chosen = Some(RowContextCommand::Refresh);
         }
     }
-    ui.separator();
-    if menu_row(ui, theme, "Select all", "Ctrl+A", true) {
+    menu_separator(ui);
+    if menu_row(
+        ui,
+        theme,
+        Some(Icon::SelectAll),
+        "Select all",
+        "Ctrl+A",
+        true,
+    ) {
         chosen = Some(RowContextCommand::SelectAll);
     }
-    if menu_row(ui, theme, "Properties...", "Alt+I", true) {
+    if menu_row(ui, theme, Some(Icon::Info), "Properties...", "Alt+I", true) {
         chosen = Some(RowContextCommand::Info);
     }
 
@@ -252,27 +339,4 @@ pub(super) fn render_empty_context_menu(
         *action = Some(TableAction::BackgroundCommand(command));
         ui.close();
     }
-}
-
-fn menu_row(ui: &mut Ui, theme: &Theme, label: &str, shortcut: &str, enabled: bool) -> bool {
-    let mut clicked = false;
-    ui.add_enabled_ui(enabled, |ui| {
-        let mut btn = Button::new(RichText::new(label).color(if enabled {
-            theme.text
-        } else {
-            theme.text_off
-        }))
-        .fill(Color32::TRANSPARENT)
-        .stroke(Stroke::NONE)
-        .min_size(Vec2::new(MENU_W, MENU_ROW_H));
-        if !shortcut.is_empty() {
-            btn = btn.shortcut_text(RichText::new(shortcut).size(11.5).color(theme.text_2));
-        }
-        ui.with_layout(Layout::top_down_justified(Align::LEFT), |ui| {
-            if ui.add(btn).clicked() {
-                clicked = true;
-            }
-        });
-    });
-    clicked
 }

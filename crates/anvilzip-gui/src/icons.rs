@@ -25,11 +25,17 @@ pub enum Icon {
     Up,
     View,
     Warning,
+    Copy,
+    Paste,
+    NewFolder,
+    Rename,
+    Refresh,
+    SelectAll,
 }
 
 impl Icon {
     #[cfg(test)]
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 27] = [
         Self::Add,
         Self::Back,
         Self::Check,
@@ -51,6 +57,12 @@ impl Icon {
         Self::Up,
         Self::View,
         Self::Warning,
+        Self::Copy,
+        Self::Paste,
+        Self::NewFolder,
+        Self::Rename,
+        Self::Refresh,
+        Self::SelectAll,
     ];
 
     #[must_use]
@@ -77,6 +89,12 @@ impl Icon {
             Self::Up => "bytes://icons/up.svg",
             Self::View => "bytes://icons/view.svg",
             Self::Warning => "bytes://icons/warning.svg",
+            Self::Copy => "bytes://icons/copy.svg",
+            Self::Paste => "bytes://icons/paste.svg",
+            Self::NewFolder => "bytes://icons/newFolder.svg",
+            Self::Rename => "bytes://icons/rename.svg",
+            Self::Refresh => "bytes://icons/refresh.svg",
+            Self::SelectAll => "bytes://icons/selectAll.svg",
         }
     }
 
@@ -104,6 +122,12 @@ impl Icon {
             Self::Up => include_bytes!("../assets/icons/up.svg"),
             Self::View => include_bytes!("../assets/icons/view.svg"),
             Self::Warning => include_bytes!("../assets/icons/warning.svg"),
+            Self::Copy => include_bytes!("../assets/icons/copy.svg"),
+            Self::Paste => include_bytes!("../assets/icons/paste.svg"),
+            Self::NewFolder => include_bytes!("../assets/icons/newFolder.svg"),
+            Self::Rename => include_bytes!("../assets/icons/rename.svg"),
+            Self::Refresh => include_bytes!("../assets/icons/refresh.svg"),
+            Self::SelectAll => include_bytes!("../assets/icons/selectAll.svg"),
         }
     }
 

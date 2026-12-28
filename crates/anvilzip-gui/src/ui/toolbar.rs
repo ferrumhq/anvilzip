@@ -1,10 +1,9 @@
-use egui::{
-    Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Sense, Stroke, Ui, Vec2, pos2,
-};
+use egui::{Color32, CornerRadius, Frame, Margin, Sense, Stroke, Ui, Vec2, pos2};
 
 use crate::icons::{Icon, paint_settings_icon};
 use crate::settings::{GuiSettings, ToolbarStyle};
 use crate::theme::{Theme, size};
+use crate::ui::controls::{configure_menu, menu_row};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccentCommand {
@@ -272,20 +271,31 @@ fn show_extract_split_button(
 
     let arrow_resp = arrow_resp.on_hover_text("More extract options");
     if enabled {
-        egui::Popup::from_toggle_button_response(&arrow_resp).show(|ui| {
-            if menu_item(ui, "Extract here", "Alt+W", true) {
-                action = Some(ToolbarAction::ExtractHere);
-                ui.close();
-            }
-            if menu_item(ui, "Extract to subfolder", "", true) {
-                action = Some(ToolbarAction::ExtractToSubdir);
-                ui.close();
-            }
-            if menu_item(ui, "Extract to...", "Alt+E", true) {
-                action = Some(ToolbarAction::ExtractDialog);
-                ui.close();
-            }
-        });
+        egui::Popup::menu(&arrow_resp)
+            .gap(f32::from(size::MENU_PAD))
+            .show(|ui| {
+                configure_menu(ui);
+                for (icon, label, shortcut, command) in [
+                    (
+                        Some(Icon::Extract),
+                        "Extract here",
+                        "Alt+W",
+                        ToolbarAction::ExtractHere,
+                    ),
+                    (
+                        None,
+                        "Extract to subfolder",
+                        "",
+                        ToolbarAction::ExtractToSubdir,
+                    ),
+                    (None, "Extract to...", "Alt+E", ToolbarAction::ExtractDialog),
+                ] {
+                    if menu_row(ui, theme, icon, label, shortcut, true) {
+                        action = Some(command);
+                        ui.close();
+                    }
+                }
+            });
     }
 
     action
@@ -415,27 +425,4 @@ fn paint_command_icon(ui: &mut Ui, rect: egui::Rect, icon: CommandIcon, tint: Co
             paint_settings_icon(&mut child, rect.width(), tint);
         }
     }
-}
-
-fn menu_item(ui: &mut Ui, label: &str, shortcut: &str, enabled: bool) -> bool {
-    let mut clicked = false;
-    ui.add_enabled_ui(enabled, |ui| {
-        ui.horizontal(|ui| {
-            let btn = ui.add(
-                egui::Button::new(label)
-                    .fill(Color32::TRANSPARENT)
-                    .stroke(Stroke::NONE)
-                    .min_size(Vec2::new(165.0, 22.0)),
-            );
-            if btn.clicked() {
-                clicked = true;
-            }
-            if !shortcut.is_empty() {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new(shortcut).size(11.0).weak());
-                });
-            }
-        });
-    });
-    clicked
 }
