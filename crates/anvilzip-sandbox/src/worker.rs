@@ -5,6 +5,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use anvilzip_formats::age_envelope::is_age_stream;
 #[cfg(feature = "rar")]
 use anvilzip_formats::rar;
 use anvilzip_formats::single_stream::{self, StreamCodec};
@@ -23,6 +24,7 @@ use crate::ipc::{
     WorkerRequest, WorkerResponse, read_frame, write_entries_chunks_with_comment, write_frame,
 };
 use crate::platform::{apply_worker_sandbox, query_volume_space};
+use crate::worker_age;
 
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(50);
 const LIST_BUF_CAPACITY: usize = 64 * 1024;
@@ -164,15 +166,15 @@ fn open_archive_file(archive_path: &Path, inherited_handles: &[(PathBuf, u64)]) 
     Ok(File::open(archive_path)?)
 }
 
-fn resolve_container(
-    file: &mut File,
+pub(crate) fn resolve_container<R: io::Read + Seek>(
+    reader: &mut R,
     format_hint: Option<ArchiveFormat>,
 ) -> Result<detect::DetectedContainer> {
-    match detect::probe_reader(file) {
+    match detect::probe_reader(reader) {
         Ok(detected) => Ok(detected),
         Err(AnvilZipError::UnsupportedFormat(msg)) => match format_hint {
             Some(hint) => {
-                file.seek(SeekFrom::Start(0))?;
+                reader.seek(SeekFrom::Start(0))?;
                 Ok(detect::DetectedContainer {
                     format: hint,
                     offset: 0,
@@ -199,6 +201,11 @@ fn handle_list(
     password: Option<&str>,
 ) -> Result<(ArchiveFormat, Vec<EntryMetadata>, Option<Vec<u8>>)> {
     let mut file = open_archive_file(archive_path, inherited_handles)?;
+    // Checked first: a format hint from the name would send ciphertext to a tar parser.
+    if is_age_stream(&mut file)? {
+        let (format, entries) = worker_age::list(file, format, password)?;
+        return Ok((format, entries, None));
+    }
     let detected = resolve_container(&mut file, format)?;
     let offset_reader = OffsetReader::new(file, detected.offset)?;
     let reader = io::BufReader::with_capacity(LIST_BUF_CAPACITY, offset_reader);
@@ -291,6 +298,24 @@ fn handle_extract(
     let policy = ExtractionPolicy::from(policy_dto);
     let motw = source_motw_raw.and_then(MotwTag::from_raw);
     let mut file = open_archive_file(archive_path, inherited_handles)?;
+    let archive_name = archive_path.file_name().and_then(|n| n.to_str());
+
+    if is_age_stream(&mut file)? {
+        let archive_bytes = file.metadata()?.len();
+        let (format, stream) = worker_age::open(file, format, password)?;
+        let mut guard = build_extract_guard(
+            dest_root,
+            policy,
+            motw,
+            archive_bytes,
+            min_free_bytes,
+            report_progress,
+        )?;
+        let report = extract_stream_format(format, stream, archive_name, None, targets, &mut guard)
+            .map_err(worker_age::damaged_payload)?;
+        return Ok(ExtractSummary::from(report));
+    }
+
     let detected = resolve_container(&mut file, format)?;
 
     let shared_format = match detected.format {
@@ -327,7 +352,6 @@ fn handle_extract(
         report_progress,
     )?;
 
-    let archive_name = archive_path.file_name().and_then(|n| n.to_str());
     let report = extract_stream_format(
         detected.format,
         stream,

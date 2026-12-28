@@ -5,7 +5,7 @@ use std::iter;
 
 use age::scrypt;
 use age::secrecy::SecretString;
-use age::stream::{StreamReader, StreamWriter};
+pub use age::stream::{StreamReader, StreamWriter};
 use age::{DecryptError, Decryptor, Encryptor};
 use anvilzip_types::{AnvilZipError, Result};
 
