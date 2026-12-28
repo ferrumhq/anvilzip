@@ -1,11 +1,16 @@
-use egui::{Color32, CornerRadius, FontId, Frame, Margin, RichText, ScrollArea, Stroke, Ui};
+use egui::{
+    Color32, ColorImage, CornerRadius, FontId, Frame, Margin, RichText, ScrollArea, Stroke,
+    TextureHandle, TextureOptions, Ui, vec2,
+};
 
 use crate::fs_model::format_size;
 use crate::icons::Icon;
 use crate::security::MotwSummary;
 use crate::system_icons::{IconKey, SystemIconCache};
 use crate::theme::Theme;
-use crate::viewer::{BinaryPreview, ExternalCardPreview, HEX_DUMP_HEADER, format_hex_dump_lines};
+use crate::viewer::{
+    BinaryPreview, ExternalCardPreview, HEX_DUMP_HEADER, ImagePreview, format_hex_dump_lines,
+};
 
 pub struct BinaryUiState {
     hex_lines: Vec<String>,
@@ -176,6 +181,71 @@ fn render_hex_dump(ui: &mut Ui, theme: &Theme, hex_lines: &[String]) {
                         });
                 });
         });
+}
+
+const IMAGE_CAPTION_HEIGHT: f32 = 28.0;
+const MIN_IMAGE_HEIGHT: f32 = 120.0;
+
+pub struct ImageUiState {
+    /// Pixels waiting for the first frame, which turns them into `texture`.
+    pending: Option<ColorImage>,
+    texture: Option<TextureHandle>,
+}
+
+impl ImageUiState {
+    #[must_use]
+    pub fn new(preview: &mut ImagePreview) -> Self {
+        let pixels = &mut preview.pixels;
+        // The broker guarantees `rgba.len() == width * height * 4`.
+        let size = [pixels.width as usize, pixels.height as usize];
+        let rgba = std::mem::take(&mut pixels.rgba);
+        Self {
+            pending: Some(ColorImage::from_rgba_unmultiplied(size, &rgba)),
+            texture: None,
+        }
+    }
+}
+
+pub fn show_image_panel(
+    ui: &mut Ui,
+    theme: &Theme,
+    preview: &ImagePreview,
+    motw: &MotwSummary,
+    state: &mut ImageUiState,
+) {
+    if let MotwSummary::Present { zone_label } = motw {
+        render_motw_warning(ui, theme, zone_label);
+        ui.add_space(8.0);
+    }
+    if let Some(image) = state.pending.take() {
+        state.texture = Some(ui.ctx().load_texture(
+            "viewer_image_preview",
+            image,
+            TextureOptions::LINEAR,
+        ));
+    }
+    let Some(texture) = &state.texture else {
+        return;
+    };
+
+    // One texel per physical pixel is the upper bound, so small images stay sharp.
+    let natural = texture.resolution_vec2() / ui.ctx().pixels_per_point();
+    let room = vec2(
+        ui.available_width(),
+        (ui.available_height() - IMAGE_CAPTION_HEIGHT).max(MIN_IMAGE_HEIGHT),
+    );
+    let scale = (room.x / natural.x).min(room.y / natural.y).min(1.0);
+    ui.vertical_centered(|ui| {
+        ui.image((texture.id(), natural * scale));
+        ui.label(
+            RichText::new(format!(
+                "{}  •  {} × {}",
+                preview.format_label, preview.pixels.source_width, preview.pixels.source_height
+            ))
+            .size(12.0)
+            .color(theme.text_2),
+        );
+    });
 }
 
 pub fn show_external_card_panel(

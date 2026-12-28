@@ -160,28 +160,20 @@ fn classifies_executables_media_pdf_office_images_and_svg() {
             note: None,
         }
     );
-    let image_note = Some(
-        "Images are not decoded inside the main GUI process for security; open externally to view."
-            .to_owned(),
-    );
     assert_eq!(
         classify_preview_kind(
             "photo.png",
             1024,
             &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
         ),
-        PreviewKind::ExternalCard {
-            category: ExternalCategory::Image,
+        PreviewKind::Image {
             format_label: "PNG Image",
-            note: image_note.clone(),
         }
     );
     assert_eq!(
         classify_preview_kind("photo.webp", 256, b"not-a-valid-header"),
-        PreviewKind::ExternalCard {
-            category: ExternalCategory::Image,
+        PreviewKind::Image {
             format_label: "Image",
-            note: image_note,
         }
     );
     let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="12"></svg>"#;
