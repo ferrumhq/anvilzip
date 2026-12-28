@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod age_envelope;
 pub mod cab;
 pub mod common;
 pub mod detect;
