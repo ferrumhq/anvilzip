@@ -280,10 +280,13 @@ pub fn toggle(ui: &mut Ui, theme: &Theme, on: &mut bool, label: &str) -> Respons
     let mut painter = ui.painter().clone();
     painter.set_opacity(1.0);
     let galley = painter.layout(label.to_owned(), font, ink, room);
-    let desired = vec2(
-        text_x + galley.size().x,
-        galley.size().y.max(size::CONTROL_H),
-    );
+    // Without a label only the track takes room, so it lines up with other controls.
+    let width = if label.is_empty() {
+        track_w
+    } else {
+        text_x + galley.size().x
+    };
+    let desired = vec2(width, galley.size().y.max(size::CONTROL_H));
     let (rect, mut response) = ui.allocate_exact_size(desired, Sense::click());
     if response.clicked() {
         *on = !*on;

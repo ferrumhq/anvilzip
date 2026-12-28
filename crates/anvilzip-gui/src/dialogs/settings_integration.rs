@@ -17,7 +17,7 @@ use crate::ui::controls::{primary_button, secondary_button};
 use crate::ui::throttled_spinner;
 
 /// Tallest the tab grows; shorter windows scroll the body above the action bar.
-const TAB_HEIGHT: f32 = 400.0;
+pub(super) const TAB_HEIGHT: f32 = 400.0;
 const APPLYING: &str = "Applying changes...";
 
 struct IntegrationApplyOutcome {
@@ -521,4 +521,43 @@ fn integration_checkbox(
         )
     })
     .inner
+}
+
+#[cfg(test)]
+mod tests {
+    use egui::{CentralPanel, Context, Pos2, RawInput, Rect, vec2};
+
+    use super::*;
+    use crate::theme::LIGHT;
+
+    #[test]
+    fn integration_tab_fits_the_settings_window() {
+        const WIDTH: f32 = 520.0;
+        let mut state = IntegrationTabState {
+            draft: IntegrationConfig::recommended_defaults(),
+            setup_mode: true,
+            ..IntegrationTabState::default()
+        };
+        let ctx = Context::default();
+        LIGHT.apply_to_ctx(&ctx, false);
+        let mut width = 0.0;
+        for _ in 0..3 {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 900.0))),
+                ..RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                CentralPanel::default().show(ui, |ui| {
+                    ui.allocate_ui(vec2(WIDTH, 800.0), |ui| {
+                        ui.set_width(WIDTH);
+                        render_integration_body(ui, &LIGHT, &mut state, false);
+                        render_action_bar(ui, &ctx, &LIGHT, &mut state, false);
+                        width = ui.min_rect().width();
+                    });
+                });
+            });
+            output.textures_delta.clear();
+        }
+        assert!(width <= WIDTH + 0.5, "{width}");
+    }
 }

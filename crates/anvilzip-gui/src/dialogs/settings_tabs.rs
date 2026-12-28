@@ -1,8 +1,11 @@
+//! The `General` list of the Settings window.
+
 use egui::{
-    Button, Color32, Context, CornerRadius, DragValue, Frame, Margin, RichText, ScrollArea, Slider,
-    Stroke, Ui, Vec2,
+    Align, Color32, Context, CornerRadius, DragValue, Frame, Label, Layout, Margin, RichText, Role,
+    ScrollArea, Slider, Stroke, Ui, Vec2, WidgetInfo, vec2,
 };
 
+use super::add_fields::field_note;
 use super::settings::{SecurityCheckState, SettingsDialogState};
 use crate::fs_model::display_clean_path;
 use crate::icons::Icon;
@@ -12,22 +15,102 @@ use crate::settings::{
     DefaultArchiveFormat, DefaultCompressionLevel, DefaultConflictPolicy, GuiSettings, TRASH_NAME,
     ThemeMode, ToolbarStyle,
 };
-use crate::theme::Theme;
-use crate::ui::controls::secondary_button;
+use crate::theme::{Theme, size};
+use crate::ui::controls::{dropdown, option_row, secondary_button, toggle};
 use crate::ui::throttled_spinner;
 
-pub(super) fn render_interface_tab(
+const ROW_HEIGHT: f32 = 36.0;
+const CONTROL_WIDTH: f32 = 200.0;
+/// Keeps the floating scroll bar off the right-aligned controls.
+const SCROLL_BAR_ROOM: f32 = 12.0;
+
+pub(super) fn render_general_tab(
+    ui: &mut Ui,
+    ctx: &Context,
+    theme: &Theme,
+    settings: &mut GuiSettings,
+    system_accent: Option<Color32>,
+    state: &mut SettingsDialogState,
+) -> bool {
+    ScrollArea::vertical()
+        .id_salt("settings_general")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width() - SCROLL_BAR_ROOM);
+            let mut changed = appearance_group(ui, theme, settings, system_accent);
+            ui.separator();
+            changed |= files_group(ui, theme, settings);
+            ui.separator();
+            changed |= archiving_group(ui, theme, settings);
+            ui.separator();
+            changed |= extraction_group(ui, theme, settings);
+            ui.separator();
+            changed |= security_group(ui, ctx, theme, settings, state);
+            changed
+        })
+        .inner
+}
+
+/// A label on the left and its control on the right.
+fn setting_row<R>(ui: &mut Ui, theme: &Theme, label: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.horizontal(|ui| {
+        ui.set_min_height(ROW_HEIGHT);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let out = add(ui);
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add(Label::new(RichText::new(label).color(theme.text)).wrap());
+            });
+            out
+        })
+        .inner
+    })
+    .inner
+}
+
+fn toggle_row(ui: &mut Ui, theme: &Theme, label: &str, on: &mut bool) -> bool {
+    setting_row(ui, theme, label, |ui| {
+        let response = toggle(ui, theme, on, "");
+        let checked = *on;
+        response.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, checked, label));
+        response.changed()
+    })
+}
+
+fn choice_row<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    theme: &Theme,
+    label: &str,
+    current: &mut T,
+    choices: &[(T, &str)],
+) -> bool {
+    setting_row(ui, theme, label, |ui| {
+        let selected = choices
+            .iter()
+            .find(|(value, _)| value == current)
+            .map_or("", |&(_, text)| text);
+        let mut changed = false;
+        dropdown(ui, theme, label, selected, CONTROL_WIDTH, |ui| {
+            for &(value, text) in choices {
+                if option_row(ui, theme, text, *current == value) && *current != value {
+                    *current = value;
+                    changed = true;
+                }
+            }
+        });
+        changed
+    })
+}
+
+fn appearance_group(
     ui: &mut Ui,
     theme: &Theme,
     settings: &mut GuiSettings,
     system_accent: Option<Color32>,
 ) -> bool {
-    let mut changed = false;
-    ui.label(RichText::new("Theme").color(theme.text_2));
-    ui.add_space(4.0);
-    changed |= segmented_row(
+    let mut changed = choice_row(
         ui,
         theme,
+        "Theme",
         &mut settings.theme_mode,
         &[
             (ThemeMode::System, "System"),
@@ -35,30 +118,26 @@ pub(super) fn render_interface_tab(
             (ThemeMode::Dark, "Dark"),
         ],
     );
-    ui.add_space(10.0);
-
-    ui.horizontal(|ui| {
-        changed |= ui
-            .checkbox(&mut settings.use_system_accent, "Use system accent color")
-            .changed();
+    changed |= setting_row(ui, theme, "Use system accent color", |ui| {
+        let on = &mut settings.use_system_accent;
+        let response = toggle(ui, theme, on, "");
+        let checked = *on;
+        response.widget_info(|| {
+            WidgetInfo::selected(Role::CheckBox, true, checked, "Use system accent color")
+        });
         if let Some(swatch) = system_accent {
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
             ui.painter().rect_filled(rect, 3.0, swatch);
         } else {
-            ui.label(
-                RichText::new("(using default)")
-                    .size(12.0)
-                    .color(theme.text_2),
-            );
+            let note = RichText::new("(using default)").size(12.0);
+            ui.label(note.color(theme.text_2));
         }
+        response.changed()
     });
-    ui.add_space(10.0);
-
-    ui.label(RichText::new("Toolbar labels").color(theme.text_2));
-    ui.add_space(4.0);
-    changed |= segmented_row(
+    changed |= choice_row(
         ui,
         theme,
+        "Toolbar labels",
         &mut settings.toolbar_style,
         &[
             (ToolbarStyle::LabelsBelow, "Below"),
@@ -66,87 +145,130 @@ pub(super) fn render_interface_tab(
             (ToolbarStyle::IconsOnly, "Hidden"),
         ],
     );
-    ui.add_space(10.0);
-
-    changed |= ui
-        .checkbox(&mut settings.compact_rows, "Compact list rows")
-        .changed();
-    ui.add_space(10.0);
-
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("Scroll speed").color(theme.text_2));
-        changed |= ui
-            .add(Slider::new(&mut settings.scroll_speed, 1..=8).suffix("x"))
-            .changed();
+    changed |= toggle_row(ui, theme, "Compact list rows", &mut settings.compact_rows);
+    changed |= setting_row(ui, theme, "Scroll speed", |ui| {
+        let size = vec2(CONTROL_WIDTH, size::CONTROL_H);
+        // A slider mirrors itself in the right-to-left row without a layout of its own.
+        ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
+            ui.add(Slider::new(&mut settings.scroll_speed, 1..=8).suffix("x"))
+                .changed()
+        })
+        .inner
     });
     changed
 }
 
-pub(super) fn render_behavior_tab(ui: &mut Ui, theme: &Theme, settings: &mut GuiSettings) -> bool {
-    let mut changed = false;
-    ui.label(RichText::new("File browser").strong().color(theme.text));
-    ui.add_space(6.0);
-    changed |= ui
-        .checkbox(
-            &mut settings.show_hidden_files,
-            "Show hidden files and folders",
-        )
-        .changed();
-    ui.add_space(4.0);
-    changed |= ui
-        .checkbox(
-            &mut settings.auto_folder_sizes,
-            "Automatically calculate folder sizes in background",
-        )
-        .changed();
-    ui.add_space(12.0);
-
-    ui.label(RichText::new("Deletion").strong().color(theme.text));
-    ui.add_space(6.0);
-    changed |= ui
-        .checkbox(
-            &mut settings.delete_to_trash,
-            "Move deleted files to Recycle Bin / Trash",
-        )
-        .changed();
-    ui.add_space(4.0);
-    changed |= ui
-        .checkbox(
-            &mut settings.confirm_delete,
-            "Confirm before deleting files",
-        )
-        .changed();
-    ui.add_space(4.0);
-    ui.label(
-        RichText::new("Tip: hold Shift+Del to permanently delete even when Trash is enabled.")
-            .size(11.5)
-            .color(theme.text_2),
+fn files_group(ui: &mut Ui, theme: &Theme, settings: &mut GuiSettings) -> bool {
+    let mut changed = toggle_row(
+        ui,
+        theme,
+        "Show hidden files and folders",
+        &mut settings.show_hidden_files,
     );
-    ui.add_space(12.0);
-
-    ui.label(RichText::new("Extraction").strong().color(theme.text));
-    ui.add_space(6.0);
-    changed |= render_default_extract_dir(ui, theme, settings);
-    ui.add_space(6.0);
-    changed |= ui
-        .checkbox(
-            &mut settings.delete_archive_after_extract,
-            format!("Move the archive to the {TRASH_NAME} after extracting"),
-        )
-        .changed();
+    changed |= toggle_row(
+        ui,
+        theme,
+        "Automatically calculate folder sizes in background",
+        &mut settings.auto_folder_sizes,
+    );
+    changed |= toggle_row(
+        ui,
+        theme,
+        "Move deleted files to Recycle Bin / Trash",
+        &mut settings.delete_to_trash,
+    );
+    changed |= toggle_row(
+        ui,
+        theme,
+        "Confirm before deleting files",
+        &mut settings.confirm_delete,
+    );
+    field_note(
+        ui,
+        theme,
+        "Tip: hold Shift+Del to permanently delete even when Trash is enabled.",
+    );
     changed
 }
 
-fn render_default_extract_dir(ui: &mut Ui, theme: &Theme, settings: &mut GuiSettings) -> bool {
-    let mut changed = false;
-    ui.label(RichText::new("Default destination folder").color(theme.text_2));
-    let shown = settings
-        .default_extract_dir
-        .as_deref()
-        .map_or_else(|| "Next to the archive".to_owned(), display_clean_path);
-    ui.add(egui::Label::new(RichText::new(&shown).color(theme.text)).truncate())
-        .on_hover_text(&shown);
-    ui.horizontal(|ui| {
+fn archiving_group(ui: &mut Ui, theme: &Theme, settings: &mut GuiSettings) -> bool {
+    let mut changed = choice_row(
+        ui,
+        theme,
+        "Default archive format",
+        &mut settings.default_archive_format,
+        &[
+            (DefaultArchiveFormat::Zip, ".zip"),
+            (DefaultArchiveFormat::SevenZ, ".7z"),
+            (DefaultArchiveFormat::TarZst, ".tar.zst"),
+            (DefaultArchiveFormat::Tar, ".tar"),
+        ],
+    );
+    changed |= choice_row(
+        ui,
+        theme,
+        "Default compression level",
+        &mut settings.default_compression_level,
+        &[
+            (DefaultCompressionLevel::Store, "Store"),
+            (DefaultCompressionLevel::Fast, "Fast"),
+            (DefaultCompressionLevel::Normal, "Normal"),
+            (DefaultCompressionLevel::Maximum, "Maximum"),
+        ],
+    );
+    changed |= setting_row(ui, theme, "Worker threads (0 = Auto)", |ui| {
+        let threads = DragValue::new(&mut settings.default_threads).range(0..=max_pack_threads());
+        ui.add(threads).changed()
+    });
+    changed |= toggle_row(
+        ui,
+        theme,
+        "Test archive integrity after creation by default",
+        &mut settings.default_test_after_pack,
+    );
+    changed
+}
+
+fn extraction_group(ui: &mut Ui, theme: &Theme, settings: &mut GuiSettings) -> bool {
+    let mut changed = default_folder_rows(ui, theme, settings);
+    changed |= toggle_row(
+        ui,
+        theme,
+        &format!("Move the archive to the {TRASH_NAME} after extracting"),
+        &mut settings.delete_archive_after_extract,
+    );
+    changed |= choice_row(
+        ui,
+        theme,
+        "If a file already exists",
+        &mut settings.default_conflict_policy,
+        &[
+            (DefaultConflictPolicy::Ask, "Ask"),
+            (DefaultConflictPolicy::Skip, "Skip existing"),
+            (DefaultConflictPolicy::Overwrite, "Overwrite"),
+        ],
+    );
+    changed |= toggle_row(
+        ui,
+        theme,
+        "Open destination folder after extraction",
+        &mut settings.open_destination_after_extract,
+    );
+    changed
+}
+
+fn default_folder_rows(ui: &mut Ui, theme: &Theme, settings: &mut GuiSettings) -> bool {
+    let changed = setting_row(ui, theme, "Default destination folder", |ui| {
+        let mut changed = false;
+        let has_dir = settings.default_extract_dir.is_some();
+        let clear = ui.add_enabled_ui(has_dir, |ui| secondary_button(ui, theme, "Clear", None));
+        let clear = clear
+            .inner
+            .on_disabled_hover_text("No default folder is set.");
+        if clear.clicked() {
+            settings.default_extract_dir = None;
+            changed = true;
+        }
         if secondary_button(ui, theme, "Choose...", None).clicked() {
             let mut picker = rfd::FileDialog::new().set_title("Default extraction folder");
             if let Some(dir) = settings.default_extract_dir.as_deref() {
@@ -157,141 +279,48 @@ fn render_default_extract_dir(ui: &mut Ui, theme: &Theme, settings: &mut GuiSett
                 changed = true;
             }
         }
-        let has_dir = settings.default_extract_dir.is_some();
-        let clear = ui.add_enabled_ui(has_dir, |ui| secondary_button(ui, theme, "Clear", None));
-        let clear = clear
-            .inner
-            .on_disabled_hover_text("No default folder is set.");
-        if clear.clicked() {
-            settings.default_extract_dir = None;
-            changed = true;
-        }
+        changed
     });
+    let shown = settings
+        .default_extract_dir
+        .as_deref()
+        .map_or_else(|| "Next to the archive".to_owned(), display_clean_path);
+    let shown = RichText::new(shown).size(12.0).color(theme.text_2);
+    ui.add(Label::new(shown).truncate());
     changed
 }
 
-pub(super) fn render_archiving_tab(ui: &mut Ui, theme: &Theme, settings: &mut GuiSettings) -> bool {
-    let mut changed = false;
-    ui.label(
-        RichText::new("Creation defaults")
-            .strong()
-            .color(theme.text),
-    );
-    ui.add_space(6.0);
-    ui.label(RichText::new("Default archive format").color(theme.text_2));
-    ui.add_space(4.0);
-    changed |= segmented_row(
-        ui,
-        theme,
-        &mut settings.default_archive_format,
-        &[
-            (DefaultArchiveFormat::Zip, ".zip"),
-            (DefaultArchiveFormat::SevenZ, ".7z"),
-            (DefaultArchiveFormat::TarZst, ".tar.zst"),
-            (DefaultArchiveFormat::Tar, ".tar"),
-        ],
-    );
-    ui.add_space(8.0);
-    ui.label(RichText::new("Default compression level").color(theme.text_2));
-    ui.add_space(4.0);
-    changed |= segmented_row(
-        ui,
-        theme,
-        &mut settings.default_compression_level,
-        &[
-            (DefaultCompressionLevel::Store, "Store"),
-            (DefaultCompressionLevel::Fast, "Fast"),
-            (DefaultCompressionLevel::Normal, "Normal"),
-            (DefaultCompressionLevel::Maximum, "Maximum"),
-        ],
-    );
-    ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("Worker threads (0 = Auto)").color(theme.text_2));
-        changed |= ui
-            .add(DragValue::new(&mut settings.default_threads).range(0..=max_pack_threads()))
-            .changed();
-    });
-    ui.add_space(6.0);
-    changed |= ui
-        .checkbox(
-            &mut settings.default_test_after_pack,
-            "Test archive integrity after creation by default",
-        )
-        .changed();
-
-    ui.add_space(12.0);
-    ui.label(
-        RichText::new("Extraction defaults")
-            .strong()
-            .color(theme.text),
-    );
-    ui.add_space(6.0);
-    ui.label(RichText::new("If a file already exists").color(theme.text_2));
-    ui.add_space(4.0);
-    changed |= segmented_row(
-        ui,
-        theme,
-        &mut settings.default_conflict_policy,
-        &[
-            (DefaultConflictPolicy::Ask, "Ask"),
-            (DefaultConflictPolicy::Skip, "Skip existing"),
-            (DefaultConflictPolicy::Overwrite, "Overwrite"),
-        ],
-    );
-    ui.add_space(8.0);
-    changed |= ui
-        .checkbox(
-            &mut settings.open_destination_after_extract,
-            "Open destination folder after extraction",
-        )
-        .changed();
-    changed
-}
-
-pub(super) fn render_security_tab(
+fn security_group(
     ui: &mut Ui,
     ctx: &Context,
     theme: &Theme,
     settings: &mut GuiSettings,
     state: &mut SettingsDialogState,
 ) -> bool {
-    let mut changed = false;
-    ui.label(
-        RichText::new("Extraction security")
-            .strong()
-            .color(theme.text),
+    let mut changed = toggle_row(
+        ui,
+        theme,
+        "Propagate Mark-of-the-Web (Zone.Identifier)",
+        &mut settings.propagate_motw,
     );
-    ui.add_space(6.0);
-    changed |= ui
-        .checkbox(
-            &mut settings.propagate_motw,
-            "Propagate Mark-of-the-Web (Zone.Identifier)",
-        )
-        .changed();
-    changed |= ui
-        .checkbox(
-            &mut settings.strict_extract_quotas,
-            "Use strict zip-bomb quotas (128 MiB/file, 512 MiB total, 50x ratio)",
-        )
-        .changed();
-    changed |= ui
-        .checkbox(
-            &mut settings.allow_degraded_sandbox,
-            "Allow degraded OS sandbox if strict isolation is unavailable",
-        )
-        .changed();
+    changed |= toggle_row(
+        ui,
+        theme,
+        "Use strict zip-bomb quotas (128 MiB/file, 512 MiB total, 50x ratio)",
+        &mut settings.strict_extract_quotas,
+    );
+    changed |= toggle_row(
+        ui,
+        theme,
+        "Allow degraded OS sandbox if strict isolation is unavailable",
+        &mut settings.allow_degraded_sandbox,
+    );
     if settings.allow_degraded_sandbox {
-        ui.label(
-            RichText::new("Warning: enables fallback when full OS sandboxing cannot initialize.")
-                .size(11.5)
-                .color(theme.danger),
-        );
+        let text = "Warning: enables fallback when full OS sandboxing cannot initialize.";
+        ui.add(Label::new(RichText::new(text).size(11.5).color(theme.danger)).wrap());
     }
 
-    ui.add_space(10.0);
-    ui.label(RichText::new("OS Sandbox").strong().color(theme.text));
-    ui.add_space(4.0);
+    ui.add_space(6.0);
     Frame::NONE
         .fill(theme.panel)
         .stroke(Stroke::new(1.0, theme.line))
@@ -383,37 +412,4 @@ fn render_security_outcome(ui: &mut Ui, theme: &Theme, security: &SecurityCheckS
                 });
         }
     }
-}
-
-fn segmented_row<T: Copy + PartialEq>(
-    ui: &mut Ui,
-    theme: &Theme,
-    current: &mut T,
-    options: &[(T, &str)],
-) -> bool {
-    let mut changed = false;
-    ui.horizontal(|ui| {
-        for &(value, label) in options {
-            let selected = *current == value;
-            let fill = if selected {
-                theme.accent
-            } else {
-                theme.control
-            };
-            let text_color = if selected {
-                theme.on_accent
-            } else {
-                theme.text
-            };
-            let btn = Button::new(RichText::new(label).color(text_color))
-                .fill(fill)
-                .stroke(Stroke::new(1.0, theme.line_strong))
-                .corner_radius(CornerRadius::same(4));
-            if ui.add(btn).clicked() && !selected {
-                *current = value;
-                changed = true;
-            }
-        }
-    });
-    changed
 }
