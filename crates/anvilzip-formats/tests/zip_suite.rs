@@ -4,13 +4,13 @@ use std::sync::atomic::AtomicBool;
 
 use anvilzip_formats::SharedOffsetFile;
 use anvilzip_formats::pack::{
-    PackMethod, PackOptions, ZipEncryption, ZipMode, pack_inputs_to_file,
+    PackMethod, PackOptions, ZipEncryption, ZipMode, pack_inputs_to_file, validate_pack_options,
 };
 use anvilzip_formats::zip::{
     ZipPackOptions, extract_file, extract_file_with_password, extract_one_from_file_with_password,
     extract_one_from_reader, extract_one_from_reader_with_password, extract_reader,
     extract_reader_with_password, extract_shared_file_with_password, list_file, list_reader,
-    pack_directory,
+    list_reader_with_comment, pack_directory,
 };
 use anvilzip_guard::{ExtractionPolicy, GuardContext};
 use anvilzip_types::{AnvilZipError, CompressionMethod, EntryKind, QuotaKind, SafeRelativePath};
@@ -1251,6 +1251,7 @@ fn encrypted_zip_roundtrips_both_ciphers_with_unicode_passwords()
                 include_root: false,
                 password: Some(Zeroizing::new(password.to_owned())),
                 zip_encryption: encryption,
+                comment: None,
             };
             pack_inputs_to_file(
                 std::slice::from_ref(&source),
@@ -1303,6 +1304,50 @@ fn encrypted_zip_roundtrips_both_ciphers_with_unicode_passwords()
                 .is_err()
             );
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn zip_comment_bytes_are_written_and_read_with_and_without_encryption()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = TempDir::new()?;
+    let input = temp.path().join("input.txt");
+    fs::write(&input, b"data")?;
+    let comment = b"raw \xff\xfe\r\n second line".to_vec();
+
+    for password in [None, Some("pw")] {
+        let archive = temp.path().join("commented.zip");
+        let mut opts = PackOptions {
+            method: PackMethod::Zip {
+                mode: ZipMode::Deflate,
+                level: None,
+            },
+            threads: None,
+            include_root: false,
+            password: password.map(|p: &str| Zeroizing::new(p.to_owned())),
+            zip_encryption: ZipEncryption::Aes256,
+            comment: Some(comment.clone()),
+        };
+        pack_inputs_to_file(
+            std::slice::from_ref(&input),
+            &archive,
+            &opts,
+            &AtomicBool::new(false),
+            |_| {},
+        )?;
+        let (entries, read) = list_reader_with_comment(fs::File::open(&archive)?)?;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(read, Some(comment.clone()));
+
+        opts.comment = Some(b"evil PK\x05\x06 tail".to_vec());
+        assert!(validate_pack_options(&opts).is_err());
+        opts.comment = Some(vec![b'a'; 65_536]);
+        assert!(validate_pack_options(&opts).is_err());
+        opts.comment = Some(b"ok".to_vec());
+        opts.method = PackMethod::Tar;
+        opts.password = None;
+        assert!(validate_pack_options(&opts).is_err());
     }
     Ok(())
 }

@@ -762,6 +762,7 @@ fn pack_opts(method: PackMethod) -> PackOptions {
         include_root: false,
         password: None,
         zip_encryption: ZipEncryption::Aes256,
+        comment: None,
     }
 }
 

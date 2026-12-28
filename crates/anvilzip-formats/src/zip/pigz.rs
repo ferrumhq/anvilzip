@@ -547,7 +547,7 @@ mod tests {
         assert_eq!(written, data.len() as u64);
         zip.finish_raw_entry(handle, crc, written)
             .expect("finish entry");
-        zip.finish().expect("finish zip");
+        zip.finish(&[]).expect("finish zip");
 
         let mut expected_crc = Crc::new();
         expected_crc.update(data);

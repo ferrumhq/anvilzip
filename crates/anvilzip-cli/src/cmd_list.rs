@@ -1,7 +1,9 @@
 use std::io;
 
 use anvilzip_sandbox::{Broker, CancelHandle, SandboxConfig};
-use anvilzip_types::{AnvilZipError, CompressionMethod, EntryKind, EntryMetadata, Result};
+use anvilzip_types::{
+    AnvilZipError, CompressionMethod, EntryKind, EntryMetadata, Result, sanitize_comment,
+};
 use zeroize::Zeroizing;
 
 use crate::cli::{ListArgs, mib_to_bytes};
@@ -26,13 +28,15 @@ pub fn run(args: &ListArgs) -> Result<()> {
     let cancel = CancelHandle::new();
     install_broker_cancel(&cancel);
     let broker = Broker::new(config);
-    let (_resolved_format, entries) = broker.list_auto_with_cancel(
+    let listing = broker.list_listing_with_cancel(
         &args.archive,
         None,
         args.password.clone().map(Zeroizing::new),
         Some(&cancel),
     )?;
+    let entries = listing.entries;
 
+    // The JSON root is an array of entries, so the comment is printed in text mode only.
     if args.json {
         let json = serde_json::to_string_pretty(&entries).map_err(|err| {
             AnvilZipError::Io(io::Error::new(
@@ -44,8 +48,19 @@ pub fn run(args: &ListArgs) -> Result<()> {
         return Ok(());
     }
 
+    if let Some(comment) = listing.comment.as_deref() {
+        print_comment(comment);
+    }
     print_table(&entries);
     Ok(())
+}
+
+fn print_comment(raw: &[u8]) {
+    println!("Comment:");
+    for line in sanitize_comment(raw).lines() {
+        println!("  {line}");
+    }
+    println!();
 }
 
 fn print_table(entries: &[EntryMetadata]) {

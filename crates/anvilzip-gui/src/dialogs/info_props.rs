@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use anvilzip_types::{ArchiveFormat, CompressionMethod};
-use egui::{CornerRadius, Frame, Grid, Margin, RichText, Stroke, Ui};
+use egui::{CornerRadius, Frame, Grid, Margin, RichText, ScrollArea, Stroke, Ui};
 
 use super::info::{InfoTarget, LocalFolderSizeState};
 use crate::fs_model::{ArchiveStats, Location, RowKind, format_size, format_timestamp};
@@ -104,6 +104,27 @@ pub(super) fn render_properties_section(
                     }
                 });
         });
+        if let InfoTarget::OpenArchive {
+            comment: Some(comment),
+            ..
+        } = target
+        {
+            render_comment(ui, theme, comment);
+        }
+    });
+}
+
+/// Untrusted text: a plain, selectable label with no links or markup.
+fn render_comment(ui: &mut Ui, theme: &Theme, comment: &str) {
+    ui.add_space(10.0);
+    section_frame(ui, theme, "Comment", |ui| {
+        ScrollArea::vertical()
+            .id_salt("info_archive_comment")
+            .max_height(140.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.add(egui::Label::new(RichText::new(comment).color(theme.text)).wrap());
+            });
     });
 }
 

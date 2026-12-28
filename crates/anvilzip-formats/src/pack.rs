@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use anvilzip_types::{AnvilZipError, Result, SafeRelativePath};
+use anvilzip_types::{AnvilZipError, MAX_COMMENT_BYTES, Result, SafeRelativePath};
 use tempfile::{Builder, NamedTempFile};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -72,6 +72,8 @@ pub struct PackOptions {
     pub password: Option<Zeroizing<String>>,
     /// Applies to `.zip` only; `.7z` always uses AES-256.
     pub zip_encryption: ZipEncryption,
+    /// Raw archive comment, written to `.zip` only and never re-encoded.
+    pub comment: Option<Vec<u8>>,
 }
 
 impl fmt::Debug for PackOptions {
@@ -82,6 +84,7 @@ impl fmt::Debug for PackOptions {
             .field("include_root", &self.include_root)
             .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
             .field("zip_encryption", &self.zip_encryption)
+            .field("comment_bytes", &self.comment.as_ref().map(Vec::len))
             .finish()
     }
 }
@@ -211,7 +214,29 @@ pub fn validate_pack_options(opts: &PackOptions) -> Result<()> {
         PackMethod::TarBz2 { level } => check_level(level, 1, ".tar.bz2")?,
     }
 
+    validate_comment(opts)?;
     validate_encryption(opts)
+}
+
+fn validate_comment(opts: &PackOptions) -> Result<()> {
+    let Some(comment) = opts.comment.as_deref() else {
+        return Ok(());
+    };
+    if !matches!(opts.method, PackMethod::Zip { .. }) {
+        return Err(invalid_input(
+            "comments are only supported in .zip archives",
+        ));
+    }
+    if comment.len() > MAX_COMMENT_BYTES {
+        return Err(invalid_input("the .zip comment is longer than 65535 bytes"));
+    }
+    // Readers search backwards for this signature, so it would hide the real end record.
+    if comment.windows(4).any(|w| w == b"PK\x05\x06") {
+        return Err(invalid_input(
+            "the .zip comment must not contain an end-of-archive signature",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_encryption(opts: &PackOptions) -> Result<()> {
@@ -401,6 +426,7 @@ fn write_entries<W: Write + Seek>(
             if let Some(threads) = opts.threads {
                 zip_opts.threads = threads;
             }
+            let comment = opts.comment.as_deref().unwrap_or_default();
             match opts.password.as_deref() {
                 Some(password) => zip::pack_entries_encrypted(
                     writer,
@@ -408,8 +434,9 @@ fn write_entries<W: Write + Seek>(
                     &zip_opts,
                     opts.zip_encryption,
                     password,
+                    comment,
                 ),
-                None => zip::pack_entries_to_writer(writer, entries, &zip_opts),
+                None => zip::pack_entries_with_comment(writer, entries, &zip_opts, comment),
             }
         }
         PackMethod::SevenZ {
@@ -692,6 +719,7 @@ mod tests {
             include_root: true,
             password: None,
             zip_encryption: ZipEncryption::Aes256,
+            comment: None,
         }
     }
 

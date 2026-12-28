@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use anvilzip_types::{ArchiveFormat, strip_archive_suffix};
+use anvilzip_types::{ArchiveFormat, MAX_COMMENT_BYTES, strip_archive_suffix};
 use egui::text::{CCursor, CCursorRange};
 use egui::{
     Align, Button, Context, CornerRadius, Id, Key, Layout, Modal, RichText, Stroke, TextEdit, Ui,
@@ -143,6 +143,8 @@ pub struct AddDialogState {
     pub confirm_password: Zeroizing<String>,
     /// Opt-in `ZipCrypto` for `.zip`, so that Windows Explorer can open it.
     pub zip_legacy: bool,
+    /// Archive comment, used for `.zip` only.
+    pub comment: String,
     pub reveal_password: bool,
     pub password_expanded: bool,
     pub threads: usize,
@@ -178,6 +180,7 @@ impl AddDialogState {
             password: Zeroizing::new(String::new()),
             confirm_password: Zeroizing::new(String::new()),
             zip_legacy: false,
+            comment: String::new(),
             reveal_password: false,
             password_expanded: false,
             threads,
@@ -289,6 +292,15 @@ impl AddDialogState {
             None
         };
 
+        let comment = (self.format == ArchiveFormat::Zip && !self.comment.trim().is_empty())
+            .then(|| self.comment.trim_end().as_bytes().to_vec());
+        if comment
+            .as_ref()
+            .is_some_and(|c| c.len() > MAX_COMMENT_BYTES)
+        {
+            return Err("The comment is longer than 65535 bytes.".to_owned());
+        }
+
         let (zip_mode, seven_z_mode, compression_level) = self.resolved_compression();
 
         Ok(PackJobSpec {
@@ -301,6 +313,7 @@ impl AddDialogState {
             solid_block_mib: self.solid_block_mib.clamp(1, MAX_7Z_SOLID_BLOCK_MIB),
             password,
             zip_encryption: self.zip_encryption(),
+            comment,
             threads: self.threads.max(1),
             include_root: self.include_root,
             test_after_creation: self.test_after_creation,

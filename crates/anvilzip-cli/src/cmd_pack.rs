@@ -145,6 +145,7 @@ fn build_pack_options(args: &PackArgs, format: ArchiveFormat) -> Result<PackOpti
         } else {
             ZipEncryption::Aes256
         },
+        comment: args.comment.as_ref().map(|text| text.as_bytes().to_vec()),
     })
 }
 

@@ -23,6 +23,7 @@ pub struct PackJobSpec {
     pub solid_block_mib: u64,
     pub password: Option<Zeroizing<String>>,
     pub zip_encryption: ZipEncryption,
+    pub comment: Option<Vec<u8>>,
     pub threads: usize,
     pub include_root: bool,
     pub test_after_creation: bool,
@@ -189,6 +190,7 @@ fn spec_to_pack_options(spec: &PackJobSpec) -> Result<PackOptions> {
         include_root: spec.include_root,
         password: spec.password.clone(),
         zip_encryption: spec.zip_encryption,
+        comment: spec.comment.clone(),
     })
 }
 

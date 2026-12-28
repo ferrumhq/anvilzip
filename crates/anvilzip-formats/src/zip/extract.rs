@@ -32,7 +32,19 @@ const EXTRA_FIELD_EXTENDED_TIMESTAMP: u16 = 0x5455;
 /// Returns [`AnvilZipError::InvalidPath`] if any archive entry contains an unsafe path,
 /// or ZIP/I/O errors if the archive is unreadable or corrupt.
 pub fn list_reader<R: Read + Seek>(reader: R) -> Result<Vec<EntryMetadata>> {
+    list_reader_with_comment(reader).map(|(entries, _)| entries)
+}
+
+/// Lists entries like [`list_reader`] and also returns the raw bytes of the archive comment.
+///
+/// # Errors
+///
+/// Returns validation, ZIP parsing, or I/O errors.
+pub fn list_reader_with_comment<R: Read + Seek>(
+    reader: R,
+) -> Result<(Vec<EntryMetadata>, Option<Vec<u8>>)> {
     let mut archive = ZipArchive::new(reader).map_err(map_zip_error)?;
+    let comment = (!archive.comment().is_empty()).then(|| archive.comment().to_vec());
     let mut entries = Vec::with_capacity(archive.len());
     let mut cd_offsets = Vec::with_capacity(archive.len());
 
@@ -84,7 +96,7 @@ pub fn list_reader<R: Read + Seek>(reader: R) -> Result<Vec<EntryMetadata>> {
         apply_central_extended_timestamps(&mut reader, &mut entries, &cd_offsets)?;
     }
 
-    Ok(entries)
+    Ok((entries, comment))
 }
 
 /// Lists all entries from a `.zip` file on disk.

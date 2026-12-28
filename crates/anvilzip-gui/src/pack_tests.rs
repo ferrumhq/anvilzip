@@ -40,6 +40,7 @@ fn base_spec(inputs: Vec<PathBuf>, output_path: PathBuf, format: ArchiveFormat) 
         solid_block_mib: 16,
         password: None,
         zip_encryption: ZipEncryption::Aes256,
+        comment: None,
         threads: 2,
         include_root: true,
         test_after_creation: false,

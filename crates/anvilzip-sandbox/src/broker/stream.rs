@@ -1,7 +1,7 @@
 use std::io;
 use std::time::Duration;
 
-use anvilzip_types::{AnvilZipError, ArchiveFormat, EntryMetadata, Result};
+use anvilzip_types::{AnvilZipError, ArchiveFormat, EntryMetadata, MAX_COMMENT_BYTES, Result};
 use tracing::warn;
 
 use crate::cancel::cancelled_error;
@@ -20,19 +20,36 @@ pub(crate) enum WorkerOutcome<T> {
     ProtocolError(AnvilZipError),
 }
 
+#[derive(Debug)]
+pub(crate) struct ListReply {
+    pub(crate) format: Option<ArchiveFormat>,
+    pub(crate) entries: Vec<EntryMetadata>,
+    pub(crate) comment: Option<Vec<u8>>,
+}
+
 pub(crate) fn read_list_stream<R: io::Read>(
     mut reader: R,
     max_entries: usize,
-) -> Result<WorkerOutcome<(Option<ArchiveFormat>, Vec<EntryMetadata>)>> {
+) -> Result<WorkerOutcome<ListReply>> {
     let mut resolved_format: Option<ArchiveFormat> = None;
     let mut entries = Vec::new();
     loop {
         match read_frame::<_, WorkerResponse>(&mut reader)? {
             WorkerResponse::EntriesChunk {
                 format,
+                comment,
                 entries: chunk,
                 done,
             } => {
+                if let Some(bytes) = &comment
+                    && (!done || bytes.len() > MAX_COMMENT_BYTES)
+                {
+                    return Ok(WorkerOutcome::ProtocolError(
+                        AnvilZipError::CorruptArchive {
+                            context: "sandbox worker sent an invalid archive comment".to_owned(),
+                        },
+                    ));
+                }
                 if let Some(fmt) = format {
                     if let Some(prev) = resolved_format
                         && prev != fmt
@@ -64,7 +81,11 @@ pub(crate) fn read_list_stream<R: io::Read>(
                 }
                 entries.extend(chunk);
                 if done {
-                    return Ok(WorkerOutcome::Ok((resolved_format, entries)));
+                    return Ok(WorkerOutcome::Ok(ListReply {
+                        format: resolved_format,
+                        entries,
+                        comment,
+                    }));
                 }
             }
             WorkerResponse::Error { kind, message } => {
@@ -208,6 +229,7 @@ mod tests {
                 format,
                 entries,
                 done,
+                ..
             } = read_frame::<_, WorkerResponse>(&mut cursor).expect("decode chunk")
             else {
                 panic!("expected EntriesChunk");
@@ -220,7 +242,7 @@ mod tests {
 
     fn read_ok(buf: &[u8], max_entries: usize) -> (Option<ArchiveFormat>, Vec<EntryMetadata>) {
         match read_list_stream(Cursor::new(buf), max_entries).expect("read list stream") {
-            WorkerOutcome::Ok(result) => result,
+            WorkerOutcome::Ok(reply) => (reply.format, reply.entries),
             _ => panic!("expected WorkerOutcome::Ok"),
         }
     }
@@ -268,6 +290,7 @@ mod tests {
         write_entries_chunks_with_limits(
             &mut long_buf,
             Some(ArchiveFormat::Pe),
+            None,
             &make_zip_entries(&long_names),
             MAX_LIST_CHUNK_ENTRIES,
             target_bytes,
@@ -286,8 +309,15 @@ mod tests {
     fn broker_stream_rejects_excess_entries_empty_chunk_and_unsolicited_progress() {
         let names: Vec<String> = (0..12).map(|i| format!("f_{i:02}.txt")).collect();
         let mut buf = Vec::new();
-        write_entries_chunks_with_limits(&mut buf, None, &make_zip_entries(&names), 5, 64 * 1024)
-            .expect("write chunks");
+        write_entries_chunks_with_limits(
+            &mut buf,
+            None,
+            None,
+            &make_zip_entries(&names),
+            5,
+            64 * 1024,
+        )
+        .expect("write chunks");
         assert!(matches!(
             read_list_stream(Cursor::new(buf), 8).expect("read stream"),
             WorkerOutcome::ProtocolError(AnvilZipError::CorruptArchive { .. })
@@ -298,6 +328,7 @@ mod tests {
             &mut bad_buf,
             &WorkerResponse::EntriesChunk {
                 format: None,
+                comment: None,
                 entries: Vec::new(),
                 done: false,
             },
@@ -314,6 +345,7 @@ mod tests {
             &mut conflict_buf,
             &WorkerResponse::EntriesChunk {
                 format: Some(ArchiveFormat::Zip),
+                comment: None,
                 entries: sample.clone(),
                 done: false,
             },
@@ -323,6 +355,7 @@ mod tests {
             &mut conflict_buf,
             &WorkerResponse::EntriesChunk {
                 format: Some(ArchiveFormat::Pe),
+                comment: None,
                 entries: sample,
                 done: true,
             },
@@ -358,5 +391,39 @@ mod tests {
             read_extract_stream(Cursor::new(&prog_buf), Some(&mut cb)).expect("read with progress");
         assert!(matches!(outcome, WorkerOutcome::Ok(s) if s == done));
         assert_eq!(seen, vec![p1]);
+    }
+
+    #[test]
+    fn comment_travels_with_the_final_chunk_and_is_bounded() {
+        let names: Vec<String> = (0..5).map(|i| format!("f{i}.txt")).collect();
+        let entries = make_zip_entries(&names);
+        let mut buf = Vec::new();
+        write_entries_chunks_with_limits(&mut buf, None, Some(b"note"), &entries, 2, 64 * 1024)
+            .expect("write chunks");
+        let WorkerOutcome::Ok(reply) =
+            read_list_stream(Cursor::new(buf), 100).expect("read stream")
+        else {
+            panic!("expected WorkerOutcome::Ok");
+        };
+        assert_eq!(reply.comment.as_deref(), Some(&b"note"[..]));
+        assert_eq!(reply.entries.len(), 5);
+
+        for (comment, done) in [(vec![b'a'; MAX_COMMENT_BYTES + 1], true), (vec![1], false)] {
+            let mut buf = Vec::new();
+            write_frame(
+                &mut buf,
+                &WorkerResponse::EntriesChunk {
+                    format: None,
+                    comment: Some(comment),
+                    entries: entries.clone(),
+                    done,
+                },
+            )
+            .expect("write chunk");
+            assert!(matches!(
+                read_list_stream(Cursor::new(buf), 100).expect("read stream"),
+                WorkerOutcome::ProtocolError(AnvilZipError::CorruptArchive { .. })
+            ));
+        }
     }
 }

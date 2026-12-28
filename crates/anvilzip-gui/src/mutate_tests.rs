@@ -57,6 +57,48 @@ fn test_extract(
     Ok(())
 }
 
+fn test_comment(
+    archive_path: &Path,
+    _password: Option<&Zeroizing<String>>,
+) -> anvilzip_types::Result<Option<Vec<u8>>> {
+    zip::list_reader_with_comment(std::fs::File::open(archive_path)?).map(|(_, comment)| comment)
+}
+
+#[test]
+fn renaming_in_zip_keeps_a_non_utf8_comment_byte_for_byte() {
+    let temp = TempDir::new().expect("tempdir");
+    let seed = temp.path().join("old.txt");
+    std::fs::write(&seed, b"data").expect("seed");
+    let comment = b"cp1251 \xcf\xf0\xe8\xe2\xe5\xf2\r\nsecond \x80\x81".to_vec();
+    let archive = temp.path().join("noted.zip");
+    let opts = PackOptions {
+        method: PackMethod::Zip {
+            mode: ZipMode::Deflate,
+            level: Some(6),
+        },
+        threads: Some(1),
+        include_root: false,
+        password: None,
+        zip_encryption: ZipEncryption::Aes256,
+        comment: Some(comment.clone()),
+    };
+    pack_inputs_to_file(&[seed], &archive, &opts, &AtomicBool::new(false), |_| {})
+        .expect("pack with comment");
+
+    let op = ArchiveMutationOp::RenameEntry {
+        old_path: SafeRelativePath::parse("old.txt").expect("old"),
+        is_dir: false,
+        new_name: "new.txt".to_owned(),
+    };
+    let spec = make_spec(archive.clone(), ArchiveFormat::Zip, false, None, op);
+    run_mut(&spec).expect("rename");
+
+    let (entries, kept) =
+        zip::list_reader_with_comment(std::fs::File::open(&archive).expect("open")).expect("list");
+    assert_eq!(entries[0].path.as_str(), "new.txt");
+    assert_eq!(kept, Some(comment));
+}
+
 fn list_archive(
     archive_path: &Path,
     format: ArchiveFormat,
@@ -104,6 +146,7 @@ fn create_seed_archive(
         include_root: false,
         password: password.map(|p| Zeroizing::new(p.to_owned())),
         zip_encryption: ZipEncryption::Aes256,
+        comment: None,
     };
     let out = dir.join(file_name);
     let flag = AtomicBool::new(false);
@@ -136,7 +179,7 @@ fn make_spec(
 
 fn run_mut(spec: &ArchiveMutationJobSpec) -> anvilzip_types::Result<ArchiveMutationOutcome> {
     let flag = Arc::new(AtomicBool::new(false));
-    run_archive_mutation_job_with_extractor(spec, &flag, |_| {}, test_extract)
+    run_archive_mutation_job_with_extractor(spec, &flag, |_| {}, test_comment, test_extract)
 }
 
 #[test]
@@ -609,6 +652,7 @@ fn cancellation_rolls_back_byte_for_byte_with_no_temp_leftovers() {
                 trigger.store(true, Ordering::SeqCst);
             }
         },
+        test_comment,
         test_extract,
     )
     .expect_err("cancel during rebuild must abort");
