@@ -554,6 +554,7 @@ impl AnvilZipApp {
         self.cancel_folder_size_jobs();
         self.cancel_active_job();
         self.clipboard_staging = None;
+        self.drag_staging.clear();
     }
 }
 

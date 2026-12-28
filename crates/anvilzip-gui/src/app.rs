@@ -118,6 +118,8 @@ pub struct AnvilZipApp {
     active_job: Option<ActiveJob>,
     batch_queue: Option<BatchJobQueue>,
     clipboard_staging: Option<SecureTempDir>,
+    /// Extracted drag-out files: a receiver may open a dropped path long after the drag ended.
+    drag_staging: Vec<SecureTempDir>,
     toast: Option<Toast>,
     settings_dialog: SettingsDialogState,
     banner_error: Option<String>,
@@ -187,6 +189,7 @@ impl AnvilZipApp {
             active_job: None,
             batch_queue: None,
             clipboard_staging: None,
+            drag_staging: Vec::new(),
             toast: None,
             settings_dialog: SettingsDialogState::default(),
             banner_error: None,
