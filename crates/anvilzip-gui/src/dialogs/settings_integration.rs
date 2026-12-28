@@ -6,17 +6,19 @@ use anvilzip_sandbox::{
     apply_integration, integration_supported, query_integration_state, remove_all_integration,
 };
 use egui::{
-    Align, Button, Context, CornerRadius, Frame, Grid, Label, Layout, Margin, Response, RichText,
+    Align, Context, CornerRadius, Frame, Grid, Label, Layout, Margin, Response, RichText,
     ScrollArea, Stroke, TextWrapMode, Ui, vec2,
 };
 use tracing::warn;
 
 use crate::icons::Icon;
 use crate::theme::Theme;
+use crate::ui::controls::{primary_button, secondary_button};
 use crate::ui::throttled_spinner;
 
 /// Tallest the tab grows; shorter windows scroll the body above the action bar.
 const TAB_HEIGHT: f32 = 400.0;
+const APPLYING: &str = "Applying changes...";
 
 struct IntegrationApplyOutcome {
     applied_config: IntegrationConfig,
@@ -274,14 +276,16 @@ fn render_formats_column(
     ui.add_space(6.0);
 
     ui.horizontal(|ui| {
-        let select_all = neutral_button("Select All", theme);
-        if ui.add_enabled(!applying, select_all).clicked() {
-            draft.select_all_formats();
-        }
-        let clear_all = neutral_button("Clear All", theme);
-        if ui.add_enabled(!applying, clear_all).clicked() {
-            draft.clear_all_formats();
-        }
+        ui.add_enabled_ui(!applying, |ui| {
+            let select = secondary_button(ui, theme, "Select All", None);
+            if select.on_disabled_hover_text(APPLYING).clicked() {
+                draft.select_all_formats();
+            }
+            let clear = secondary_button(ui, theme, "Clear All", None);
+            if clear.on_disabled_hover_text(APPLYING).clicked() {
+                draft.clear_all_formats();
+            }
+        });
     });
     ui.add_space(6.0);
 
@@ -447,41 +451,35 @@ fn render_action_buttons(
     dirty: bool,
 ) {
     let can_apply = !applying && (dirty || state.setup_mode);
-    let apply_fill = if can_apply {
-        theme.accent
-    } else {
-        theme.control
-    };
-    let apply_fg = if can_apply {
-        theme.on_accent
-    } else {
-        theme.text_off
-    };
-    let apply_btn = Button::new(RichText::new("Apply").color(apply_fg))
-        .fill(apply_fill)
-        .stroke(Stroke::NONE)
-        .corner_radius(CornerRadius::same(4));
-    if ui.add_enabled(can_apply, apply_btn).clicked() {
+    let apply = primary_button(ui, theme, "Apply", can_apply);
+    if can_apply && apply.clicked() {
         let config = state.draft.clone();
         state.start_apply(ctx, config, false);
+    } else if !can_apply {
+        apply.on_hover_text(if applying {
+            APPLYING
+        } else {
+            "No changes to apply."
+        });
     }
 
-    if state.live.is_any_enabled() {
-        let remove_btn = neutral_button("Remove all", theme);
-        if ui.add_enabled(!applying, remove_btn).clicked() {
-            state.start_apply(ctx, IntegrationConfig::empty(), true);
-        }
-    }
-
-    if dirty {
-        let revert_btn = neutral_button("Revert", theme);
-        if ui.add_enabled(!applying, revert_btn).clicked() {
-            state.draft = state.live.clone();
-            if matches!(state.op, IntegrationOpState::Failed(_)) {
-                state.op = IntegrationOpState::Idle;
+    ui.add_enabled_ui(!applying, |ui| {
+        if state.live.is_any_enabled() {
+            let remove = secondary_button(ui, theme, "Remove all", None);
+            if remove.on_disabled_hover_text(APPLYING).clicked() {
+                state.start_apply(ctx, IntegrationConfig::empty(), true);
             }
         }
-    }
+        if dirty {
+            let revert = secondary_button(ui, theme, "Revert", None);
+            if revert.on_disabled_hover_text(APPLYING).clicked() {
+                state.draft = state.live.clone();
+                if matches!(state.op, IntegrationOpState::Failed(_)) {
+                    state.op = IntegrationOpState::Idle;
+                }
+            }
+        }
+    });
 }
 
 fn integration_checkbox(
@@ -523,11 +521,4 @@ fn integration_checkbox(
         )
     })
     .inner
-}
-
-fn neutral_button(label: &str, theme: &Theme) -> Button<'static> {
-    Button::new(RichText::new(label.to_owned()).color(theme.text))
-        .fill(theme.control)
-        .stroke(Stroke::new(1.0, theme.line_strong))
-        .corner_radius(CornerRadius::same(4))
 }

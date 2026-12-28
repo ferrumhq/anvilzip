@@ -1,11 +1,10 @@
 use anvilzip_types::ArchiveFormat;
-use egui::{Button, Context, CornerRadius, Frame, Key, Margin, RichText, Stroke, ViewportCommand};
+use egui::{Context, Frame, Key, Margin, RichText, ViewportCommand};
 use zeroize::Zeroizing;
 
 use super::AnvilZipApp;
 use super::worker::PendingPasswordTarget;
-use crate::dialogs::layout::{DIALOG_MARGIN, DialogLayout};
-use crate::dialogs::modal_footer_right;
+use crate::dialogs::layout::{DIALOG_MARGIN, DialogLayout, FooterNote, dialog_title};
 use crate::dialogs::{
     AddDialogAction, DeleteConfirmAction, ExtractDialogAction, NewFolderAction, PasswordAction,
     ViewerAction, show_add_content, show_add_dialog, show_delete_confirm_dialog,
@@ -17,6 +16,7 @@ use crate::icons::Icon;
 use crate::jobs::JobSpec;
 use crate::launch::StandalonePhase;
 use crate::theme::Theme;
+use crate::ui::controls::primary_button;
 
 const TASKBAR_AND_TITLE_RESERVE: f32 = 96.0;
 const MIN_STANDALONE_HEIGHT: f32 = 180.0;
@@ -369,27 +369,23 @@ fn show_standalone_error_card(
     escape_pressed: bool,
     layout: &mut DialogLayout,
 ) -> bool {
-    ui.horizontal(|ui| {
-        ui.add(Icon::Warning.image(20.0, theme.danger));
-        ui.label(RichText::new("Operation failed").size(18.0).strong());
-    });
-    ui.add_space(10.0);
+    dialog_title(
+        ui,
+        |ui| {
+            ui.add(Icon::Warning.image(20.0, theme.danger));
+        },
+        "Operation failed",
+        |_| {},
+    );
     layout.body(ui, |ui| {
         ui.add(egui::Label::new(RichText::new(err).color(theme.text)).wrap());
     });
 
     let mut close = escape_pressed || ui.input(|i| i.key_pressed(Key::Enter));
-    layout.footer(ui, |ui| {
-        modal_footer_right(ui, |ui| {
-            let ok_btn = Button::new(RichText::new("OK").color(theme.on_accent))
-                .fill(theme.accent)
-                .stroke(Stroke::NONE)
-                .corner_radius(CornerRadius::same(4))
-                .min_size(egui::vec2(72.0, 26.0));
-            if ui.add(ok_btn).clicked() {
-                close = true;
-            }
-        });
+    layout.buttons(ui, theme, FooterNote::None, |ui| {
+        if primary_button(ui, theme, "OK", true).clicked() {
+            close = true;
+        }
     });
     close
 }

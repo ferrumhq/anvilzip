@@ -2,13 +2,14 @@ use std::time::{Duration, Instant};
 
 use egui::text::LayoutJob;
 use egui::{
-    Align, Button, Context, CornerRadius, FontId, Frame, Key, Layout, Margin, RichText, ScrollArea,
-    Stroke, TextEdit, TextFormat, Ui,
+    Align, Context, CornerRadius, FontId, Frame, Key, Layout, Margin, RichText, ScrollArea, Stroke,
+    TextEdit, TextFormat, Ui,
 };
 
 use crate::fs_model::format_size;
 use crate::icons::Icon;
 use crate::theme::Theme;
+use crate::ui::controls::secondary_button;
 use crate::viewer::TextPreview;
 use crate::viewer::text_model::{
     TextMatch, VisualRow, build_wrapped_rows, find_line_matches, split_line_ranges,
@@ -156,19 +157,11 @@ pub fn show_text_panel(
             ctx.request_repaint_after(Duration::from_millis(250));
         }
         let copy_label = if copied { "Copied" } else { "Copy all" };
-        if ui.button(copy_label).clicked() {
+        if secondary_button(ui, theme, copy_label, None).clicked() {
             ctx.copy_text(text.content.clone());
             state.copied_until = Some(Instant::now() + COPY_FEEDBACK_DURATION);
         }
-        let find_btn = Button::new(RichText::new("Find (Ctrl+F)").color(theme.text))
-            .fill(if state.search_open {
-                theme.selected
-            } else {
-                theme.control
-            })
-            .stroke(Stroke::new(1.0, theme.line))
-            .corner_radius(CornerRadius::same(4));
-        if ui.add(find_btn).clicked() {
+        if secondary_button(ui, theme, "Find (Ctrl+F)", None).clicked() {
             state.search_open = !state.search_open;
             if state.search_open {
                 state.focus_search = true;
@@ -236,12 +229,16 @@ fn show_search_bar(ui: &mut Ui, theme: &Theme, content: &str, state: &mut TextUi
         }
 
         let has_matches = !state.matches.is_empty();
-        if ui.add_enabled(has_matches, Button::new("Prev")).clicked() {
-            state.step_match(false);
-        }
-        if ui.add_enabled(has_matches, Button::new("Next")).clicked() {
-            state.step_match(true);
-        }
+        ui.add_enabled_ui(has_matches, |ui| {
+            let prev = secondary_button(ui, theme, "Prev", None);
+            if prev.on_disabled_hover_text("No matches").clicked() {
+                state.step_match(false);
+            }
+            let next = secondary_button(ui, theme, "Next", None);
+            if next.on_disabled_hover_text("No matches").clicked() {
+                state.step_match(true);
+            }
+        });
         if !state.search_query.is_empty() {
             let status = if has_matches {
                 format!("{} / {}", state.active_match + 1, state.matches.len())
@@ -251,7 +248,7 @@ fn show_search_bar(ui: &mut Ui, theme: &Theme, content: &str, state: &mut TextUi
             ui.label(RichText::new(status).size(12.0).color(theme.text_2));
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.small_button("Close find").clicked() {
+            if secondary_button(ui, theme, "Close find", None).clicked() {
                 state.close_search();
             }
         });

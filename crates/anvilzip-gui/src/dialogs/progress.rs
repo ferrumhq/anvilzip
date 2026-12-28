@@ -1,16 +1,16 @@
 use std::time::{Duration, Instant};
 
 use egui::{
-    Align, Align2, Area, Button, Context, CornerRadius, Frame, Id, Layout, Margin, Modal, Order,
+    Align, Align2, Area, Button, Context, CornerRadius, Frame, Id, Layout, Margin, Order,
     ProgressBar, RichText, Stroke, Ui, Vec2,
 };
 
-use super::layout::{DialogLayout, modal_max_height};
-use super::misc::{modal_footer_right, modal_frame};
+use super::layout::{DialogLayout, FooterNote, dialog_title, show_modal};
 use crate::fs_model::format_size;
 use crate::icons::Icon;
 use crate::jobs::{ActiveJob, Toast};
 use crate::theme::Theme;
+use crate::ui::controls::secondary_button;
 
 pub fn show_progress_dialog(ctx: &Context, theme: &Theme, job: &mut ActiveJob) {
     if job.backgrounded {
@@ -23,14 +23,9 @@ pub fn show_progress_dialog(ctx: &Context, theme: &Theme, job: &mut ActiveJob) {
         return;
     }
 
-    let modal = Modal::new(Id::unique("job_progress_dialog"))
-        .backdrop_color(theme.scrim)
-        .frame(modal_frame(theme));
-
-    modal.show(ctx, |ui| {
-        ui.set_width(440.0);
-        let mut layout = DialogLayout::begin(ui, modal_max_height(ui.ctx()));
-        show_progress_content(ui, theme, job, true, &mut layout);
+    // A running job is only closed by its own buttons, so Esc and outside clicks are ignored.
+    show_modal(ctx, theme, "job_progress_dialog", 440.0, |ui, layout| {
+        show_progress_content(ui, theme, job, true, layout);
     });
 }
 
@@ -41,8 +36,7 @@ pub fn show_progress_content(
     allow_background: bool,
     layout: &mut DialogLayout,
 ) {
-    ui.label(RichText::new(&job.title).size(18.0).strong());
-    ui.add_space(4.0);
+    dialog_title(ui, |_| {}, &job.title, |_| {});
     ui.add(egui::Label::new(RichText::new(&job.subtitle).color(theme.text_2)).truncate());
     ui.add_space(12.0);
 
@@ -95,23 +89,21 @@ pub fn show_progress_content(
         }
     });
 
-    layout.footer(ui, |ui| {
-        modal_footer_right(ui, |ui| {
-            let cancel_label = if job.cancelling {
-                "Cancelling..."
-            } else {
-                "Cancel"
-            };
-            if ui
-                .add_enabled(!job.cancelling, Button::new(cancel_label))
-                .clicked()
-            {
-                job.cancel();
-            }
-            if allow_background && ui.button("Background").clicked() {
-                job.backgrounded = true;
-            }
+    layout.buttons(ui, theme, FooterNote::None, |ui| {
+        let cancel_label = if job.cancelling {
+            "Cancelling..."
+        } else {
+            "Cancel"
+        };
+        let cancel = ui.add_enabled_ui(!job.cancelling, |ui| {
+            secondary_button(ui, theme, cancel_label, None)
         });
+        if cancel.inner.clicked() {
+            job.cancel();
+        }
+        if allow_background && secondary_button(ui, theme, "Background", None).clicked() {
+            job.backgrounded = true;
+        }
     });
 
     ui.ctx().request_repaint_after(Duration::from_millis(120));

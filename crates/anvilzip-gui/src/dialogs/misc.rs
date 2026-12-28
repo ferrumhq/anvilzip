@@ -1,12 +1,10 @@
-use egui::{
-    Align, Button, Context, CornerRadius, Frame, Id, Key, Layout, Margin, Modal, RichText, Stroke,
-    TextEdit, Ui, Vec2,
-};
+use egui::{Button, Context, Key, RichText, TextEdit, Ui, Vec2};
 use zeroize::Zeroizing;
 
-use super::layout::{DIALOG_MARGIN, DialogLayout, modal_max_height};
+use super::layout::{DialogLayout, FooterNote, dialog_title, show_modal};
 use crate::icons::Icon;
 use crate::theme::Theme;
+use crate::ui::controls::{primary_button, secondary_button};
 
 pub struct PasswordDialogState {
     pub archive_name: String,
@@ -40,17 +38,11 @@ pub fn show_password_dialog(
     state: &mut PasswordDialogState,
 ) -> Option<PasswordAction> {
     let mut action = None;
-    let modal = Modal::new(Id::unique("password_dialog"))
-        .backdrop_color(theme.scrim)
-        .frame(modal_frame(theme));
-
-    let resp = modal.show(ctx, |ui| {
-        ui.set_width(360.0);
-        let mut layout = DialogLayout::begin(ui, modal_max_height(ui.ctx()));
-        action = show_password_content(ui, theme, state, &mut layout);
+    let close = show_modal(ctx, theme, "password_dialog", 360.0, |ui, layout| {
+        action = show_password_content(ui, theme, state, layout);
     });
 
-    if resp.should_close() && action.is_none() {
+    if close && action.is_none() {
         action = Some(PasswordAction::Cancel);
     }
     action
@@ -63,11 +55,14 @@ pub fn show_password_content(
     layout: &mut DialogLayout,
 ) -> Option<PasswordAction> {
     let mut action = None;
-    ui.horizontal(|ui| {
-        ui.add(Icon::Lock.image(20.0, theme.accent));
-        ui.label(RichText::new("Enter password").size(18.0).strong());
-    });
-    ui.add_space(6.0);
+    dialog_title(
+        ui,
+        |ui| {
+            ui.add(Icon::Lock.image(20.0, theme.accent));
+        },
+        "Enter password",
+        |_| {},
+    );
     let mut submitted_enter = false;
     layout.body(ui, |ui| {
         ui.add(egui::Label::new(RichText::new(&state.archive_name).color(theme.text_2)).truncate());
@@ -111,40 +106,21 @@ pub fn show_password_content(
         });
     });
 
-    layout.footer(ui, |ui| {
-        modal_footer_right(ui, |ui| {
-            if ui.button("Cancel").clicked() {
-                action = Some(PasswordAction::Cancel);
-            }
-            let can_submit = !state.input.is_empty();
-            let continue_btn = Button::new(RichText::new("Continue").color(theme.on_accent))
-                .fill(if can_submit {
-                    theme.accent
-                } else {
-                    theme.control
-                })
-                .stroke(Stroke::NONE)
-                .corner_radius(CornerRadius::same(4));
-            if (ui.add_enabled(can_submit, continue_btn).clicked() || submitted_enter) && can_submit
-            {
-                let pwd = std::mem::take(&mut state.input);
-                action = Some(PasswordAction::Submit(pwd));
-            }
-        });
+    let can_submit = !state.input.is_empty();
+    let note = if can_submit {
+        FooterNote::None
+    } else {
+        FooterNote::Reason("Enter the password.")
+    };
+    layout.buttons(ui, theme, note, |ui| {
+        if secondary_button(ui, theme, "Cancel", None).clicked() {
+            action = Some(PasswordAction::Cancel);
+        }
+        let submit = primary_button(ui, theme, "Continue", can_submit).clicked();
+        if (submit || submitted_enter) && can_submit {
+            let pwd = std::mem::take(&mut state.input);
+            action = Some(PasswordAction::Submit(pwd));
+        }
     });
     action
-}
-
-pub(crate) fn modal_footer_right(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
-    ui.horizontal(|ui| {
-        ui.with_layout(Layout::right_to_left(Align::Center), add);
-    });
-}
-
-pub(super) fn modal_frame(theme: &Theme) -> Frame {
-    Frame::NONE
-        .fill(theme.flyout)
-        .stroke(Stroke::new(1.0, theme.line_strong))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::same(DIALOG_MARGIN))
 }

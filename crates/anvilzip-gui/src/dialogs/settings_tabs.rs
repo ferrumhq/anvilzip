@@ -13,6 +13,7 @@ use crate::settings::{
     ThemeMode, ToolbarStyle,
 };
 use crate::theme::Theme;
+use crate::ui::controls::secondary_button;
 use crate::ui::throttled_spinner;
 
 pub(super) fn render_interface_tab(
@@ -146,7 +147,7 @@ fn render_default_extract_dir(ui: &mut Ui, theme: &Theme, settings: &mut GuiSett
     ui.add(egui::Label::new(RichText::new(&shown).color(theme.text)).truncate())
         .on_hover_text(&shown);
     ui.horizontal(|ui| {
-        if ui.button("Choose...").clicked() {
+        if secondary_button(ui, theme, "Choose...", None).clicked() {
             let mut picker = rfd::FileDialog::new().set_title("Default extraction folder");
             if let Some(dir) = settings.default_extract_dir.as_deref() {
                 picker = picker.set_directory(dir);
@@ -157,7 +158,11 @@ fn render_default_extract_dir(ui: &mut Ui, theme: &Theme, settings: &mut GuiSett
             }
         }
         let has_dir = settings.default_extract_dir.is_some();
-        if ui.add_enabled(has_dir, Button::new("Clear")).clicked() {
+        let clear = ui.add_enabled_ui(has_dir, |ui| secondary_button(ui, theme, "Clear", None));
+        let clear = clear
+            .inner
+            .on_disabled_hover_text("No default folder is set.");
+        if clear.clicked() {
             settings.default_extract_dir = None;
             changed = true;
         }
@@ -300,11 +305,13 @@ pub(super) fn render_security_tab(
             });
             ui.add_space(6.0);
             let running = matches!(state.security(), SecurityCheckState::Running(_));
-            let btn = Button::new(RichText::new("Run verify-security").color(theme.text))
-                .fill(theme.control)
-                .stroke(Stroke::new(1.0, theme.line_strong))
-                .corner_radius(CornerRadius::same(4));
-            if ui.add_enabled(!running, btn).clicked() {
+            let verify = ui.add_enabled_ui(!running, |ui| {
+                secondary_button(ui, theme, "Run verify-security", None)
+            });
+            let verify = verify
+                .inner
+                .on_disabled_hover_text("A check is already running.");
+            if verify.clicked() {
                 state.start_verify(ctx);
             }
             render_security_outcome(ui, theme, state.security());
