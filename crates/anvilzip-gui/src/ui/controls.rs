@@ -2,19 +2,19 @@
 
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{
-    CornerRadius, Rect, Response, Role, Sense, Separator, Stroke, StrokeKind, TextStyle, Ui, Vec2,
-    WidgetInfo, pos2, vec2,
+    ComboBox, CornerRadius, Rect, Response, Role, Sense, Separator, Stroke, StrokeKind, TextStyle,
+    Ui, Vec2, WidgetInfo, pos2, vec2,
 };
 
 use crate::icons::Icon;
 use crate::theme::{Theme, size};
 
-fn paint_focus(ui: &Ui, theme: &Theme, rect: Rect) {
+fn paint_focus(ui: &Ui, theme: &Theme, rect: Rect, kind: StrokeKind) {
     ui.painter().rect_stroke(
         rect,
         CornerRadius::same(size::RADIUS_CONTROL),
-        Stroke::new(size::FOCUS_STROKE, theme.accent),
-        StrokeKind::Outside,
+        Stroke::new(size::STROKE, theme.accent),
+        kind,
     );
 }
 
@@ -35,6 +35,7 @@ struct Row<'a> {
     label: &'a str,
     shortcut: &'a str,
     enabled: bool,
+    selected: Option<bool>,
 }
 
 pub fn menu_row(
@@ -51,8 +52,22 @@ pub fn menu_row(
         label,
         shortcut,
         enabled,
+        selected: None,
     };
     paint_row(ui, theme, &row).clicked() && enabled
+}
+
+/// One choice of a [`dropdown`], ticked when it is the current one.
+pub fn option_row(ui: &mut Ui, theme: &Theme, label: &str, selected: bool) -> bool {
+    let row = Row {
+        icon_column: true,
+        icon: selected.then_some(Icon::Check),
+        label,
+        shortcut: "",
+        enabled: true,
+        selected: Some(selected),
+    };
+    paint_row(ui, theme, &row).clicked()
 }
 
 fn paint_row(ui: &mut Ui, theme: &Theme, row: &Row<'_>) -> Response {
@@ -94,7 +109,10 @@ fn paint_row(ui: &mut Ui, theme: &Theme, row: &Row<'_>) -> Response {
         Sense::hover()
     };
     let (rect, response) = ui.allocate_exact_size(vec2(width, size::MENU_ROW_H), sense);
-    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, row.label));
+    response.widget_info(|| match row.selected {
+        Some(selected) => WidgetInfo::selected(Role::Button, enabled, selected, row.label),
+        None => WidgetInfo::labeled(Role::Button, enabled, row.label),
+    });
     if !ui.is_rect_visible(rect) {
         return response;
     }
@@ -113,7 +131,7 @@ fn paint_row(ui: &mut Ui, theme: &Theme, row: &Row<'_>) -> Response {
             .rect_filled(rect, CornerRadius::same(size::RADIUS_CONTROL), fill);
     }
     if response.has_focus() {
-        paint_focus(ui, theme, rect.shrink(size::FOCUS_STROKE));
+        paint_focus(ui, theme, rect, StrokeKind::Inside);
     }
 
     let mut x = rect.min.x + size::CONTROL_PAD;
@@ -137,6 +155,179 @@ fn paint_row(ui: &mut Ui, theme: &Theme, row: &Row<'_>) -> Response {
             rect.center().y - galley.size().y / 2.0,
         );
         ui.painter().galley(pos, galley, shortcut_ink);
+    }
+    response
+}
+
+/// A [`ComboBox`] with a chevron, so popup, scrolling and accessibility stay egui's own.
+pub fn dropdown(
+    ui: &mut Ui,
+    theme: &Theme,
+    id_salt: &str,
+    selected: &str,
+    width: f32,
+    options: impl FnOnce(&mut Ui),
+) -> Response {
+    let tint = theme.text_2;
+    let response = ComboBox::from_id_salt(id_salt)
+        .width(width)
+        .selected_text(selected)
+        .icon(move |ui, rect, _, _| {
+            let rect = Rect::from_center_size(rect.center(), Vec2::splat(size::CHEVRON));
+            Icon::ChevronDown
+                .image(size::CHEVRON, tint)
+                .paint_at(ui, rect);
+        })
+        .show_ui(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            options(ui);
+        })
+        .response;
+    if response.has_focus() {
+        paint_focus(ui, theme, response.rect, StrokeKind::Inside);
+    }
+    response
+}
+
+/// One framed strip of exclusive choices that wraps in a narrow column.
+/// Returns the choice clicked in this frame.
+pub fn segmented<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    theme: &Theme,
+    current: T,
+    choices: &[(T, &str)],
+) -> Option<T> {
+    let inset = size::SEGMENT_GAP + size::STROKE;
+    let segment_h = size::CONTROL_H - 2.0 * inset;
+    let font = TextStyle::Button.resolve(ui.style());
+    let limit = ui.available_width();
+    let mut next = vec2(inset, inset);
+    let mut width: f32 = 0.0;
+    let segments: Vec<_> = choices
+        .iter()
+        .map(|&(value, label)| {
+            let galley = ui
+                .painter()
+                .layout_no_wrap(label.to_owned(), font.clone(), theme.text);
+            let w = galley.size().x + 2.0 * size::SEGMENT_PAD;
+            if next.x > inset && next.x + w + inset > limit {
+                next = vec2(inset, next.y + segment_h + size::SEGMENT_GAP);
+            }
+            let rect = Rect::from_min_size(next.to_pos2(), vec2(w, segment_h));
+            width = width.max(rect.max.x + inset);
+            next.x = rect.max.x + size::SEGMENT_GAP;
+            (value, label, galley, rect)
+        })
+        .collect();
+
+    let total = vec2(width, next.y + segment_h + inset);
+    let (outer, frame) = ui.allocate_exact_size(total, Sense::hover());
+    let radius = CornerRadius::same(size::RADIUS_CONTROL);
+    let border = Stroke::new(size::STROKE, theme.line_strong);
+    ui.painter()
+        .rect(outer, radius, theme.control, border, StrokeKind::Inside);
+
+    let mut clicked = None;
+    for (index, (value, label, galley, rect)) in segments.into_iter().enumerate() {
+        let rect = rect.translate(outer.min.to_vec2());
+        let response = ui.interact(rect, frame.id.with(index), Sense::click());
+        let selected = value == current;
+        let enabled = ui.is_enabled();
+        response.widget_info(|| WidgetInfo::selected(Role::RadioButton, enabled, selected, label));
+        if selected {
+            ui.painter()
+                .rect(rect, radius, theme.selected, border, StrokeKind::Inside);
+        } else if response.is_pointer_button_down_on() {
+            ui.painter().rect_filled(rect, radius, theme.press);
+        } else if response.hovered() {
+            ui.painter().rect_filled(rect, radius, theme.hover);
+        }
+        if response.has_focus() {
+            paint_focus(ui, theme, rect, StrokeKind::Inside);
+        }
+        let pos = rect.center() - galley.size() / 2.0;
+        ui.painter().galley(pos, galley, theme.text);
+        if response.clicked() {
+            clicked = Some(value);
+        }
+    }
+    clicked
+}
+
+/// An on/off switch with its label; Space and Enter flip it when focused.
+pub fn toggle(ui: &mut Ui, theme: &Theme, on: &mut bool, label: &str) -> Response {
+    let enabled = ui.is_enabled();
+    let ink = if enabled { theme.text } else { theme.text_off };
+    let [track_w, track_h] = size::SWITCH;
+    let text_x = track_w + size::CONTROL_PAD;
+    let font = TextStyle::Body.resolve(ui.style());
+    let room = (ui.available_width() - text_x).max(0.0);
+    // The disabled colors are explicit, so egui's extra fade is switched off.
+    let mut painter = ui.painter().clone();
+    painter.set_opacity(1.0);
+    let galley = painter.layout(label.to_owned(), font, ink, room);
+    let desired = vec2(
+        text_x + galley.size().x,
+        galley.size().y.max(size::CONTROL_H),
+    );
+    let (rect, mut response) = ui.allocate_exact_size(desired, Sense::click());
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    let checked = *on;
+    response.widget_info(|| WidgetInfo::selected(Role::CheckBox, enabled, checked, label));
+
+    let min = pos2(rect.min.x, rect.center().y - track_h / 2.0);
+    let track = Rect::from_min_size(min, vec2(track_w, track_h));
+    let hovered = response.hovered();
+    let fill = match (checked, hovered) {
+        (true, true) => Some(theme.accent_hover),
+        (true, false) => Some(theme.accent),
+        (false, true) => Some(theme.hover),
+        (false, false) => None,
+    };
+    if let Some(fill) = fill {
+        painter.rect_filled(track, track_h / 2.0, fill);
+    }
+    let border = if !enabled {
+        Some(theme.text_off)
+    } else if checked {
+        None
+    } else {
+        Some(theme.text_2)
+    };
+    if let Some(color) = border {
+        let stroke = Stroke::new(size::STROKE, color);
+        painter.rect_stroke(track, track_h / 2.0, stroke, StrokeKind::Inside);
+    }
+
+    let knob_w = if response.is_pointer_button_down_on() {
+        size::SWITCH_KNOB_PRESSED
+    } else {
+        size::SWITCH_KNOB
+    };
+    let gap = (track_h - size::SWITCH_KNOB) / 2.0;
+    let left = if checked {
+        track.max.x - gap - knob_w
+    } else {
+        track.min.x + gap
+    };
+    let knob = Rect::from_min_size(
+        pos2(left, track.min.y + gap),
+        vec2(knob_w, size::SWITCH_KNOB),
+    );
+    let knob_color = match (enabled, checked) {
+        (false, _) => theme.text_off,
+        (true, true) => theme.on_accent,
+        (true, false) => theme.text_2,
+    };
+    painter.rect_filled(knob, size::SWITCH_KNOB / 2.0, knob_color);
+
+    let pos = pos2(rect.min.x + text_x, rect.center().y - galley.size().y / 2.0);
+    painter.galley(pos, galley, ink);
+    if response.has_focus() {
+        paint_focus(ui, theme, rect, StrokeKind::Outside);
     }
     response
 }

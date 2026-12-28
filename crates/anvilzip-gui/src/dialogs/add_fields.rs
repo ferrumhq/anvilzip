@@ -3,9 +3,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use anvilzip_types::ArchiveFormat;
-use egui::{
-    Button, ComboBox, CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, TextEdit, Ui, Vec2,
-};
+use egui::{Button, CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, TextEdit, Ui, Vec2};
 
 use super::add::{AddDialogState, CompressionPreset, is_tar_family};
 use crate::file_ops::unique_archive_output_path;
@@ -13,6 +11,7 @@ use crate::fs_model::display_clean_path;
 use crate::icons::Icon;
 use crate::pack::{MAX_7Z_SOLID_BLOCK_MIB, ZipEncryption, ZipMode};
 use crate::theme::Theme;
+use crate::ui::controls::{dropdown, option_row, segmented, toggle};
 
 const SOLID_BLOCK_CHOICES_MIB: &[u64] = &[16, 32, 64, 128, 256];
 
@@ -60,61 +59,53 @@ fn render_comment_field(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState) 
 fn render_left_column(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState, col_w: f32) {
     ui.label(RichText::new("Archive format").color(theme.text_2));
     ui.add_space(4.0);
-    ui.horizontal_wrapped(|ui| {
-        for (fmt, label) in [
-            (ArchiveFormat::Zip, "ZIP"),
-            (ArchiveFormat::SevenZ, "7Z"),
-            (ArchiveFormat::TarZst, "TAR.ZST"),
-            (ArchiveFormat::Tar, "TAR"),
-            (ArchiveFormat::TarGz, "TAR.GZ"),
-            (ArchiveFormat::TarXz, "TAR.XZ"),
-            (ArchiveFormat::TarBz2, "TAR.BZ2"),
-        ] {
-            if choice_button(ui, theme, label, state.format == fmt) {
-                state.set_format(fmt);
-            }
-        }
-    });
+    let formats = [
+        (ArchiveFormat::Zip, "ZIP"),
+        (ArchiveFormat::SevenZ, "7Z"),
+        (ArchiveFormat::TarZst, "TAR.ZST"),
+        (ArchiveFormat::Tar, "TAR"),
+        (ArchiveFormat::TarGz, "TAR.GZ"),
+        (ArchiveFormat::TarXz, "TAR.XZ"),
+        (ArchiveFormat::TarBz2, "TAR.BZ2"),
+    ];
+    if let Some(format) = segmented(ui, theme, state.format, &formats) {
+        state.set_format(format);
+    }
 
     ui.add_space(10.0);
     ui.label(RichText::new("Compression level").color(theme.text_2));
     ui.add_space(4.0);
     let level_enabled = state.format != ArchiveFormat::Tar;
-    let level_resp = ui.add_enabled_ui(level_enabled, |ui| {
-        ComboBox::from_id_salt("add_compression_level")
-            .width(col_w)
-            .selected_text(state.preset.label())
-            .show_ui(ui, |ui| {
-                let choices: &[CompressionPreset] = match state.format {
-                    ArchiveFormat::Tar => &[CompressionPreset::Store],
-                    ArchiveFormat::TarZst
-                    | ArchiveFormat::TarGz
-                    | ArchiveFormat::TarXz
-                    | ArchiveFormat::TarBz2 => &[
-                        CompressionPreset::Fast,
-                        CompressionPreset::Normal,
-                        CompressionPreset::Maximum,
-                    ],
-                    _ => &[
-                        CompressionPreset::Store,
-                        CompressionPreset::Fast,
-                        CompressionPreset::Normal,
-                        CompressionPreset::Maximum,
-                    ],
-                };
-                for &preset in choices {
-                    if ui
-                        .selectable_label(state.preset == preset, preset.label())
-                        .clicked()
-                    {
-                        state.set_preset(preset);
-                    }
+    let level = ui.add_enabled_ui(level_enabled, |ui| {
+        let choices: &[CompressionPreset] = match state.format {
+            ArchiveFormat::Tar => &[CompressionPreset::Store],
+            ArchiveFormat::TarZst
+            | ArchiveFormat::TarGz
+            | ArchiveFormat::TarXz
+            | ArchiveFormat::TarBz2 => &[
+                CompressionPreset::Fast,
+                CompressionPreset::Normal,
+                CompressionPreset::Maximum,
+            ],
+            _ => &[
+                CompressionPreset::Store,
+                CompressionPreset::Fast,
+                CompressionPreset::Normal,
+                CompressionPreset::Maximum,
+            ],
+        };
+        let current = state.preset.label();
+        dropdown(ui, theme, "add_compression_level", current, col_w, |ui| {
+            for &preset in choices {
+                if option_row(ui, theme, preset.label(), state.preset == preset) {
+                    state.set_preset(preset);
                 }
-            });
+            }
+        })
     });
     if !level_enabled {
-        level_resp
-            .response
+        level
+            .inner
             .on_disabled_hover_text("Plain .tar is uncompressed");
     }
 
@@ -173,19 +164,14 @@ fn render_zip_codec_control(ui: &mut Ui, theme: &Theme, state: &mut AddDialogSta
     let enabled = state.preset != CompressionPreset::Store;
     let selected_label = zip_codec_label(state.zip_codec);
     ui.add_enabled_ui(enabled, |ui| {
-        ComboBox::from_id_salt("add_zip_codec")
-            .width(col_w)
-            .selected_text(selected_label)
-            .show_ui(ui, |ui| {
-                for codec in [ZipMode::Deflate, ZipMode::Zstd] {
-                    if ui
-                        .selectable_label(state.zip_codec == codec, zip_codec_label(codec))
-                        .clicked()
-                    {
-                        state.set_zip_codec(codec);
-                    }
+        dropdown(ui, theme, "add_zip_codec", selected_label, col_w, |ui| {
+            for codec in [ZipMode::Deflate, ZipMode::Zstd] {
+                let selected = state.zip_codec == codec;
+                if option_row(ui, theme, zip_codec_label(codec), selected) {
+                    state.set_zip_codec(codec);
                 }
-            });
+            }
+        });
     });
     if !enabled {
         ui.add_space(4.0);
@@ -226,23 +212,25 @@ fn render_seven_z_solid_control(
     let enabled = state.preset != CompressionPreset::Store;
     let current_label = format!("{} MiB", state.solid_block_mib);
     ui.add_enabled_ui(enabled, |ui| {
-        ComboBox::from_id_salt("add_7z_solid_block")
-            .width(col_w)
-            .selected_text(current_label)
-            .show_ui(ui, |ui| {
+        dropdown(
+            ui,
+            theme,
+            "add_7z_solid_block",
+            &current_label,
+            col_w,
+            |ui| {
                 for &mib in SOLID_BLOCK_CHOICES_MIB {
                     if mib > MAX_7Z_SOLID_BLOCK_MIB {
                         continue;
                     }
-                    if ui
-                        .selectable_label(state.solid_block_mib == mib, format!("{mib} MiB"))
-                        .clicked()
-                    {
+                    let selected = state.solid_block_mib == mib;
+                    if option_row(ui, theme, &format!("{mib} MiB"), selected) {
                         state.solid_block_mib = mib;
                         state.error = None;
                     }
                 }
-            });
+            },
+        );
     });
     if !enabled {
         ui.add_space(4.0);
@@ -281,22 +269,23 @@ fn render_right_column(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState, c
                     .color(theme.text_2),
             );
             ui.add_space(6.0);
-            ui.checkbox(
-                &mut state.delete_sources_after_creation,
-                "Delete files after archiving",
-            )
-            .on_hover_text(
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let delete = &mut state.delete_sources_after_creation;
+            toggle(ui, theme, delete, "Delete files after archiving").on_hover_text(
                 "Moves archived source files to Recycle Bin / Trash after successful creation",
             );
-            ui.add_space(2.0);
-            ui.checkbox(&mut state.test_after_creation, "Test archived files");
-            ui.add_space(2.0);
-            let root_cb = ui.add_enabled(
-                single_dir,
-                egui::Checkbox::new(&mut state.include_root, "Include root folder"),
+            toggle(
+                ui,
+                theme,
+                &mut state.test_after_creation,
+                "Test archived files",
             );
+            let root = ui.add_enabled_ui(single_dir, |ui| {
+                toggle(ui, theme, &mut state.include_root, "Include root folder")
+            });
             if !single_dir {
-                root_cb.on_disabled_hover_text("Applies when archiving a single folder");
+                root.inner
+                    .on_disabled_hover_text("Applies when archiving a single folder");
             }
         });
 
@@ -410,24 +399,6 @@ fn render_zip_cipher_choice(ui: &mut Ui, theme: &Theme, state: &mut AddDialogSta
         "Windows Explorer cannot open AES-encrypted ZIP files."
     };
     ui.add(egui::Label::new(RichText::new(note).size(12.0).color(theme.text_2)).wrap());
-}
-
-pub(super) fn choice_button(ui: &mut Ui, theme: &Theme, label: &str, selected: bool) -> bool {
-    let fill = if selected {
-        theme.accent
-    } else {
-        theme.control
-    };
-    let fg = if selected {
-        theme.on_accent
-    } else {
-        theme.text
-    };
-    let btn = Button::new(RichText::new(label).color(fg))
-        .fill(fill)
-        .stroke(Stroke::new(1.0, theme.line))
-        .corner_radius(CornerRadius::same(4));
-    ui.add(btn).clicked()
 }
 
 pub(super) fn suggest_archive_name(

@@ -99,7 +99,13 @@ pub mod size {
     pub const MENU_ICON: f32 = 16.0;
     /// Side padding inside rows and fields, and the gap between an icon and its label.
     pub const CONTROL_PAD: f32 = 8.0;
-    pub const FOCUS_STROKE: f32 = 1.0;
+    pub const STROKE: f32 = 1.0;
+    pub const SEGMENT_PAD: f32 = 10.0;
+    pub const SEGMENT_GAP: f32 = 2.0;
+    pub const CHEVRON: f32 = 12.0;
+    pub const SWITCH: [f32; 2] = [36.0, 18.0];
+    pub const SWITCH_KNOB: f32 = 10.0;
+    pub const SWITCH_KNOB_PRESSED: f32 = 13.0;
     pub const SELECTION_MARK: [f32; 2] = [3.0, 16.0];
 }
 
