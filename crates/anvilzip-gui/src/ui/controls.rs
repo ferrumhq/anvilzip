@@ -70,6 +70,19 @@ pub fn option_row(ui: &mut Ui, theme: &Theme, label: &str, selected: bool) -> bo
     paint_row(ui, theme, &row).clicked()
 }
 
+/// A menu row holding a path: no icon column, cut off to fit, full text in a tooltip.
+pub fn path_row(ui: &mut Ui, theme: &Theme, path: &str) -> bool {
+    let row = Row {
+        icon_column: false,
+        icon: None,
+        label: path,
+        shortcut: "",
+        enabled: true,
+        selected: None,
+    };
+    paint_row(ui, theme, &row).on_hover_text(path).clicked()
+}
+
 fn paint_row(ui: &mut Ui, theme: &Theme, row: &Row<'_>) -> Response {
     let enabled = row.enabled && ui.is_enabled();
     let ink = if enabled { theme.text } else { theme.text_off };
@@ -326,6 +339,54 @@ pub fn toggle(ui: &mut Ui, theme: &Theme, on: &mut bool, label: &str) -> Respons
 
     let pos = pos2(rect.min.x + text_x, rect.center().y - galley.size().y / 2.0);
     painter.galley(pos, galley, ink);
+    if response.has_focus() {
+        paint_focus(ui, theme, rect, StrokeKind::Outside);
+    }
+    response
+}
+
+/// The quiet button of a dialog, with an optional mark after its label.
+pub fn secondary_button(
+    ui: &mut Ui,
+    theme: &Theme,
+    label: &str,
+    trailing: Option<Icon>,
+) -> Response {
+    let enabled = ui.is_enabled();
+    let ink = if enabled { theme.text } else { theme.text_off };
+    let font = TextStyle::Button.resolve(ui.style());
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, ink);
+    let trailing_w = trailing.map_or(0.0, |_| size::BUTTON_GAP + size::CHEVRON);
+    let width = galley.size().x + trailing_w + 2.0 * size::BUTTON_PAD;
+    let (rect, response) = ui.allocate_exact_size(vec2(width, size::CONTROL_H), Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label));
+
+    let widgets = &ui.visuals().widgets;
+    let fill = if response.is_pointer_button_down_on() {
+        widgets.active.bg_fill
+    } else if response.hovered() {
+        widgets.hovered.bg_fill
+    } else {
+        theme.control
+    };
+    let border = Stroke::new(size::STROKE, theme.line_strong);
+    let radius = CornerRadius::same(size::RADIUS_CONTROL);
+    ui.painter()
+        .rect(rect, radius, fill, border, StrokeKind::Inside);
+
+    let text = pos2(
+        rect.min.x + size::BUTTON_PAD,
+        rect.center().y - galley.size().y / 2.0,
+    );
+    ui.painter().galley(text, galley, ink);
+    if let Some(icon) = trailing {
+        let center = pos2(
+            rect.max.x - size::BUTTON_PAD - size::CHEVRON / 2.0,
+            rect.center().y,
+        );
+        let icon_rect = Rect::from_center_size(center, Vec2::splat(size::CHEVRON));
+        icon.image(size::CHEVRON, ink).paint_at(ui, icon_rect);
+    }
     if response.has_focus() {
         paint_focus(ui, theme, rect, StrokeKind::Outside);
     }

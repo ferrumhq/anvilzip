@@ -14,7 +14,8 @@ use crate::fs_model::{archive_stem, display_clean_path};
 use crate::icons::Icon;
 use crate::jobs::ExtractJobSpec;
 use crate::settings::GuiSettings;
-use crate::theme::Theme;
+use crate::theme::{Theme, size};
+use crate::ui::controls::{path_row, secondary_button, segmented};
 
 pub struct ExtractSecurityOptions {
     pub strict_quotas: bool,
@@ -324,7 +325,7 @@ fn render_destination_picker(ui: &mut Ui, theme: &Theme, state: &mut ExtractDial
     ui.add_space(4.0);
     let mut submitted_enter = false;
     let has_history = !state.history.is_empty();
-    let reserve = if has_history { 172.0 } else { 94.0 };
+    let reserve = if has_history { 186.0 } else { 94.0 };
     let input_w = (ui.available_width() - reserve).max(160.0);
 
     ui.horizontal(|ui| {
@@ -339,7 +340,7 @@ fn render_destination_picker(ui: &mut Ui, theme: &Theme, state: &mut ExtractDial
         if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
             submitted_enter = true;
         }
-        if ui.button("Browse...").clicked() {
+        if secondary_button(ui, theme, "Browse...", None).clicked() {
             let mut picker = rfd::FileDialog::new().set_title("Extract destination");
             let cur = PathBuf::from(state.destination.trim());
             if cur.is_dir() {
@@ -356,21 +357,24 @@ fn render_destination_picker(ui: &mut Ui, theme: &Theme, state: &mut ExtractDial
             }
         }
         if has_history {
-            let recent_resp = ui.button("Recent ▾");
-            egui::Popup::from_toggle_button_response(&recent_resp).show(|ui| {
-                ui.set_max_width(420.0);
-                let mut picked = None;
-                for entry in &state.history {
-                    if ui.button(entry).clicked() {
-                        picked = Some(entry.clone());
-                        ui.close();
+            let recent = secondary_button(ui, theme, "Recent", Some(Icon::ChevronDown));
+            egui::Popup::menu(&recent)
+                .gap(f32::from(size::MENU_PAD))
+                .show(|ui| {
+                    ui.set_max_width(size::RECENT_W);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let mut picked = None;
+                    for entry in &state.history {
+                        if path_row(ui, theme, entry) {
+                            picked = Some(entry.clone());
+                            ui.close();
+                        }
                     }
-                }
-                if let Some(path) = picked {
-                    state.destination = path;
-                    state.error = None;
-                }
-            });
+                    if let Some(path) = picked {
+                        state.destination = path;
+                        state.error = None;
+                    }
+                });
         }
     });
 
@@ -444,32 +448,14 @@ fn quick_chip(ui: &mut Ui, theme: &Theme, label: &str, current_dest: &str, targe
 }
 
 fn conflict_selector(ui: &mut Ui, theme: &Theme, policy: &mut ConflictPolicy) {
-    ui.horizontal(|ui| {
-        for (value, label) in [
-            (ConflictPolicy::Ask, "Ask"),
-            (ConflictPolicy::Skip, "Skip existing"),
-            (ConflictPolicy::Overwrite, "Overwrite"),
-        ] {
-            let selected = *policy == value;
-            let fill = if selected {
-                theme.accent
-            } else {
-                theme.control
-            };
-            let fg = if selected {
-                theme.on_accent
-            } else {
-                theme.text
-            };
-            let btn = Button::new(RichText::new(label).color(fg))
-                .fill(fill)
-                .stroke(Stroke::new(1.0, theme.line))
-                .corner_radius(CornerRadius::same(4));
-            if ui.add(btn).clicked() {
-                *policy = value;
-            }
-        }
-    });
+    let choices = [
+        (ConflictPolicy::Ask, "Ask"),
+        (ConflictPolicy::Skip, "Skip existing"),
+        (ConflictPolicy::Overwrite, "Overwrite"),
+    ];
+    if let Some(picked) = segmented(ui, theme, *policy, &choices) {
+        *policy = picked;
+    }
 }
 
 #[cfg(test)]
