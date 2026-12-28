@@ -290,3 +290,30 @@ fn native_press_keeps_selection_with_modifiers_or_on_a_selected_row() {
         assert!(out.select.is_none());
     }
 }
+
+#[test]
+fn a_frame_with_the_table_drag_completes() {
+    let ctx = egui::Context::default();
+    let theme = crate::theme::DARK;
+    let geom = sample_geom(false);
+    let rows = vec![make_row("a.txt", RowKind::File)];
+    let mut state = TableDragState::default();
+
+    let mut frames = 0;
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        update_and_paint_table_drag(
+            ui,
+            &theme,
+            &mut state,
+            &geom,
+            &rows,
+            &HashSet::new(),
+            false,
+            false,
+        );
+        frames += 1;
+    });
+
+    output.textures_delta.clear();
+    assert!(frames > 0);
+}

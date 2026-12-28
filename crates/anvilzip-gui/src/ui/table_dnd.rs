@@ -98,6 +98,11 @@ pub fn update_and_paint_table_drag(
 ) -> TableDragOutcome {
     let can_interact =
         !busy && !egui::Popup::is_any_open(ui.ctx()) && ui.ctx().dragged_id().is_none();
+    // `egui_extras` sets this cursor while building the table, earlier in the same frame.
+    // Read before `ui.input`: both lock the context, and nesting them deadlocks.
+    let over_resize_handle = ui
+        .ctx()
+        .output(|o| o.cursor_icon == CursorIcon::ResizeColumn);
     let input = ui.input(|i| TableDragInput {
         primary_pressed: i.pointer.primary_pressed(),
         primary_down: i.pointer.primary_down(),
@@ -109,10 +114,7 @@ pub fn update_and_paint_table_drag(
         pointer_pos: i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()),
         viewport_rect: i.content_rect(),
         can_interact,
-        // `egui_extras` sets this cursor while building the table, earlier in the same frame.
-        over_resize_handle: ui
-            .ctx()
-            .output(|o| o.cursor_icon == CursorIcon::ResizeColumn),
+        over_resize_handle,
     });
     let (pointer_pos, ctrl) = (input.pointer_pos, input.ctrl);
 
