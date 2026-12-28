@@ -377,7 +377,9 @@ fn render_header(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState) {
                     state.error = None;
                 }
             }
-            ui.add(egui::Label::new(RichText::new(summary).color(theme.text_2)).truncate());
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add(egui::Label::new(RichText::new(summary).color(theme.text_2)).truncate());
+            });
         });
     });
 }

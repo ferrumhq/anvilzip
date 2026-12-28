@@ -2,7 +2,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use egui::text::{CCursor, CCursorRange};
-use egui::{Align, CornerRadius, Key, Layout, RichText, Sense, Stroke, TextEdit, Ui, Vec2, pos2};
+use egui::{
+    Align, CornerRadius, Key, Layout, Rect, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui,
+    Vec2, pos2,
+};
 use egui_extras::{Column, TableBuilder};
 
 use crate::file_ops::rename_selection_chars;
@@ -111,7 +114,7 @@ pub fn show_file_table(
     view: &TableView<'_>,
     marquee: Option<&mut TableMarqueeState>,
     drag: Option<&mut TableDragState>,
-    mut inline_rename: Option<&mut InlineRenameState>,
+    inline_rename: Option<&mut InlineRenameState>,
     icons: &mut SystemIconCache,
 ) -> Option<TableAction> {
     let mut action = None;
@@ -129,17 +132,90 @@ pub fn show_file_table(
         return None;
     }
 
+    let original_scroll = boost_table_scroll(ui, ui.max_rect(), view.scroll_multiplier);
+    // Always present so that column widths keep their id when the horizontal bar appears.
+    let columns_area = ScrollArea::horizontal()
+        .id_salt("file_table_hscroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            show_columns(ui, theme, view, inline_rename, icons, &mut action)
+        });
+    let viewport = columns_area.inner_rect;
+    let scroll_offset_x = columns_area.state.clamped_offset().x;
+    let DrawnTable {
+        scroll_out,
+        columns_end_x,
+        row_outer_height,
+        row_stride,
+        total_rows,
+    } = columns_area.inner;
+
+    if let Some(prev) = original_scroll {
+        ui.ctx().input_mut(|i| {
+            i.smooth_scroll_delta = prev;
+        });
+    }
+    let body_rect = visible_body_rect(ui, &scroll_out, viewport);
+    paint_table_chrome(
+        ui,
+        theme,
+        view,
+        &scroll_out,
+        viewport,
+        columns_end_x,
+        total_rows,
+    );
+    handle_right_empty_zone(ui, theme, view, body_rect, columns_end_x, &mut action);
+
+    if marquee.is_some() || drag.is_some() {
+        apply_table_pointer_interactions(
+            ui,
+            theme,
+            view,
+            marquee,
+            drag,
+            &MarqueeGeometry {
+                body_rect,
+                columns_end_x,
+                resize_grab_radius: ui.style().interaction.resize_grab_radius_side,
+                scroll_offset_x,
+                scroll_offset_y: scroll_out.state.clamped_offset().y,
+                row_outer_height,
+                row_stride,
+                has_up_row: view.flags.has_up_row,
+            },
+            &mut action,
+        );
+    }
+
+    action
+}
+
+struct DrawnTable {
+    scroll_out: egui::scroll_area::ScrollAreaOutput<()>,
+    columns_end_x: f32,
+    row_outer_height: f32,
+    row_stride: f32,
+    total_rows: usize,
+}
+
+fn show_columns(
+    ui: &mut Ui,
+    theme: &Theme,
+    view: &TableView<'_>,
+    mut inline_rename: Option<&mut InlineRenameState>,
+    icons: &mut SystemIconCache,
+    action: &mut Option<TableAction>,
+) -> DrawnTable {
     let total_rows = view.rows.len() + usize::from(view.flags.has_up_row);
     let col_count = if view.flags.in_archive { 5 } else { 4 };
     let mut row_outer_height = view.row_height;
     let mut row_stride = view.row_height;
     let mut columns_end_x = ui.max_rect().min.x;
 
-    let original_scroll = boost_table_scroll(ui, ui.max_rect(), view.scroll_multiplier);
-
     let scroll_out = build_table(ui, view.flags.in_archive)
         .header(size::HEADER_H, |mut header| {
-            columns_end_x = render_table_header(&mut header, theme, view, &mut action);
+            columns_end_x = render_table_header(&mut header, theme, view, action);
         })
         .body(|mut body| {
             let table_style = body.ui_mut().visuals().table;
@@ -157,11 +233,11 @@ pub fn show_file_table(
             body.heterogeneous_rows(heights, |mut row| {
                 let visual_idx = row.index();
                 if visual_idx == total_rows {
-                    render_empty_tail_row(&mut row, theme, col_count, view, &mut action);
+                    render_empty_tail_row(&mut row, theme, col_count, view, action);
                     return;
                 }
                 if view.flags.has_up_row && visual_idx == 0 {
-                    render_up_row(&mut row, theme, view.flags.in_archive, icons, &mut action);
+                    render_up_row(&mut row, theme, view.flags.in_archive, icons, action);
                     return;
                 }
                 let data_idx = visual_idx - usize::from(view.flags.has_up_row);
@@ -174,36 +250,19 @@ pub fn show_file_table(
                         view,
                         inline_rename.as_deref_mut(),
                         icons,
-                        &mut action,
+                        action,
                     );
                 }
             });
         });
 
-    if let Some(prev) = original_scroll {
-        ui.ctx().input_mut(|i| {
-            i.smooth_scroll_delta = prev;
-        });
+    DrawnTable {
+        scroll_out,
+        columns_end_x,
+        row_outer_height,
+        row_stride,
+        total_rows,
     }
-    paint_table_chrome(ui, theme, view, &scroll_out, columns_end_x, total_rows);
-    handle_right_empty_zone(ui, theme, view, &scroll_out, columns_end_x, &mut action);
-
-    if marquee.is_some() || drag.is_some() {
-        apply_table_pointer_interactions(
-            ui,
-            theme,
-            view,
-            marquee,
-            drag,
-            &scroll_out,
-            columns_end_x,
-            row_outer_height,
-            row_stride,
-            &mut action,
-        );
-    }
-
-    action
 }
 
 fn boost_table_scroll(ui: &Ui, rect: egui::Rect, multiplier: f32) -> Option<Vec2> {
@@ -217,18 +276,35 @@ fn boost_table_scroll(ui: &Ui, rect: egui::Rect, multiplier: f32) -> Option<Vec2
     })
 }
 
+/// Body area that is actually on screen: inside the horizontal viewport, left of the scroll bar.
+fn visible_body_rect(
+    ui: &Ui,
+    scroll_out: &egui::scroll_area::ScrollAreaOutput<()>,
+    viewport: Rect,
+) -> Rect {
+    let scrollbar_w = if scroll_out.content_size.y > scroll_out.inner_rect.height() {
+        ui.spacing().scroll.allocated_width()
+    } else {
+        0.0
+    };
+    let mut rect = scroll_out.inner_rect;
+    rect.min.x = rect.min.x.max(viewport.min.x);
+    rect.max.x = (rect.max.x.min(viewport.max.x) - scrollbar_w).max(rect.min.x);
+    rect
+}
+
 fn paint_table_chrome(
     ui: &Ui,
     theme: &Theme,
     view: &TableView<'_>,
     scroll_out: &egui::scroll_area::ScrollAreaOutput<()>,
+    viewport: Rect,
     columns_end_x: f32,
     total_rows: usize,
 ) {
-    let panel_right = ui.max_rect().max.x;
-    if columns_end_x < panel_right {
+    if columns_end_x < viewport.max.x {
         ui.painter().hline(
-            columns_end_x..=panel_right,
+            columns_end_x..=viewport.max.x,
             scroll_out.inner_rect.top() - 0.5,
             Stroke::new(1.0, theme.line),
         );
@@ -243,7 +319,7 @@ fn paint_table_chrome(
             "This folder is empty"
         };
         ui.painter().text(
-            scroll_out.inner_rect.center(),
+            scroll_out.inner_rect.intersect(viewport).center(),
             egui::Align2::CENTER_CENTER,
             msg,
             egui::FontId::proportional(13.0),
@@ -256,24 +332,15 @@ fn handle_right_empty_zone(
     ui: &mut Ui,
     theme: &Theme,
     view: &TableView<'_>,
-    scroll_out: &egui::scroll_area::ScrollAreaOutput<()>,
+    body_rect: Rect,
     columns_end_x: f32,
     action: &mut Option<TableAction>,
 ) {
-    let scrollbar_w = if scroll_out.content_size.y > scroll_out.inner_rect.height() {
-        ui.spacing().scroll.allocated_width()
-    } else {
-        0.0
-    };
     let left = columns_end_x + ui.style().interaction.resize_grab_radius_side;
-    let right = scroll_out.inner_rect.max.x - scrollbar_w;
-    if right - left < 4.0 {
+    if body_rect.max.x - left < 4.0 {
         return;
     }
-    let rect = egui::Rect::from_min_max(
-        pos2(left, scroll_out.inner_rect.top()),
-        pos2(right, scroll_out.inner_rect.bottom()),
-    );
+    let rect = Rect::from_min_max(pos2(left, body_rect.top()), body_rect.right_bottom());
     let resp = ui.interact(
         rect,
         ui.scope_id().with("table_right_empty"),
@@ -317,36 +384,16 @@ fn apply_table_pointer_interactions(
     view: &TableView<'_>,
     marquee: Option<&mut TableMarqueeState>,
     drag: Option<&mut TableDragState>,
-    scroll_out: &egui::scroll_area::ScrollAreaOutput<()>,
-    columns_end_x: f32,
-    row_outer_height: f32,
-    row_stride: f32,
+    geom: &MarqueeGeometry,
     action: &mut Option<TableAction>,
 ) {
-    let scrollbar_w = if scroll_out.content_size.y > scroll_out.inner_rect.height() {
-        ui.spacing().scroll.allocated_width()
-    } else {
-        0.0
-    };
-    let mut body_rect = scroll_out.inner_rect;
-    body_rect.max.x = (body_rect.max.x - scrollbar_w).max(body_rect.min.x);
-    let geom = MarqueeGeometry {
-        body_rect,
-        columns_end_x,
-        resize_grab_radius: ui.style().interaction.resize_grab_radius_side,
-        scroll_offset_y: scroll_out.state.clamped_offset().y,
-        row_outer_height,
-        row_stride,
-        has_up_row: view.flags.has_up_row,
-    };
-
     let mut drag_active = false;
     if let Some(drag) = drag {
         let drag_out = update_and_paint_table_drag(
             ui,
             theme,
             drag,
-            &geom,
+            geom,
             view.rows,
             view.selected,
             view.flags.in_archive,
@@ -375,7 +422,7 @@ fn apply_table_pointer_interactions(
             marquee.reset();
             return;
         }
-        let outcome = update_and_paint_marquee(ui, theme, marquee, &geom, view.rows, view.selected);
+        let outcome = update_and_paint_marquee(ui, theme, marquee, geom, view.rows, view.selected);
         if outcome.suppress_clicks {
             suppress_row_click_action(action);
         }

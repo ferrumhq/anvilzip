@@ -10,6 +10,7 @@ fn sample_geom(has_up_row: bool) -> MarqueeGeometry {
         body_rect: Rect::from_min_max(pos2(10.0, 40.0), pos2(900.0, 400.0)),
         columns_end_x: 620.0,
         resize_grab_radius: 5.0,
+        scroll_offset_x: 0.0,
         scroll_offset_y: 0.0,
         row_outer_height: 30.0,
         row_stride: 32.0,

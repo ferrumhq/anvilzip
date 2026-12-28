@@ -36,6 +36,7 @@ pub struct MarqueeGeometry {
     pub body_rect: Rect,
     pub columns_end_x: f32,
     pub resize_grab_radius: f32,
+    pub scroll_offset_x: f32,
     pub scroll_offset_y: f32,
     pub row_outer_height: f32,
     pub row_stride: f32,
@@ -83,7 +84,7 @@ pub fn update_and_paint_marquee(
         && (pos.x - geom.columns_end_x).abs() > geom.resize_grab_radius
         && hit_test_table_body(pos, geom, rows.len()) == TableHit::Empty
     {
-        state.press_content = Some(screen_to_content(pos, geom.body_rect, geom.scroll_offset_y));
+        state.press_content = Some(screen_to_content(pos, geom));
         state.active = false;
         state.pressed_in_right_empty = is_in_right_empty_zone(
             pos,
@@ -98,10 +99,9 @@ pub fn update_and_paint_marquee(
         return outcome;
     };
 
-    let current_screen = pointer_pos
-        .unwrap_or_else(|| content_to_screen(start_content, geom.body_rect, geom.scroll_offset_y));
-    let current_content = screen_to_content(current_screen, geom.body_rect, geom.scroll_offset_y);
-    let start_screen = content_to_screen(start_content, geom.body_rect, geom.scroll_offset_y);
+    let current_screen = pointer_pos.unwrap_or_else(|| content_to_screen(start_content, geom));
+    let current_content = screen_to_content(current_screen, geom);
+    let start_screen = content_to_screen(start_content, geom);
 
     if !state.active && primary_down && start_screen.distance(current_screen) >= DRAG_THRESHOLD_PX {
         state.active = true;
@@ -110,7 +110,10 @@ pub fn update_and_paint_marquee(
     if state.active {
         outcome.suppress_clicks = true;
         let content_rect = Rect::from_two_pos(start_content, current_content);
-        let hit_range = if marquee_intersects_columns(content_rect, geom.columns_end_x) {
+        let hit_range = if marquee_intersects_columns(
+            content_rect,
+            geom.columns_end_x + geom.scroll_offset_x,
+        ) {
             intersecting_data_rows(
                 content_rect.min.y,
                 content_rect.max.y,
@@ -237,13 +240,20 @@ pub fn marquee_intersects_columns(marquee_rect: Rect, columns_end_x: f32) -> boo
     marquee_rect.min.x <= columns_end_x
 }
 
-fn screen_to_content(pos: Pos2, body_rect: Rect, scroll_offset_y: f32) -> Pos2 {
-    let clamped_x = pos.x.clamp(body_rect.min.x, body_rect.max.x);
-    pos2(clamped_x, pos.y - body_rect.min.y + scroll_offset_y)
+/// Content coordinates stay put while the table scrolls in either direction.
+fn screen_to_content(pos: Pos2, geom: &MarqueeGeometry) -> Pos2 {
+    let clamped_x = pos.x.clamp(geom.body_rect.min.x, geom.body_rect.max.x);
+    pos2(
+        clamped_x + geom.scroll_offset_x,
+        pos.y - geom.body_rect.min.y + geom.scroll_offset_y,
+    )
 }
 
-fn content_to_screen(pos: Pos2, body_rect: Rect, scroll_offset_y: f32) -> Pos2 {
-    pos2(pos.x, pos.y - scroll_offset_y + body_rect.min.y)
+fn content_to_screen(pos: Pos2, geom: &MarqueeGeometry) -> Pos2 {
+    pos2(
+        pos.x - geom.scroll_offset_x,
+        pos.y - geom.scroll_offset_y + geom.body_rect.min.y,
+    )
 }
 
 #[must_use]
@@ -414,6 +424,7 @@ mod tests {
             body_rect: Rect::from_min_max(pos2(10.0, 40.0), pos2(900.0, 400.0)),
             columns_end_x: 620.0,
             resize_grab_radius: 5.0,
+            scroll_offset_x: 0.0,
             scroll_offset_y: 0.0,
             row_outer_height: 30.0,
             row_stride: 32.0,
@@ -473,6 +484,7 @@ mod tests {
             body_rect: Rect::from_min_max(pos2(0.0, 100.0), pos2(800.0, 400.0)),
             columns_end_x: 600.0,
             resize_grab_radius: 4.0,
+            scroll_offset_x: 0.0,
             scroll_offset_y: 64.0,
             row_outer_height: 32.0,
             row_stride: 32.0,
@@ -483,5 +495,23 @@ mod tests {
             hit_test_table_body(pos2(50.0, 110.0), &geom, 5),
             TableHit::DataRow(2)
         );
+    }
+
+    #[test]
+    fn content_coordinates_survive_horizontal_scroll() {
+        let mut geom = MarqueeGeometry {
+            body_rect: Rect::from_min_max(pos2(10.0, 40.0), pos2(400.0, 300.0)),
+            columns_end_x: 900.0,
+            resize_grab_radius: 3.0,
+            scroll_offset_x: 0.0,
+            scroll_offset_y: 0.0,
+            row_outer_height: 32.0,
+            row_stride: 32.0,
+            has_up_row: false,
+        };
+        let start = screen_to_content(pos2(110.0, 90.0), &geom);
+        geom.scroll_offset_x = 50.0;
+        geom.scroll_offset_y = 20.0;
+        assert_eq!(content_to_screen(start, &geom), pos2(60.0, 70.0));
     }
 }
