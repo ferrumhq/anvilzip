@@ -15,6 +15,7 @@ use crate::viewer::text_model::{
 };
 
 const COPY_FEEDBACK_DURATION: Duration = Duration::from_secs(2);
+const MIN_VIEWPORT_HEIGHT: f32 = 96.0;
 const TEXT_FONT_SIZE: f32 = 12.5;
 
 pub struct TextUiState {
@@ -269,6 +270,7 @@ fn render_text_viewport(ui: &mut Ui, theme: &Theme, text: &TextPreview, state: &
     #[allow(clippy::cast_precision_loss)]
     let gutter_w = (digits as f32 * char_w) + 14.0;
 
+    let room = ui.available_height() - 2.0 * 6.0 - 2.0;
     Frame::NONE
         .fill(theme.panel)
         .stroke(Stroke::new(1.0, theme.line))
@@ -306,7 +308,8 @@ fn render_text_viewport(ui: &mut Ui, theme: &Theme, text: &TextPreview, state: &
                 ScrollArea::both()
             }
             .id_salt("viewer_text_scroll")
-            .max_height(430.0)
+            .max_height(room.clamp(MIN_VIEWPORT_HEIGHT, 430.0))
+            .min_scrolled_height(MIN_VIEWPORT_HEIGHT)
             .auto_shrink([false, true]);
 
             if let Some(target_row) = state.scroll_to_row.take() {

@@ -4,6 +4,7 @@ use anvilzip_types::ArchiveFormat;
 use egui::text::{CCursor, CCursorRange};
 use egui::{Button, Context, CornerRadius, Id, Key, Modal, RichText, Stroke, TextEdit};
 
+use super::layout::{DialogLayout, modal_max_height};
 use super::misc::{modal_footer_right, modal_frame};
 use crate::fs_model::display_clean_path;
 use crate::icons::Icon;
@@ -82,6 +83,7 @@ pub fn show_new_folder_dialog(
 
     let resp = modal.show(ctx, |ui| {
         ui.set_width(400.0);
+        let mut layout = DialogLayout::begin(ui, modal_max_height(ui.ctx()));
         ui.label(RichText::new("New folder").size(18.0).strong());
         ui.add_space(4.0);
         ui.label(
@@ -91,51 +93,55 @@ pub fn show_new_folder_dialog(
         );
         ui.add_space(10.0);
 
-        let mut output = TextEdit::singleline(&mut state.name)
-            .desired_width(380.0)
-            .hint_text("Folder name")
-            .show(ui);
-        if !state.focus_requested {
-            output.response.request_focus();
-            let len = state.name.chars().count();
-            output
-                .state
-                .cursor
-                .set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(len))));
-            output.state.store(ui.ctx(), output.response.id);
-            state.focus_requested = true;
-        }
-        let edit = output.response;
-        if edit.changed() {
-            state.error = None;
-        }
-        let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-
-        if let Some(err) = &state.error {
-            ui.add_space(6.0);
-            ui.label(RichText::new(err).color(theme.danger));
-        }
-
-        ui.add_space(14.0);
-        modal_footer_right(ui, |ui| {
-            if ui.button("Cancel").clicked() {
-                action = Some(NewFolderAction::Cancel);
+        let enter = layout.body(ui, |ui| {
+            let mut output = TextEdit::singleline(&mut state.name)
+                .desired_width(380.0)
+                .hint_text("Folder name")
+                .show(ui);
+            if !state.focus_requested {
+                output.response.request_focus();
+                let len = state.name.chars().count();
+                output
+                    .state
+                    .cursor
+                    .set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(len))));
+                output.state.store(ui.ctx(), output.response.id);
+                state.focus_requested = true;
             }
-            let can_create = !state.name.trim().is_empty();
-            let create_btn = Button::new(RichText::new("Create").color(theme.on_accent))
-                .fill(if can_create {
-                    theme.accent
-                } else {
-                    theme.control
-                })
-                .stroke(Stroke::NONE)
-                .corner_radius(CornerRadius::same(4));
-            if (ui.add_enabled(can_create, create_btn).clicked() || enter) && can_create {
-                action = Some(NewFolderAction::Create {
-                    target: state.target.clone(),
-                    name: state.name.clone(),
-                });
+            let edit = output.response;
+            if edit.changed() {
+                state.error = None;
             }
+            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+
+            if let Some(err) = &state.error {
+                ui.add_space(6.0);
+                ui.label(RichText::new(err).color(theme.danger));
+            }
+            enter
+        });
+
+        layout.footer(ui, |ui| {
+            modal_footer_right(ui, |ui| {
+                if ui.button("Cancel").clicked() {
+                    action = Some(NewFolderAction::Cancel);
+                }
+                let can_create = !state.name.trim().is_empty();
+                let create_btn = Button::new(RichText::new("Create").color(theme.on_accent))
+                    .fill(if can_create {
+                        theme.accent
+                    } else {
+                        theme.control
+                    })
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(4));
+                if (ui.add_enabled(can_create, create_btn).clicked() || enter) && can_create {
+                    action = Some(NewFolderAction::Create {
+                        target: state.target.clone(),
+                        name: state.name.clone(),
+                    });
+                }
+            });
         });
     });
 
@@ -190,6 +196,7 @@ pub fn show_delete_confirm_dialog(
 
     let resp = modal.show(ctx, |ui| {
         ui.set_width(420.0);
+        let mut layout = DialogLayout::begin(ui, modal_max_height(ui.ctx()));
         ui.horizontal(|ui| {
             ui.add(Icon::Warning.image(20.0, theme.danger));
             let title = if is_archive {
@@ -203,41 +210,44 @@ pub fn show_delete_confirm_dialog(
         });
         ui.add_space(10.0);
 
-        let message = if state.names.len() == 1 {
-            format!("Delete \"{}\"?", state.names[0])
-        } else {
-            format!("Delete {} selected items?", state.names.len())
-        };
-        ui.label(RichText::new(message).color(theme.text));
-
-        if is_permanent {
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new("Cannot be undone.")
-                    .size(12.0)
-                    .color(theme.danger),
-            );
-        }
-
-        ui.add_space(14.0);
-        modal_footer_right(ui, |ui| {
-            if ui.button("Cancel").clicked() {
-                action = Some(DeleteConfirmAction::Cancel);
-            }
-            let confirm_label = if is_archive {
-                "Delete from archive"
-            } else if is_permanent {
-                "Delete permanently"
+        layout.body(ui, |ui| {
+            let message = if state.names.len() == 1 {
+                format!("Delete \"{}\"?", state.names[0])
             } else {
-                "Delete"
+                format!("Delete {} selected items?", state.names.len())
             };
-            let del_btn = Button::new(RichText::new(confirm_label).color(theme.on_accent))
-                .fill(theme.danger)
-                .stroke(Stroke::NONE)
-                .corner_radius(CornerRadius::same(4));
-            if ui.add(del_btn).clicked() || ui.input(|i| i.key_pressed(Key::Enter)) {
-                action = Some(DeleteConfirmAction::Confirm);
+            ui.label(RichText::new(message).color(theme.text));
+
+            if is_permanent {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Cannot be undone.")
+                        .size(12.0)
+                        .color(theme.danger),
+                );
             }
+        });
+
+        layout.footer(ui, |ui| {
+            modal_footer_right(ui, |ui| {
+                if ui.button("Cancel").clicked() {
+                    action = Some(DeleteConfirmAction::Cancel);
+                }
+                let confirm_label = if is_archive {
+                    "Delete from archive"
+                } else if is_permanent {
+                    "Delete permanently"
+                } else {
+                    "Delete"
+                };
+                let del_btn = Button::new(RichText::new(confirm_label).color(theme.on_accent))
+                    .fill(theme.danger)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(4));
+                if ui.add(del_btn).clicked() || ui.input(|i| i.key_pressed(Key::Enter)) {
+                    action = Some(DeleteConfirmAction::Confirm);
+                }
+            });
         });
     });
 

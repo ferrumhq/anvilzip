@@ -4,6 +4,7 @@ use egui::{
     Align, Button, Context, CornerRadius, Frame, Id, Layout, Margin, Modal, RichText, Stroke,
 };
 
+use super::layout::{DialogLayout, modal_max_height};
 use super::misc::{modal_footer_right, modal_frame};
 use super::viewer_panels::{
     BinaryUiState, ExternalCardUiState, show_binary_panel, show_external_card_panel,
@@ -89,12 +90,13 @@ pub fn show_viewer(
 
     let resp = modal.show(ctx, |ui| {
         ui.set_width(modal_width);
+        let mut layout = DialogLayout::begin(ui, modal_max_height(ui.ctx()));
         let icon_key =
             IconKey::for_view_source(&state.data.spec.display_name, &state.data.spec.source);
         show_viewer_header(ui, theme, &state.data, icons, &icon_key);
         ui.add_space(10.0);
 
-        match (&state.data.payload, &mut state.ui_state) {
+        layout.body(ui, |ui| match (&state.data.payload, &mut state.ui_state) {
             (PreviewPayload::Text(text), ViewerUiState::Text(text_ui)) => {
                 show_text_panel(ui, ctx, theme, text, state.data.total_bytes, text_ui);
             }
@@ -124,14 +126,15 @@ pub fn show_viewer(
                 );
             }
             _ => {}
-        }
+        });
 
-        ui.add_space(12.0);
-        if state.confirm_dangerous_open {
-            show_dangerous_open_confirm(ui, theme, state, &mut action);
-        } else {
-            show_viewer_footer(ui, theme, state, &mut action, &mut open_requested);
-        }
+        layout.footer(ui, |ui| {
+            if state.confirm_dangerous_open {
+                show_dangerous_open_confirm(ui, theme, state, &mut action);
+            } else {
+                show_viewer_footer(ui, theme, state, &mut action, &mut open_requested);
+            }
+        });
     });
 
     if open_requested {

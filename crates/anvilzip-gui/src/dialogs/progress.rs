@@ -5,6 +5,7 @@ use egui::{
     ProgressBar, RichText, Stroke, Ui, Vec2,
 };
 
+use super::layout::{DialogLayout, modal_max_height};
 use super::misc::{modal_footer_right, modal_frame};
 use crate::fs_model::format_size;
 use crate::icons::Icon;
@@ -28,7 +29,8 @@ pub fn show_progress_dialog(ctx: &Context, theme: &Theme, job: &mut ActiveJob) {
 
     modal.show(ctx, |ui| {
         ui.set_width(440.0);
-        show_progress_content(ui, theme, job, true);
+        let mut layout = DialogLayout::begin(ui, modal_max_height(ui.ctx()));
+        show_progress_content(ui, theme, job, true, &mut layout);
     });
 }
 
@@ -37,75 +39,79 @@ pub fn show_progress_content(
     theme: &Theme,
     job: &mut ActiveJob,
     allow_background: bool,
+    layout: &mut DialogLayout,
 ) {
     ui.label(RichText::new(&job.title).size(18.0).strong());
     ui.add_space(4.0);
     ui.add(egui::Label::new(RichText::new(&job.subtitle).color(theme.text_2)).truncate());
     ui.add_space(12.0);
 
-    let bar = match job.fraction() {
-        Some(frac) => ProgressBar::new(frac)
-            .fill(theme.accent)
-            .show_percentage()
-            .desired_height(18.0),
-        None => ProgressBar::new(1.0)
-            .fill(theme.accent)
-            .animate(true)
-            .desired_height(18.0),
-    };
-    ui.add(bar);
-    ui.add_space(8.0);
+    layout.body(ui, |ui| {
+        let bar = match job.fraction() {
+            Some(frac) => ProgressBar::new(frac)
+                .fill(theme.accent)
+                .show_percentage()
+                .desired_height(18.0),
+            None => ProgressBar::new(1.0)
+                .fill(theme.accent)
+                .animate(true)
+                .desired_height(18.0),
+        };
+        ui.add(bar);
+        ui.add_space(8.0);
 
-    let elapsed = job.started_at.elapsed();
-    let bytes_text = match job.progress.bytes_total {
-        Some(total) if total > 0 => format!(
-            "{} / {}",
-            format_size(job.progress.bytes_done),
-            format_size(total)
-        ),
-        _ => format_size(job.progress.bytes_done),
-    };
-    let files_text = match job.progress.files_total {
-        Some(total) => format!("{} / {total} files", job.progress.files_done),
-        None => format!("{} files", job.progress.files_done),
-    };
+        let elapsed = job.started_at.elapsed();
+        let bytes_text = match job.progress.bytes_total {
+            Some(total) if total > 0 => format!(
+                "{} / {}",
+                format_size(job.progress.bytes_done),
+                format_size(total)
+            ),
+            _ => format_size(job.progress.bytes_done),
+        };
+        let files_text = match job.progress.files_total {
+            Some(total) => format!("{} / {total} files", job.progress.files_done),
+            None => format!("{} files", job.progress.files_done),
+        };
 
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(format!("{bytes_text}  •  {files_text}"))
-                .size(12.0)
-                .color(theme.text_2),
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let time_label = estimate_remaining(elapsed, job.fraction()).map_or_else(
-                || format!("Elapsed {}", format_duration(elapsed)),
-                |rem| format!("~{} left", format_duration(rem)),
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("{bytes_text}  •  {files_text}"))
+                    .size(12.0)
+                    .color(theme.text_2),
             );
-            ui.label(RichText::new(time_label).size(12.0).color(theme.text_2));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let time_label = estimate_remaining(elapsed, job.fraction()).map_or_else(
+                    || format!("Elapsed {}", format_duration(elapsed)),
+                    |rem| format!("~{} left", format_duration(rem)),
+                );
+                ui.label(RichText::new(time_label).size(12.0).color(theme.text_2));
+            });
         });
+
+        if let Some(item) = &job.progress.current_item {
+            ui.add_space(4.0);
+            ui.add(egui::Label::new(RichText::new(item).size(12.0).color(theme.text_2)).truncate());
+        }
     });
 
-    if let Some(item) = &job.progress.current_item {
-        ui.add_space(4.0);
-        ui.add(egui::Label::new(RichText::new(item).size(12.0).color(theme.text_2)).truncate());
-    }
-
-    ui.add_space(14.0);
-    modal_footer_right(ui, |ui| {
-        let cancel_label = if job.cancelling {
-            "Cancelling..."
-        } else {
-            "Cancel"
-        };
-        if ui
-            .add_enabled(!job.cancelling, Button::new(cancel_label))
-            .clicked()
-        {
-            job.cancel();
-        }
-        if allow_background && ui.button("Background").clicked() {
-            job.backgrounded = true;
-        }
+    layout.footer(ui, |ui| {
+        modal_footer_right(ui, |ui| {
+            let cancel_label = if job.cancelling {
+                "Cancelling..."
+            } else {
+                "Cancel"
+            };
+            if ui
+                .add_enabled(!job.cancelling, Button::new(cancel_label))
+                .clicked()
+            {
+                job.cancel();
+            }
+            if allow_background && ui.button("Background").clicked() {
+                job.backgrounded = true;
+            }
+        });
     });
 
     ui.ctx().request_repaint_after(Duration::from_millis(120));

@@ -7,8 +7,8 @@ use egui::{
 };
 use zeroize::Zeroizing;
 
+use super::layout::{DialogLayout, modal_max_height};
 use super::misc::{modal_footer_right, modal_frame};
-
 use crate::fs_model::{archive_stem, display_clean_path};
 use crate::icons::Icon;
 use crate::jobs::ExtractJobSpec;
@@ -205,7 +205,8 @@ pub fn show_extract_dialog(
 
     let resp = modal.show(ctx, |ui| {
         ui.set_width(500.0);
-        action = show_extract_content(ui, theme, state);
+        let mut layout = DialogLayout::begin(ui, modal_max_height(ui.ctx()));
+        action = show_extract_content(ui, theme, state, &mut layout);
     });
 
     if resp.should_close() && action.is_none() {
@@ -218,6 +219,7 @@ pub fn show_extract_content(
     ui: &mut Ui,
     theme: &Theme,
     state: &mut ExtractDialogState,
+    layout: &mut DialogLayout,
 ) -> Option<ExtractDialogAction> {
     let mut action = None;
     ui.horizontal(|ui| {
@@ -240,63 +242,66 @@ pub fn show_extract_content(
     ui.label(RichText::new(format!("{name}  •  {scope}")).color(theme.text_2));
     ui.add_space(12.0);
 
-    let submitted_enter = render_destination_picker(ui, theme, state);
+    let submitted_enter = layout.body(ui, |ui| {
+        let submitted = render_destination_picker(ui, theme, state);
 
-    ui.add_space(12.0);
-    ui.label(RichText::new("If a file already exists").color(theme.text_2));
-    ui.add_space(4.0);
-    conflict_selector(ui, theme, &mut state.conflict_policy);
+        ui.add_space(12.0);
+        ui.label(RichText::new("If a file already exists").color(theme.text_2));
+        ui.add_space(4.0);
+        conflict_selector(ui, theme, &mut state.conflict_policy);
 
-    ui.add_space(10.0);
-    ui.checkbox(&mut state.open_destination, "Open destination when done");
+        ui.add_space(10.0);
+        ui.checkbox(&mut state.open_destination, "Open destination when done");
 
-    ui.add_space(8.0);
-    CollapsingHeader::new("More options")
-        .default_open(false)
-        .show(ui, |ui| {
-            ui.checkbox(
-                &mut state.security.strict_quotas,
-                "Strict quotas (128 MiB/file, 512 MiB total, 10,000 entries, 50x ratio)",
-            );
-            ui.checkbox(
-                &mut state.security.propagate_motw,
-                "Propagate Mark-of-the-Web (Zone.Identifier)",
-            );
-            ui.checkbox(
-                &mut state.security.allow_degraded_sandbox,
-                "Allow degraded OS sandbox if strict isolation is unavailable",
-            );
-            if state.security.allow_degraded_sandbox {
-                ui.label(
-                    RichText::new(
-                        "Warning: enables fallback when full OS sandboxing cannot initialize.",
-                    )
-                    .size(12.0)
-                    .color(theme.danger),
+        ui.add_space(8.0);
+        CollapsingHeader::new("More options")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.checkbox(
+                    &mut state.security.strict_quotas,
+                    "Strict quotas (128 MiB/file, 512 MiB total, 10,000 entries, 50x ratio)",
                 );
+                ui.checkbox(
+                    &mut state.security.propagate_motw,
+                    "Propagate Mark-of-the-Web (Zone.Identifier)",
+                );
+                ui.checkbox(
+                    &mut state.security.allow_degraded_sandbox,
+                    "Allow degraded OS sandbox if strict isolation is unavailable",
+                );
+                if state.security.allow_degraded_sandbox {
+                    ui.label(
+                        RichText::new(
+                            "Warning: enables fallback when full OS sandboxing cannot initialize.",
+                        )
+                        .size(12.0)
+                        .color(theme.danger),
+                    );
+                }
+            });
+        submitted
+    });
+
+    layout.footer(ui, |ui| {
+        if let Some(err) = &state.error {
+            ui.label(RichText::new(err).color(theme.danger));
+            ui.add_space(8.0);
+        }
+        modal_footer_right(ui, |ui| {
+            if ui.button("Cancel").clicked() {
+                action = Some(ExtractDialogAction::Cancel);
+            }
+            let extract_btn = Button::new(RichText::new("Extract").color(theme.on_accent))
+                .fill(theme.accent)
+                .stroke(Stroke::NONE)
+                .corner_radius(CornerRadius::same(4));
+            if ui.add(extract_btn).clicked() || submitted_enter {
+                match state.to_job_spec() {
+                    Ok(spec) => action = Some(ExtractDialogAction::Start(Box::new(spec))),
+                    Err(msg) => state.error = Some(msg),
+                }
             }
         });
-
-    if let Some(err) = &state.error {
-        ui.add_space(8.0);
-        ui.label(RichText::new(err).color(theme.danger));
-    }
-
-    ui.add_space(14.0);
-    modal_footer_right(ui, |ui| {
-        if ui.button("Cancel").clicked() {
-            action = Some(ExtractDialogAction::Cancel);
-        }
-        let extract_btn = Button::new(RichText::new("Extract").color(theme.on_accent))
-            .fill(theme.accent)
-            .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(4));
-        if ui.add(extract_btn).clicked() || submitted_enter {
-            match state.to_job_spec() {
-                Ok(spec) => action = Some(ExtractDialogAction::Start(Box::new(spec))),
-                Err(msg) => state.error = Some(msg),
-            }
-        }
     });
     action
 }

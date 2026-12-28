@@ -34,30 +34,54 @@ pub enum GuiLaunchAction {
     TestArchives(Vec<PathBuf>),
 }
 
+/// Which dialog a standalone shell window is currently showing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StandalonePhase {
+    Add,
+    Extract,
+    Progress,
+    Password,
+    Error,
+}
+
+impl StandalonePhase {
+    /// Width is fixed per phase; height is only the starting value until content is measured.
+    #[must_use]
+    pub const fn inner_size(self) -> [f32; 2] {
+        match self {
+            Self::Add => [600.0, 440.0],
+            Self::Extract => [560.0, 420.0],
+            Self::Progress => [480.0, 220.0],
+            Self::Password => [420.0, 225.0],
+            Self::Error => [460.0, 210.0],
+        }
+    }
+}
+
 impl GuiLaunchAction {
     #[must_use]
+    pub const fn standalone_phase(&self) -> Option<StandalonePhase> {
+        match self {
+            Self::AddInputs(_) => Some(StandalonePhase::Add),
+            Self::ExtractTo(_) => Some(StandalonePhase::Extract),
+            Self::ExtractHere(_)
+            | Self::ExtractToSubdir(_)
+            | Self::QuickZip(_)
+            | Self::TestArchives(_) => Some(StandalonePhase::Progress),
+            Self::Default | Self::SetupIntegration | Self::OpenPaths(_) => None,
+        }
+    }
+
+    #[must_use]
     pub const fn is_standalone_shell(&self) -> bool {
-        matches!(
-            self,
-            Self::AddInputs(_)
-                | Self::ExtractTo(_)
-                | Self::ExtractHere(_)
-                | Self::ExtractToSubdir(_)
-                | Self::QuickZip(_)
-                | Self::TestArchives(_)
-        )
+        self.standalone_phase().is_some()
     }
 
     #[must_use]
     pub const fn initial_window_size(&self) -> [f32; 2] {
-        match self {
-            Self::Default | Self::SetupIntegration | Self::OpenPaths(_) => [1120.0, 720.0],
-            Self::AddInputs(_) => [600.0, 440.0],
-            Self::ExtractTo(_) => [560.0, 420.0],
-            Self::ExtractHere(_)
-            | Self::ExtractToSubdir(_)
-            | Self::QuickZip(_)
-            | Self::TestArchives(_) => [480.0, 220.0],
+        match self.standalone_phase() {
+            Some(phase) => phase.inner_size(),
+            None => [1120.0, 720.0],
         }
     }
 
@@ -390,6 +414,33 @@ mod tests {
 
     fn os_args(items: &[&str]) -> Vec<OsString> {
         items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn standalone_phase_sizes_and_launch_mapping_match_spec() {
+        assert_eq!(StandalonePhase::Add.inner_size(), [600.0, 440.0]);
+        assert_eq!(StandalonePhase::Extract.inner_size(), [560.0, 420.0]);
+        assert_eq!(StandalonePhase::Progress.inner_size(), [480.0, 220.0]);
+        assert_eq!(StandalonePhase::Password.inner_size(), [420.0, 225.0]);
+        assert_eq!(StandalonePhase::Error.inner_size(), [460.0, 210.0]);
+
+        assert_eq!(GuiLaunchAction::Default.standalone_phase(), None);
+        for (action, phase) in [
+            (
+                GuiLaunchAction::AddInputs(vec![PathBuf::from("a.txt")]),
+                StandalonePhase::Add,
+            ),
+            (
+                GuiLaunchAction::ExtractTo(PathBuf::from("a.zip")),
+                StandalonePhase::Extract,
+            ),
+            (
+                GuiLaunchAction::QuickZip(vec![PathBuf::from("a.txt")]),
+                StandalonePhase::Progress,
+            ),
+        ] {
+            assert_eq!(action.standalone_phase(), Some(phase));
+        }
     }
 
     #[test]

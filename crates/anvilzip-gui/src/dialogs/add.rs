@@ -10,6 +10,7 @@ use zeroize::Zeroizing;
 use super::add_fields::{
     OutputState, inspect_output, render_two_columns, suggest_archive_name, swap_archive_extension,
 };
+use super::layout::{DialogLayout, modal_max_height};
 use super::misc::{modal_footer_right, modal_frame};
 use crate::fs_model::display_clean_path;
 use crate::icons::Icon;
@@ -258,7 +259,8 @@ pub fn show_add_dialog(
 
     let resp = modal.show(ctx, |ui| {
         ui.set_width(560.0);
-        action = show_add_content(ui, theme, state);
+        let mut layout = DialogLayout::begin(ui, modal_max_height(ui.ctx()));
+        action = show_add_content(ui, theme, state, &mut layout);
     });
 
     if resp.should_close() && action.is_none() {
@@ -271,6 +273,7 @@ pub fn show_add_content(
     ui: &mut Ui,
     theme: &Theme,
     state: &mut AddDialogState,
+    layout: &mut DialogLayout,
 ) -> Option<AddDialogAction> {
     let mut action = None;
 
@@ -279,34 +282,34 @@ pub fn show_add_content(
     let submitted_enter = render_archive_name_row(ui, theme, state);
     ui.add_space(12.0);
 
-    render_two_columns(ui, theme, state);
+    layout.body(ui, |ui| render_two_columns(ui, theme, state));
 
-    if let Some(err) = &state.error {
-        ui.add_space(8.0);
-        ui.label(RichText::new(err).color(theme.danger));
-    }
-
-    ui.add_space(14.0);
-    modal_footer_right(ui, |ui| {
-        if ui.button("Cancel").clicked() {
-            action = Some(AddDialogAction::Cancel);
+    layout.footer(ui, |ui| {
+        if let Some(err) = &state.error {
+            ui.label(RichText::new(err).color(theme.danger));
+            ui.add_space(8.0);
         }
-        let can_create = !state.inputs.is_empty() && !state.archive_name.trim().is_empty();
-        let create_btn = Button::new(RichText::new("Create").color(theme.on_accent))
-            .fill(if can_create {
-                theme.accent
-            } else {
-                theme.control
-            })
-            .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(4));
-        if (ui.add_enabled(can_create, create_btn).clicked() || submitted_enter) && can_create {
-            match confirmed_job_spec(state) {
-                Ok(Some(spec)) => action = Some(AddDialogAction::Start(Box::new(spec))),
-                Ok(None) => {}
-                Err(msg) => state.error = Some(msg),
+        modal_footer_right(ui, |ui| {
+            if ui.button("Cancel").clicked() {
+                action = Some(AddDialogAction::Cancel);
             }
-        }
+            let can_create = !state.inputs.is_empty() && !state.archive_name.trim().is_empty();
+            let create_btn = Button::new(RichText::new("Create").color(theme.on_accent))
+                .fill(if can_create {
+                    theme.accent
+                } else {
+                    theme.control
+                })
+                .stroke(Stroke::NONE)
+                .corner_radius(CornerRadius::same(4));
+            if (ui.add_enabled(can_create, create_btn).clicked() || submitted_enter) && can_create {
+                match confirmed_job_spec(state) {
+                    Ok(Some(spec)) => action = Some(AddDialogAction::Start(Box::new(spec))),
+                    Ok(None) => {}
+                    Err(msg) => state.error = Some(msg),
+                }
+            }
+        });
     });
     action
 }

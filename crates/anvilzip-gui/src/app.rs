@@ -41,44 +41,9 @@ struct OpenArchive {
     password: Option<Zeroizing<String>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum StandalonePhase {
-    Add,
-    Extract,
-    Progress,
-    Password,
-    Error,
-}
-
-impl StandalonePhase {
-    pub(super) const fn inner_size(self) -> [f32; 2] {
-        match self {
-            Self::Add => [600.0, 440.0],
-            Self::Extract => [560.0, 420.0],
-            Self::Progress => [480.0, 220.0],
-            Self::Password => [420.0, 225.0],
-            Self::Error => [460.0, 210.0],
-        }
-    }
-}
-
-const fn initial_standalone_phase(launch: &GuiLaunchAction) -> Option<StandalonePhase> {
-    match launch {
-        GuiLaunchAction::AddInputs(_) => Some(StandalonePhase::Add),
-        GuiLaunchAction::ExtractTo(_) => Some(StandalonePhase::Extract),
-        GuiLaunchAction::ExtractHere(_)
-        | GuiLaunchAction::ExtractToSubdir(_)
-        | GuiLaunchAction::QuickZip(_)
-        | GuiLaunchAction::TestArchives(_) => Some(StandalonePhase::Progress),
-        GuiLaunchAction::Default
-        | GuiLaunchAction::SetupIntegration
-        | GuiLaunchAction::OpenPaths(_) => None,
-    }
-}
-
 pub struct AnvilZipApp {
     standalone_shell: bool,
-    standalone_phase: Option<StandalonePhase>,
+    standalone_request: Option<egui::Vec2>,
     settings: GuiSettings,
     theme_observer: SystemThemeObserver,
     last_theme: Option<(Theme, bool)>,
@@ -141,11 +106,10 @@ impl AnvilZipApp {
             .unwrap_or_else(|| PathBuf::from("."));
         let standalone_shell = launch.is_standalone_shell();
         let initial_title = launch.initial_window_title().to_owned();
-        let initial_phase = initial_standalone_phase(&launch);
 
         let mut app = Self {
             standalone_shell,
-            standalone_phase: initial_phase,
+            standalone_request: None,
             settings,
             theme_observer,
             last_theme: None,
@@ -989,35 +953,8 @@ mod tests {
 
     use anvilzip_types::ArchiveFormat;
 
-    use super::{
-        StandalonePhase, initial_standalone_phase, should_probe_initial_file_as_archive,
-        window_title_for_location,
-    };
+    use super::{should_probe_initial_file_as_archive, window_title_for_location};
     use crate::fs_model::Location;
-    use crate::launch::GuiLaunchAction;
-
-    #[test]
-    fn standalone_phase_sizes_and_initial_mapping_match_spec() {
-        assert_eq!(StandalonePhase::Add.inner_size(), [600.0, 440.0]);
-        assert_eq!(StandalonePhase::Extract.inner_size(), [560.0, 420.0]);
-        assert_eq!(StandalonePhase::Progress.inner_size(), [480.0, 220.0]);
-        assert_eq!(StandalonePhase::Password.inner_size(), [420.0, 225.0]);
-        assert_eq!(StandalonePhase::Error.inner_size(), [460.0, 210.0]);
-
-        assert_eq!(initial_standalone_phase(&GuiLaunchAction::Default), None);
-        assert_eq!(
-            initial_standalone_phase(&GuiLaunchAction::AddInputs(vec![PathBuf::from("a.txt")])),
-            Some(StandalonePhase::Add)
-        );
-        assert_eq!(
-            initial_standalone_phase(&GuiLaunchAction::ExtractTo(PathBuf::from("a.zip"))),
-            Some(StandalonePhase::Extract)
-        );
-        assert_eq!(
-            initial_standalone_phase(&GuiLaunchAction::QuickZip(vec![PathBuf::from("a.txt")])),
-            Some(StandalonePhase::Progress)
-        );
-    }
 
     #[test]
     fn initial_file_probe_skips_plain_and_system_files_but_keeps_containers() {
