@@ -1,9 +1,17 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::io::{Cursor, Read, Seek, SeekFrom, Write};
+use std::fs::{self, File};
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anvilzip_formats::age_envelope::{decrypt_reader, encrypt_writer, is_age_stream};
-use anvilzip_types::AnvilZipError;
+use anvilzip_formats::pack::{PackMethod, PackOptions, ZipEncryption, pack_inputs_to_file};
+use anvilzip_formats::{tar_bz2, tar_gz, tar_raw, tar_xz, tar_zst};
+use anvilzip_guard::{ExtractionPolicy, GuardContext};
+use anvilzip_types::{AnvilZipError, SafeRelativePath};
+use tempfile::TempDir;
+use zeroize::Zeroizing;
 
 const PASSWORD: &str = "correct horse";
 
@@ -102,4 +110,92 @@ fn modified_byte_fails_authentication() {
     bytes[middle] ^= 1;
     let mut reader = decrypt_reader(Cursor::new(bytes), PASSWORD).unwrap();
     assert!(reader.read_to_end(&mut Vec::new()).is_err());
+}
+
+fn options(method: PackMethod) -> PackOptions {
+    PackOptions {
+        method,
+        threads: Some(2),
+        include_root: true,
+        password: Some(Zeroizing::new(PASSWORD.to_owned())),
+        zip_encryption: ZipEncryption::Aes256,
+        comment: None,
+    }
+}
+
+fn sample_folder(dir: &TempDir) -> PathBuf {
+    let src = dir.path().join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("a.txt"), b"alpha").unwrap();
+    fs::write(src.join("b.bin"), payload()).unwrap();
+    src
+}
+
+#[test]
+fn every_tar_format_packs_into_the_envelope() {
+    let dir = TempDir::new().unwrap();
+    let inputs = [sample_folder(&dir)];
+    let formats = [
+        (PackMethod::Tar, "x.tar.age"),
+        (PackMethod::TarZst { level: None }, "x.tar.zst.age"),
+        (PackMethod::TarGz { level: None }, "x.tar.gz.age"),
+        (PackMethod::TarXz { level: None }, "x.tar.xz.age"),
+        (PackMethod::TarBz2 { level: None }, "x.tar.bz2.age"),
+    ];
+    for (method, name) in formats {
+        let out = dir.path().join(name);
+        let cancel = AtomicBool::new(false);
+        pack_inputs_to_file(&inputs, &out, &options(method), &cancel, |_| {}).unwrap();
+
+        let mut file = BufReader::new(File::open(&out).unwrap());
+        assert!(is_age_stream(&mut file).unwrap(), "{name}");
+        let reader = decrypt_reader(file, PASSWORD).unwrap();
+        let entries = match method {
+            PackMethod::Tar => tar_raw::list_reader(reader),
+            PackMethod::TarZst { .. } => tar_zst::list_reader(reader),
+            PackMethod::TarGz { .. } => tar_gz::list_reader(reader),
+            PackMethod::TarXz { .. } => tar_xz::list_reader(reader),
+            _ => tar_bz2::list_reader(reader),
+        }
+        .unwrap();
+        assert_eq!(entries.len(), 3, "{name}");
+    }
+}
+
+#[test]
+fn selective_extraction_uses_the_index_through_the_envelope() {
+    let dir = TempDir::new().unwrap();
+    let inputs = [sample_folder(&dir)];
+    let out = dir.path().join("x.tar.zst.age");
+    let opts = options(PackMethod::TarZst { level: None });
+    pack_inputs_to_file(&inputs, &out, &opts, &AtomicBool::new(false), |_| {}).unwrap();
+
+    let dest = dir.path().join("dest");
+    let mut guard = GuardContext::new(&dest, ExtractionPolicy::default()).unwrap();
+    let reader = decrypt_reader(BufReader::new(File::open(&out).unwrap()), PASSWORD).unwrap();
+    let target = SafeRelativePath::parse("src/b.bin").unwrap();
+    tar_zst::extract_many_from_reader(reader, &[target], &mut guard).unwrap();
+
+    assert_eq!(fs::read(dest.join("src/b.bin")).unwrap(), payload());
+    assert!(!dest.join("src/a.txt").exists());
+}
+
+#[test]
+fn cancelled_encrypted_pack_leaves_no_file() {
+    let dir = TempDir::new().unwrap();
+    let inputs = [sample_folder(&dir)];
+    let out_dir = dir.path().join("out");
+    let cancel = AtomicBool::new(false);
+    let opts = options(PackMethod::TarGz { level: None });
+    let res = pack_inputs_to_file(
+        &inputs,
+        &out_dir.join("x.tar.gz.age"),
+        &opts,
+        &cancel,
+        |_| {
+            cancel.store(true, Ordering::SeqCst);
+        },
+    );
+    assert!(res.is_err());
+    assert_eq!(fs::read_dir(&out_dir).unwrap().count(), 0);
 }
