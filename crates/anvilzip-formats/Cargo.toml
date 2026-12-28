@@ -13,6 +13,7 @@ default = []
 rar = ["dep:unrar-rs"]
 
 [dependencies]
+age.workspace = true
 anvilzip-entropy.workspace = true
 anvilzip-guard.workspace = true
 anvilzip-types.workspace = true

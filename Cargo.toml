@@ -19,6 +19,7 @@ repository = "https://github.com/ferrumhq/anvilzip"
 authors = ["FerrumHQ Contributors"]
 
 [workspace.dependencies]
+age = { version = "0.13", default-features = false }
 bzip2 = "0.6.1"
 clap = { version = "4.5", features = ["derive"] }
 ctrlc = "3.4"
@@ -55,3 +56,19 @@ panic = "deny"
 todo = "deny"
 unimplemented = "deny"
 module_name_repetitions = "allow"
+
+# Unoptimized scrypt and ChaCha20 make the passphrase tests take minutes.
+[profile.dev.package.chacha20]
+opt-level = 3
+
+[profile.dev.package.chacha20poly1305]
+opt-level = 3
+
+[profile.dev.package.salsa20]
+opt-level = 3
+
+[profile.dev.package.scrypt]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
