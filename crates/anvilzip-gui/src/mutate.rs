@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anvilzip_formats::common::{InputEntry, collect_directory};
 use anvilzip_formats::pack::{
-    PackMethod, PackOptions, SevenZMode, ZipMode, collect_inputs, pack_entries_to_temp_file,
-    validate_pack_options,
+    PackMethod, PackOptions, SevenZMode, ZipEncryption, ZipMode, collect_inputs,
+    pack_entries_to_temp_file, validate_pack_options,
 };
 use anvilzip_guard::{ConflictPolicy, ExtractionPolicy};
 use anvilzip_sandbox::{Broker, CancelHandle, ExtractSummary, SandboxConfig, SecureTempDir};
@@ -566,6 +566,7 @@ fn build_pack_options(spec: &ArchiveMutationJobSpec) -> Result<PackOptions> {
         password: (spec.format == ArchiveFormat::SevenZ)
             .then(|| spec.password.clone())
             .flatten(),
+        zip_encryption: ZipEncryption::Aes256,
     })
 }
 

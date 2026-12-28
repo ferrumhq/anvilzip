@@ -192,15 +192,49 @@ fn pack_flags_include_root_store_zip_zstd_and_validation() {
     assert!(!bad_store.status.success());
     assert!(!bad_tzst.exists());
 
-    let bad_zip_pw = dir.path().join("bad_pw.zip");
-    let bad_pw = anvilzip(&["pack", bad_zip_pw.to_str().unwrap(), src_s, "-p", "pw"]);
-    assert!(!bad_pw.status.success());
-    assert!(!bad_zip_pw.exists());
-
     let bad_tar_lvl = dir.path().join("bad_lvl.tar");
     let bad_lvl = anvilzip(&["pack", bad_tar_lvl.to_str().unwrap(), src_s, "--level", "3"]);
     assert!(!bad_lvl.status.success());
     assert!(!bad_tar_lvl.exists());
+}
+
+#[test]
+fn pack_zip_password_flags() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("note.txt"), b"payload").unwrap();
+    let src_s = src.to_str().unwrap();
+
+    let bad_tar_pw = dir.path().join("bad_pw.tar.gz");
+    let bad_pw = anvilzip(&["pack", bad_tar_pw.to_str().unwrap(), src_s, "-p", "pw"]);
+    assert!(!bad_pw.status.success());
+    assert!(!bad_tar_pw.exists());
+
+    let bare_crypto = dir.path().join("bare.zip");
+    let no_password = anvilzip(&["pack", bare_crypto.to_str().unwrap(), src_s, "--zip-crypto"]);
+    assert!(!no_password.status.success());
+    assert!(!bare_crypto.exists());
+
+    for (name, flags, warning) in [
+        ("aes.zip", &["-p", "pw"][..], "cannot open AES"),
+        (
+            "legacy.zip",
+            &["-p", "pw", "--zip-crypto"][..],
+            "ZipCrypto is weak",
+        ),
+    ] {
+        let zip = dir.path().join(name);
+        let mut args = vec!["pack", zip.to_str().unwrap(), src_s];
+        args.extend_from_slice(flags);
+        let packed = anvilzip(&args);
+        assert_ok(&packed, name);
+        assert!(String::from_utf8_lossy(&packed.stderr).contains(warning));
+        let out = dir.path().join(format!("{name}.out"));
+        let zip_s = zip.to_str().unwrap();
+        let unpacked = anvilzip(&["unpack", zip_s, "-o", out.to_str().unwrap(), "-p", "pw"]);
+        assert_ok(&unpacked, name);
+    }
 }
 
 #[test]

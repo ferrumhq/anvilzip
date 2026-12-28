@@ -3,7 +3,8 @@ use std::io::{self, Cursor, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anvilzip_formats::pack::{
-    PackMethod, PackOptions, pack_entries_to_writer, pack_inputs_to_file, validate_pack_options,
+    PackMethod, PackOptions, ZipEncryption, pack_entries_to_writer, pack_inputs_to_file,
+    validate_pack_options,
 };
 use anvilzip_formats::single_stream::{self, StreamCodec};
 use anvilzip_formats::{tar_bz2, tar_gz, tar_raw, tar_xz, zip as az_zip};
@@ -760,6 +761,7 @@ fn pack_opts(method: PackMethod) -> PackOptions {
         threads: None,
         include_root: false,
         password: None,
+        zip_encryption: ZipEncryption::Aes256,
     }
 }
 

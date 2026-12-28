@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-pub use anvilzip_formats::pack::{MAX_7Z_SOLID_BLOCK_MIB, SevenZMode, ZipMode};
+pub use anvilzip_formats::pack::{MAX_7Z_SOLID_BLOCK_MIB, SevenZMode, ZipEncryption, ZipMode};
 use anvilzip_formats::pack::{PackMethod, PackOptions, pack_inputs_to_file};
 use anvilzip_guard::ExtractionPolicy;
 use anvilzip_sandbox::{Broker, CancelHandle, SecureTempDir};
@@ -22,6 +22,7 @@ pub struct PackJobSpec {
     pub compression_level: i32,
     pub solid_block_mib: u64,
     pub password: Option<Zeroizing<String>>,
+    pub zip_encryption: ZipEncryption,
     pub threads: usize,
     pub include_root: bool,
     pub test_after_creation: bool,
@@ -187,6 +188,7 @@ fn spec_to_pack_options(spec: &PackJobSpec) -> Result<PackOptions> {
         threads: Some(spec.threads),
         include_root: spec.include_root,
         password: spec.password.clone(),
+        zip_encryption: spec.zip_encryption,
     })
 }
 

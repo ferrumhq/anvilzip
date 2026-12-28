@@ -16,6 +16,7 @@ use crate::common::{
 };
 use crate::seven_z::{self, SevenZPackOptions};
 use crate::tar_zst::{self, TarZstPackOptions};
+pub use crate::zip::ZipEncryption;
 use crate::zip::{self, ZipCompression, ZipPackOptions};
 use crate::{tar_bz2, tar_gz, tar_raw, tar_xz};
 
@@ -69,6 +70,8 @@ pub struct PackOptions {
     pub threads: Option<usize>,
     pub include_root: bool,
     pub password: Option<Zeroizing<String>>,
+    /// Applies to `.zip` only; `.7z` always uses AES-256.
+    pub zip_encryption: ZipEncryption,
 }
 
 impl fmt::Debug for PackOptions {
@@ -78,6 +81,7 @@ impl fmt::Debug for PackOptions {
             .field("threads", &self.threads)
             .field("include_root", &self.include_root)
             .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("zip_encryption", &self.zip_encryption)
             .finish()
     }
 }
@@ -207,17 +211,34 @@ pub fn validate_pack_options(opts: &PackOptions) -> Result<()> {
         PackMethod::TarBz2 { level } => check_level(level, 1, ".tar.bz2")?,
     }
 
+    validate_encryption(opts)
+}
+
+fn validate_encryption(opts: &PackOptions) -> Result<()> {
+    if opts.zip_encryption == ZipEncryption::ZipCrypto {
+        match opts.method {
+            PackMethod::Zip {
+                mode: ZipMode::Zstd,
+                ..
+            } => return Err(invalid_input("ZipCrypto cannot be combined with Zstandard")),
+            PackMethod::Zip { .. } if opts.password.is_some() => {}
+            PackMethod::Zip { .. } => return Err(invalid_input("ZipCrypto requires a password")),
+            _ => return Err(invalid_input("ZipCrypto applies only to .zip archives")),
+        }
+    }
     if let Some(pw) = opts.password.as_deref() {
-        if !matches!(opts.method, PackMethod::SevenZ { .. }) {
+        if !matches!(
+            opts.method,
+            PackMethod::Zip { .. } | PackMethod::SevenZ { .. }
+        ) {
             return Err(invalid_input(
-                "password encryption during packing is only supported for .7z archives",
+                "password encryption during packing is only supported for .zip and .7z archives",
             ));
         }
         if pw.is_empty() {
             return Err(invalid_input("password must not be empty"));
         }
     }
-
     Ok(())
 }
 
@@ -380,7 +401,16 @@ fn write_entries<W: Write + Seek>(
             if let Some(threads) = opts.threads {
                 zip_opts.threads = threads;
             }
-            zip::pack_entries_to_writer(writer, entries, &zip_opts)
+            match opts.password.as_deref() {
+                Some(password) => zip::pack_entries_encrypted(
+                    writer,
+                    entries,
+                    &zip_opts,
+                    opts.zip_encryption,
+                    password,
+                ),
+                None => zip::pack_entries_to_writer(writer, entries, &zip_opts),
+            }
         }
         PackMethod::SevenZ {
             mode,
@@ -661,6 +691,7 @@ mod tests {
             threads: Some(2),
             include_root: true,
             password: None,
+            zip_encryption: ZipEncryption::Aes256,
         }
     }
 
@@ -722,7 +753,21 @@ mod tests {
             mode: ZipMode::Deflate,
             level: None,
         });
+        pw_zip.zip_encryption = ZipEncryption::ZipCrypto;
+        assert!(
+            validate_pack_options(&pw_zip).is_err(),
+            "cipher without password"
+        );
         pw_zip.password = Some(Zeroizing::new("secret".to_owned()));
+        assert!(validate_pack_options(&pw_zip).is_ok());
+        pw_zip.method = PackMethod::Zip {
+            mode: ZipMode::Zstd,
+            level: None,
+        };
+        assert!(validate_pack_options(&pw_zip).is_err());
+        pw_zip.method = PackMethod::Tar;
+        assert!(validate_pack_options(&pw_zip).is_err());
+        pw_zip.zip_encryption = ZipEncryption::Aes256;
         assert!(validate_pack_options(&pw_zip).is_err());
 
         let mut empty_pw = base_opts(PackMethod::SevenZ {

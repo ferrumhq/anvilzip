@@ -1,14 +1,21 @@
 use std::fs;
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
+use std::sync::atomic::AtomicBool;
 
+use anvilzip_formats::SharedOffsetFile;
+use anvilzip_formats::pack::{
+    PackMethod, PackOptions, ZipEncryption, ZipMode, pack_inputs_to_file,
+};
 use anvilzip_formats::zip::{
     ZipPackOptions, extract_file, extract_file_with_password, extract_one_from_file_with_password,
     extract_one_from_reader, extract_one_from_reader_with_password, extract_reader,
-    extract_reader_with_password, list_file, list_reader, pack_directory,
+    extract_reader_with_password, extract_shared_file_with_password, list_file, list_reader,
+    pack_directory,
 };
 use anvilzip_guard::{ExtractionPolicy, GuardContext};
-use anvilzip_types::{AnvilZipError, CompressionMethod, QuotaKind, SafeRelativePath};
+use anvilzip_types::{AnvilZipError, CompressionMethod, EntryKind, QuotaKind, SafeRelativePath};
 use tempfile::TempDir;
+use zeroize::Zeroizing;
 
 fn pseudo_random(len: usize) -> Vec<u8> {
     let mut state: u64 = 0xD1B5_4A32_D192_ED03;
@@ -1217,4 +1224,85 @@ fn coalesced_parallel_zip_extracts_many_small_files_zstd_extra_fallback_and_rest
         fs::read(dest_extra.join("b/second.txt")).unwrap(),
         b"second-with-big-extra"
     );
+}
+
+#[test]
+fn encrypted_zip_roundtrips_both_ciphers_with_unicode_passwords()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = TempDir::new()?;
+    let source = temp.path().join("source");
+    fs::create_dir_all(source.join("sub"))?;
+    fs::write(source.join("empty.txt"), b"")?;
+    fs::write(source.join("sub/text.txt"), "text ".repeat(20_000))?;
+    fs::write(source.join("sub/tiny.bin"), [0u8, 1, 2, 3])?;
+
+    for (name, encryption) in [
+        ("aes.zip", ZipEncryption::Aes256),
+        ("legacy.zip", ZipEncryption::ZipCrypto),
+    ] {
+        for password in ["correct horse", "пароль-Ключ"] {
+            let archive = temp.path().join(name);
+            let opts = PackOptions {
+                method: PackMethod::Zip {
+                    mode: ZipMode::Deflate,
+                    level: Some(6),
+                },
+                threads: None,
+                include_root: false,
+                password: Some(Zeroizing::new(password.to_owned())),
+                zip_encryption: encryption,
+            };
+            pack_inputs_to_file(
+                std::slice::from_ref(&source),
+                &archive,
+                &opts,
+                &AtomicBool::new(false),
+                |_| {},
+            )?;
+
+            let listed = list_file(&archive)?;
+            assert!(
+                listed
+                    .iter()
+                    .filter(|e| e.kind == EntryKind::File)
+                    .all(|e| e.encrypted),
+                "{name}: every file must be encrypted"
+            );
+
+            let dest = temp.path().join(format!("{name}-{}.out", password.len()));
+            extract_file_with_password(
+                &archive,
+                Some(password),
+                &dest,
+                ExtractionPolicy::default(),
+            )?;
+            assert_eq!(fs::read(dest.join("empty.txt"))?, b"");
+            assert_eq!(fs::read(dest.join("sub/tiny.bin"))?, [0u8, 1, 2, 3]);
+            assert_eq!(
+                fs::read_to_string(dest.join("sub/text.txt"))?,
+                "text ".repeat(20_000)
+            );
+
+            let shared = temp
+                .path()
+                .join(format!("{name}-{}.shared", password.len()));
+            let file = SharedOffsetFile::new(fs::File::open(&archive)?, 0)?;
+            let mut guard =
+                GuardContext::for_archive(&shared, &archive, ExtractionPolicy::default())?;
+            extract_shared_file_with_password(file, Some(password), &mut guard)?;
+            assert_eq!(fs::read(shared.join("sub/tiny.bin"))?, [0u8, 1, 2, 3]);
+
+            let wrong = temp.path().join(format!("{name}-{}.wrong", password.len()));
+            assert!(
+                extract_file_with_password(
+                    &archive,
+                    Some("nope"),
+                    &wrong,
+                    ExtractionPolicy::default(),
+                )
+                .is_err()
+            );
+        }
+    }
+    Ok(())
 }

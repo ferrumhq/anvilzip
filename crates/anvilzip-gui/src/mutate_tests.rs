@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use anvilzip_formats::pack::{PackMethod, PackOptions, pack_inputs_to_file};
+use anvilzip_formats::pack::{PackMethod, PackOptions, ZipEncryption, pack_inputs_to_file};
 use anvilzip_formats::{seven_z, tar_raw, tar_zst, zip};
 use anvilzip_guard::ExtractionPolicy;
 use anvilzip_sandbox::ExtractSummary;
@@ -103,6 +103,7 @@ fn create_seed_archive(
         threads: Some(2),
         include_root: false,
         password: password.map(|p| Zeroizing::new(p.to_owned())),
+        zip_encryption: ZipEncryption::Aes256,
     };
     let out = dir.join(file_name);
     let flag = AtomicBool::new(false);

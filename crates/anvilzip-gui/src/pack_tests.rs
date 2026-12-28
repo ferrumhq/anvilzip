@@ -12,7 +12,7 @@ use tempfile::TempDir;
 use zeroize::Zeroizing;
 
 use super::{
-    PackJobSpec, SevenZMode, ZipMode, default_pack_threads, run_pack_job,
+    PackJobSpec, SevenZMode, ZipEncryption, ZipMode, default_pack_threads, run_pack_job,
     run_pack_job_with_verifier,
 };
 
@@ -39,6 +39,7 @@ fn base_spec(inputs: Vec<PathBuf>, output_path: PathBuf, format: ArchiveFormat) 
         compression_level: 6,
         solid_block_mib: 16,
         password: None,
+        zip_encryption: ZipEncryption::Aes256,
         threads: 2,
         include_root: true,
         test_after_creation: false,

@@ -26,7 +26,7 @@ use crate::fs_model::{
 };
 use crate::jobs::{ActiveJob, ExtractJobSpec, JobSpec, TestJobSpec, Toast};
 use crate::launch::GuiLaunchAction;
-use crate::pack::{PackJobSpec, ZipMode, default_pack_threads};
+use crate::pack::{PackJobSpec, ZipEncryption, ZipMode, default_pack_threads};
 use crate::settings::GuiSettings;
 use crate::system_icons::SystemIconCache;
 use crate::theme::{SystemThemeObserver, Theme};
@@ -387,6 +387,7 @@ impl AnvilZipApp {
             compression_level,
             solid_block_mib: 16,
             password: None,
+            zip_encryption: ZipEncryption::Aes256,
             threads,
             include_root,
             test_after_creation: false,
