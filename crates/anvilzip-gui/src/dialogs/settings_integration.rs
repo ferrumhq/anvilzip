@@ -6,14 +6,17 @@ use anvilzip_sandbox::{
     apply_integration, integration_supported, query_integration_state, remove_all_integration,
 };
 use egui::{
-    Align, Button, Context, CornerRadius, Frame, Grid, Layout, Margin, Response, RichText, Stroke,
-    TextWrapMode, Ui,
+    Align, Button, Context, CornerRadius, Frame, Grid, Label, Layout, Margin, Response, RichText,
+    ScrollArea, Stroke, TextWrapMode, Ui, vec2,
 };
 use tracing::warn;
 
 use crate::icons::Icon;
 use crate::theme::Theme;
 use crate::ui::throttled_spinner;
+
+/// Tallest the tab grows; shorter windows scroll the body above the action bar.
+const TAB_HEIGHT: f32 = 400.0;
 
 struct IntegrationApplyOutcome {
     applied_config: IntegrationConfig,
@@ -175,7 +178,27 @@ pub(super) fn render_integration_tab(
 
     state.ensure_loaded();
     let applying = matches!(state.op, IntegrationOpState::Applying(_));
+    let size = vec2(ui.available_width(), ui.available_height().min(TAB_HEIGHT));
 
+    // Bottom-up first, so the action bar keeps its place and the body gets what is left.
+    ui.allocate_ui_with_layout(size, Layout::bottom_up(Align::Min), |ui| {
+        render_action_bar(ui, ctx, theme, state, applying);
+        ui.add_space(8.0);
+        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+            ScrollArea::vertical()
+                .id_salt("integration_tab_body")
+                .auto_shrink([false, false])
+                .show(ui, |ui| render_integration_body(ui, theme, state, applying));
+        });
+    });
+}
+
+fn render_integration_body(
+    ui: &mut Ui,
+    theme: &Theme,
+    state: &mut IntegrationTabState,
+    applying: bool,
+) {
     if state.setup_mode {
         ui.label(
             RichText::new(
@@ -188,27 +211,17 @@ pub(super) fn render_integration_tab(
     }
 
     if let Some(err) = &state.load_error {
-        ui.horizontal(|ui| {
+        ui.horizontal_top(|ui| {
             ui.add(Icon::Warning.image(14.0, theme.danger));
-            ui.label(RichText::new(err).size(12.0).color(theme.danger));
+            ui.add(Label::new(RichText::new(err).size(12.0).color(theme.danger)).wrap());
         });
         ui.add_space(6.0);
     }
 
-    ui.horizontal_top(|ui| {
-        ui.vertical(|ui| {
-            ui.set_width(244.0);
-            render_formats_column(ui, theme, &mut state.draft, applying);
-        });
-        ui.add_space(10.0);
-        ui.vertical(|ui| {
-            ui.set_width(244.0);
-            render_shell_column(ui, theme, &mut state.draft, applying);
-        });
+    ui.columns(2, |columns| {
+        render_formats_column(&mut columns[0], theme, &mut state.draft, applying);
+        render_shell_column(&mut columns[1], theme, &mut state.draft, applying);
     });
-
-    ui.add_space(12.0);
-    render_action_bar(ui, ctx, theme, state, applying);
 }
 
 fn render_linux_notice(ui: &mut Ui, theme: &Theme) {
@@ -292,11 +305,10 @@ fn render_formats_column(
     }
 
     ui.add_space(10.0);
-    ui.label(
-        RichText::new("Applies per-user in HKCU without admin rights.")
-            .size(11.5)
-            .color(theme.text_2),
-    );
+    let note = RichText::new("Applies per-user in HKCU without admin rights.")
+        .size(11.5)
+        .color(theme.text_2);
+    ui.add(Label::new(note).wrap());
 }
 
 fn render_format_checkbox(
@@ -396,69 +408,80 @@ fn render_action_bar(
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
-                match &state.op {
-                    IntegrationOpState::Applying(_) => {
-                        throttled_spinner(ui);
-                        ui.label(RichText::new("Applying...").size(12.0).color(theme.text_2));
-                    }
-                    IntegrationOpState::Applied(msg) if !dirty => {
-                        ui.add(Icon::Check.image(14.0, theme.ok));
-                        ui.label(RichText::new(msg).size(12.0).color(theme.ok));
-                    }
-                    IntegrationOpState::Failed(err) => {
-                        ui.add(Icon::Warning.image(14.0, theme.danger));
-                        ui.label(RichText::new(err).size(12.0).color(theme.danger));
-                    }
-                    _ if dirty => {
-                        ui.label(
-                            RichText::new("Unsaved changes")
-                                .size(12.0)
-                                .color(theme.text_2),
-                        );
-                    }
-                    _ => {}
-                }
-
+                // Buttons claim their width first; a long status is elided with a tooltip.
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let can_apply = !applying && (dirty || state.setup_mode);
-                    let apply_fill = if can_apply {
-                        theme.accent
-                    } else {
-                        theme.control
-                    };
-                    let apply_fg = if can_apply {
-                        theme.on_accent
-                    } else {
-                        theme.text_off
-                    };
-                    let apply_btn = Button::new(RichText::new("Apply").color(apply_fg))
-                        .fill(apply_fill)
-                        .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(4));
-                    if ui.add_enabled(can_apply, apply_btn).clicked() {
-                        let config = state.draft.clone();
-                        state.start_apply(ctx, config, false);
-                    }
-
-                    if state.live.is_any_enabled() {
-                        let remove_btn = neutral_button("Remove all", theme);
-                        if ui.add_enabled(!applying, remove_btn).clicked() {
-                            state.start_apply(ctx, IntegrationConfig::empty(), true);
-                        }
-                    }
-
-                    if dirty {
-                        let revert_btn = neutral_button("Revert", theme);
-                        if ui.add_enabled(!applying, revert_btn).clicked() {
-                            state.draft = state.live.clone();
-                            if matches!(state.op, IntegrationOpState::Failed(_)) {
-                                state.op = IntegrationOpState::Idle;
-                            }
-                        }
-                    }
+                    render_action_buttons(ui, ctx, theme, state, applying, dirty);
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        render_action_status(ui, theme, &state.op, dirty);
+                    });
                 });
             });
         });
+}
+
+fn render_action_status(ui: &mut Ui, theme: &Theme, op: &IntegrationOpState, dirty: bool) {
+    let (icon, text, color) = match op {
+        IntegrationOpState::Applying(_) => {
+            throttled_spinner(ui);
+            (None, "Applying...", theme.text_2)
+        }
+        IntegrationOpState::Applied(msg) if !dirty => (Some(Icon::Check), msg.as_str(), theme.ok),
+        IntegrationOpState::Failed(err) => (Some(Icon::Warning), err.as_str(), theme.danger),
+        _ if dirty => (None, "Unsaved changes", theme.text_2),
+        _ => return,
+    };
+    if let Some(icon) = icon {
+        ui.add(icon.image(14.0, color));
+    }
+    let status = RichText::new(text).size(12.0).color(color);
+    ui.add(Label::new(status).truncate()).on_hover_text(text);
+}
+
+/// Laid out right to left, so the first button ends up rightmost.
+fn render_action_buttons(
+    ui: &mut Ui,
+    ctx: &Context,
+    theme: &Theme,
+    state: &mut IntegrationTabState,
+    applying: bool,
+    dirty: bool,
+) {
+    let can_apply = !applying && (dirty || state.setup_mode);
+    let apply_fill = if can_apply {
+        theme.accent
+    } else {
+        theme.control
+    };
+    let apply_fg = if can_apply {
+        theme.on_accent
+    } else {
+        theme.text_off
+    };
+    let apply_btn = Button::new(RichText::new("Apply").color(apply_fg))
+        .fill(apply_fill)
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(4));
+    if ui.add_enabled(can_apply, apply_btn).clicked() {
+        let config = state.draft.clone();
+        state.start_apply(ctx, config, false);
+    }
+
+    if state.live.is_any_enabled() {
+        let remove_btn = neutral_button("Remove all", theme);
+        if ui.add_enabled(!applying, remove_btn).clicked() {
+            state.start_apply(ctx, IntegrationConfig::empty(), true);
+        }
+    }
+
+    if dirty {
+        let revert_btn = neutral_button("Revert", theme);
+        if ui.add_enabled(!applying, revert_btn).clicked() {
+            state.draft = state.live.clone();
+            if matches!(state.op, IntegrationOpState::Failed(_)) {
+                state.op = IntegrationOpState::Idle;
+            }
+        }
+    }
 }
 
 fn integration_checkbox(
