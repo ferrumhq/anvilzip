@@ -11,6 +11,7 @@ pub mod secure_temp;
 mod shell_replace;
 pub mod volumes;
 pub mod worker;
+mod worker_age;
 
 pub use broker::{ArchiveListing, Broker, ImagePreviewPixels, SandboxConfig};
 pub use cancel::CancelHandle;

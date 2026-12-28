@@ -252,7 +252,7 @@ pub const fn integration_supported() -> bool {
 }
 
 /// Containers that can be opened and extracted but are never offered as default associations.
-const BROWSE_ONLY_EXTENSIONS: &[&str] = &[".cab", ".iso"];
+const BROWSE_ONLY_EXTENSIONS: &[&str] = &[".cab", ".iso", ".age"];
 
 /// Builds a Windows Shell AQS `AppliesTo` expression matching every extension in
 /// [`FORMAT_ASSOC_GROUPS`] plus the browse-only containers.
@@ -615,6 +615,7 @@ mod tests {
         assert!(seen.contains("System.FileExtension:=\".7z\""));
         assert!(seen.contains("System.FileExtension:=\".cab\""));
         assert!(seen.contains("System.FileExtension:=\".iso\""));
+        assert!(seen.contains("System.FileExtension:=\".age\""));
         let associated = FORMAT_ASSOC_GROUPS.iter().flat_map(|g| g.extensions);
         assert!(
             associated
