@@ -19,12 +19,25 @@ AnvilZip is an open-source, security-first archive manager written in Rust for W
   - **`.7z`:** Chunked solid `LZMA2` blocks (16 MiB default, grouped by extension) with `Copy`/`Store` routing for incompressible data and optional AES-256 encryption.
   - **`.tar.zst`:** Single-pass parallel framed Zstandard (4 MiB frames) with per-payload entropy classification, RFC 8878 skippable seek table, and trailing `AZTOC001` index for O(1) listing and targeted extraction while staying readable by standard `tar --zstd`.
   - **`.tar.gz` / `.tar.xz` / `.tar.bz2`:** Creation, streaming list, full and targeted extraction. These archives cannot be edited after creation.
-  - **Passwords:** `.7z` uses AES-256. `.zip` uses AES-256 by default, which Windows Explorer cannot open; legacy ZipCrypto is opt-in for Explorer compatibility and is weak. File names inside an encrypted `.zip` stay readable.
+  - **Passwords:** every format AnvilZip creates can be password-protected; see [Passwords](#passwords).
   - **Comments:** `.zip` comments are read and written, `.rar` comments are read. They are shown as plain text with control and bidirectional characters removed.
   - **`.cab` (read-only):** Stored, MSZIP and LZX folders, including self-extracting and IExpress executables. Quantum compression and multi-cabinet sets are not supported.
   - **`.iso` (read-only):** ISO 9660 with Joliet names. UDF images (including Windows installation media) and multi-extent files are rejected, and Rock Ridge extensions are ignored.
   - **`.rar` (opt-in read-only):** Disabled by default so the default build remains strictly `MIT OR Apache-2.0`. Enabling `--features rar` adds read-only `.rar` listing and sandboxed extraction via `unrar-rs` under UnRAR license terms (no RAR creation or compression).
   - **Content auto-detection, SFX, and PE inspection (read-only):** Inside the sandboxed worker, AnvilZip detects real container formats by magic bytes regardless of file extension — opening ZIP-based packages (`.jar`, `.apk`, `.whl`, `.nupkg`, `.vsix`, `.docx`/`.xlsx`/`.pptx`, `.epub`, `.cbz`), self-extracting `.exe` archives (ZIP/7z/RAR/CAB SFX), and raw PE32/PE32+ executables (`.exe`/`.dll` sections, `.rsrc` tree, certificates, and overlays) safely without running them.
+
+## Passwords
+
+| Format | Encryption | File names |
+| --- | --- | --- |
+| `.zip` | AES-256 (default), or legacy ZipCrypto on request | Readable |
+| `.7z` | AES-256 | Hidden |
+| `.tar`, `.tar.zst`, `.tar.gz`, `.tar.xz`, `.tar.bz2` | [`age`](https://age-encryption.org) v1 envelope (scrypt + ChaCha20-Poly1305), saved as `*.tar.*.age` | Hidden |
+
+- Windows Explorer cannot open AES-encrypted `.zip` files. ZipCrypto is there only for that case and is weak.
+- `*.tar.*.age` files also open with `age` or `rage`, for example `age -d -o backup.tar.gz backup.tar.gz.age`. The size of the archive stays visible.
+- Each time such a file is listed, tested or extracted, deriving the key takes about a second and 256 MiB of memory. Files that need more than 512 MiB are refused.
+- Only tar archives are opened from `.age` files, and password-protected `.zip` and tar archives cannot be edited yet.
 
 ## Installation & Usage
 
@@ -40,7 +53,7 @@ AnvilZip is an open-source, security-first archive manager written in Rust for W
   - `anvilzip --extract-to <archive>` — opens the extraction dialog for the archive.
   - `anvilzip --add <paths...>` — opens the create-archive dialog pre-populated with `<paths...>`.
 - **CLI subcommands** (also available via the headless `anvilzip-cli` binary):
-  - `anvilzip pack <output> <inputs...>` — creates `.zip`, `.7z`, seekable `.tar.zst`, `.tar`, `.tar.gz`, `.tar.xz`, or `.tar.bz2` archives (`--password`, `--zip-crypto`, `--comment`).
+  - `anvilzip pack <output> <inputs...>` — creates `.zip`, `.7z`, seekable `.tar.zst`, `.tar`, `.tar.gz`, `.tar.xz`, or `.tar.bz2` archives (`--password`, `--zip-crypto`, `--comment`). A password-protected tar archive must be named `*.tar.*.age`.
   - `anvilzip unpack <archive> -o <dir>` — extracts an archive inside the OS sandbox.
   - `anvilzip list <archive> [--json]` — lists archive entries inside the OS sandbox.
   - `anvilzip extract-one <archive> <entry> -o <dir>` — extracts a single validated entry.
