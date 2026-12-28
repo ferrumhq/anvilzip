@@ -23,7 +23,6 @@ DisableProgramGroupPage=yes
 DisableReadyPage=yes
 DisableFinishedPage=yes
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=commandline
 SetupIconFile=..\icons\anvilzip.ico
 WizardSmallImageFile=..\windows\wizard-small.bmp
 UninstallDisplayIcon={app}\anvilzip.exe,0
