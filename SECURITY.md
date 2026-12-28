@@ -29,6 +29,19 @@ defense-in-depth layers:
    with `[REDACTED]` debug formatting and zeroized IPC buffers. Files extracted for external
    viewing are guarded by a detached `--internal-viewer-watch` helper that overwrites and
    deletes temporary files once the external viewer exits.
+5. **Password-protected archives:** Decryption and parsing happen only inside the worker.
+
+   | Format | Encryption |
+   | --- | --- |
+   | `.zip` | AES-256 (WinZip AE), or legacy ZipCrypto on request |
+   | `.7z` | AES-256 |
+   | `.tar`, `.tar.zst`, `.tar.gz`, `.tar.xz`, `.tar.bz2` | `age` v1 passphrase envelope (scrypt + ChaCha20-Poly1305), `*.tar.*.age` |
+
+   For `.tar.*.age` the decrypted tar stream is never written to disk as an intermediate file.
+   Every chunk is authenticated, a truncated file is refused before extraction starts, and a
+   failed check leaves nothing in the destination folder. These files also open with `age` or
+   `rage`. File names are hidden, the archive size is not. Each open spends about a second and
+   256 MiB on key derivation, and files that require more than 512 MiB are refused.
 
 ## Security Boundaries
 
