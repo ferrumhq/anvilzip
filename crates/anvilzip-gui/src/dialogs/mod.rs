@@ -14,7 +14,9 @@ pub mod viewer;
 mod viewer_panels;
 mod viewer_text;
 
-pub use add::{AddDialogAction, AddDialogState, show_add_content, show_add_dialog};
+pub use add::{
+    AddDialogAction, AddDialogState, resolve_compression, show_add_content, show_add_dialog,
+};
 pub use extract::{
     ExtractDialogAction, ExtractDialogState, show_extract_content, show_extract_dialog,
 };

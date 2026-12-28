@@ -15,7 +15,7 @@ use super::misc::{modal_footer_right, modal_frame};
 use crate::fs_model::display_clean_path;
 use crate::icons::Icon;
 use crate::pack::{MAX_7Z_SOLID_BLOCK_MIB, PackJobSpec, SevenZMode, ZipMode, default_pack_threads};
-use crate::settings::GuiSettings;
+use crate::settings::{DefaultCompressionLevel, GuiSettings};
 use crate::theme::Theme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +38,78 @@ impl CompressionPreset {
     }
 }
 
+impl From<DefaultCompressionLevel> for CompressionPreset {
+    fn from(level: DefaultCompressionLevel) -> Self {
+        match level {
+            DefaultCompressionLevel::Store => Self::Store,
+            DefaultCompressionLevel::Fast => Self::Fast,
+            DefaultCompressionLevel::Normal => Self::Normal,
+            DefaultCompressionLevel::Maximum => Self::Maximum,
+        }
+    }
+}
+
+/// Maps a preset to the codec modes and numeric level of each container.
+#[must_use]
+pub const fn resolve_compression(
+    format: ArchiveFormat,
+    preset: CompressionPreset,
+    zip_codec: ZipMode,
+) -> (ZipMode, SevenZMode, i32) {
+    let zip_codec = match zip_codec {
+        ZipMode::Zstd => ZipMode::Zstd,
+        ZipMode::Deflate | ZipMode::Store => ZipMode::Deflate,
+    };
+    match format {
+        ArchiveFormat::Zip => match preset {
+            CompressionPreset::Store => (ZipMode::Store, SevenZMode::Lzma2, 0),
+            CompressionPreset::Fast => (zip_codec, SevenZMode::Lzma2, 1),
+            CompressionPreset::Normal => (
+                zip_codec,
+                SevenZMode::Lzma2,
+                if matches!(zip_codec, ZipMode::Zstd) {
+                    3
+                } else {
+                    6
+                },
+            ),
+            CompressionPreset::Maximum => (
+                zip_codec,
+                SevenZMode::Lzma2,
+                if matches!(zip_codec, ZipMode::Zstd) {
+                    19
+                } else {
+                    9
+                },
+            ),
+        },
+        ArchiveFormat::SevenZ => match preset {
+            CompressionPreset::Store => (zip_codec, SevenZMode::Store, 0),
+            CompressionPreset::Fast => (zip_codec, SevenZMode::Lzma2, 1),
+            CompressionPreset::Normal => (zip_codec, SevenZMode::Lzma2, 5),
+            CompressionPreset::Maximum => (zip_codec, SevenZMode::Lzma2, 9),
+        },
+        ArchiveFormat::TarZst => {
+            let level = match preset {
+                CompressionPreset::Fast => 1,
+                CompressionPreset::Store | CompressionPreset::Normal => 3,
+                CompressionPreset::Maximum => 19,
+            };
+            (zip_codec, SevenZMode::Lzma2, level)
+        }
+        _ => (zip_codec, SevenZMode::Store, 0),
+    }
+}
+
+/// The level actually applied: `.tar` cannot compress and `.tar.zst` cannot store.
+const fn preset_for(format: ArchiveFormat, chosen: CompressionPreset) -> CompressionPreset {
+    match (format, chosen) {
+        (ArchiveFormat::Tar, _) => CompressionPreset::Store,
+        (ArchiveFormat::TarZst, CompressionPreset::Store) => CompressionPreset::Normal,
+        _ => chosen,
+    }
+}
+
 #[allow(clippy::struct_excessive_bools)]
 pub struct AddDialogState {
     pub inputs: Vec<PathBuf>,
@@ -45,6 +117,8 @@ pub struct AddDialogState {
     pub archive_name: String,
     pub format: ArchiveFormat,
     pub preset: CompressionPreset,
+    /// Survives format switches that force a different effective `preset`.
+    chosen_preset: CompressionPreset,
     pub zip_codec: ZipMode,
     pub solid_block_mib: u64,
     pub password: Zeroizing<String>,
@@ -66,11 +140,7 @@ impl AddDialogState {
     pub fn new(inputs: Vec<PathBuf>, default_dir: &Path, settings: &GuiSettings) -> Self {
         let format = settings.default_archive_format.to_archive_format();
         let archive_name = suggest_archive_name(&inputs, default_dir, format);
-        let preset = if format == ArchiveFormat::Tar {
-            CompressionPreset::Store
-        } else {
-            CompressionPreset::Normal
-        };
+        let chosen_preset = CompressionPreset::from(settings.default_compression_level);
         let threads = if settings.default_threads == 0 {
             default_pack_threads()
         } else {
@@ -81,7 +151,8 @@ impl AddDialogState {
             base_dir: default_dir.to_path_buf(),
             archive_name,
             format,
-            preset,
+            preset: preset_for(format, chosen_preset),
+            chosen_preset,
             zip_codec: ZipMode::Deflate,
             solid_block_mib: 16,
             password: Zeroizing::new(String::new()),
@@ -105,16 +176,7 @@ impl AddDialogState {
         }
         self.format = next;
         self.archive_name = swap_archive_extension(&self.archive_name, next);
-        match next {
-            ArchiveFormat::Tar => self.preset = CompressionPreset::Store,
-            ArchiveFormat::TarZst if self.preset == CompressionPreset::Store => {
-                self.preset = CompressionPreset::Normal;
-            }
-            _ if prev == ArchiveFormat::Tar && self.preset == CompressionPreset::Store => {
-                self.preset = CompressionPreset::Normal;
-            }
-            _ => {}
-        }
+        self.preset = preset_for(next, self.chosen_preset);
         if next != ArchiveFormat::SevenZ {
             self.password = Zeroizing::new(String::new());
             self.confirm_password = Zeroizing::new(String::new());
@@ -136,56 +198,17 @@ impl AddDialogState {
         match self.format {
             ArchiveFormat::Tar => self.preset = CompressionPreset::Store,
             ArchiveFormat::TarZst if preset == CompressionPreset::Store => return,
-            _ => self.preset = preset,
+            _ => {
+                self.preset = preset;
+                self.chosen_preset = preset;
+            }
         }
         self.error = None;
     }
 
     #[must_use]
     pub const fn resolved_compression(&self) -> (ZipMode, SevenZMode, i32) {
-        let zip_codec = match self.zip_codec {
-            ZipMode::Zstd => ZipMode::Zstd,
-            ZipMode::Deflate | ZipMode::Store => ZipMode::Deflate,
-        };
-        match self.format {
-            ArchiveFormat::Zip => match self.preset {
-                CompressionPreset::Store => (ZipMode::Store, SevenZMode::Lzma2, 0),
-                CompressionPreset::Fast => (zip_codec, SevenZMode::Lzma2, 1),
-                CompressionPreset::Normal => (
-                    zip_codec,
-                    SevenZMode::Lzma2,
-                    if matches!(zip_codec, ZipMode::Zstd) {
-                        3
-                    } else {
-                        6
-                    },
-                ),
-                CompressionPreset::Maximum => (
-                    zip_codec,
-                    SevenZMode::Lzma2,
-                    if matches!(zip_codec, ZipMode::Zstd) {
-                        19
-                    } else {
-                        9
-                    },
-                ),
-            },
-            ArchiveFormat::SevenZ => match self.preset {
-                CompressionPreset::Store => (zip_codec, SevenZMode::Store, 0),
-                CompressionPreset::Fast => (zip_codec, SevenZMode::Lzma2, 1),
-                CompressionPreset::Normal => (zip_codec, SevenZMode::Lzma2, 5),
-                CompressionPreset::Maximum => (zip_codec, SevenZMode::Lzma2, 9),
-            },
-            ArchiveFormat::TarZst => {
-                let level = match self.preset {
-                    CompressionPreset::Fast => 1,
-                    CompressionPreset::Store | CompressionPreset::Normal => 3,
-                    CompressionPreset::Maximum => 19,
-                };
-                (zip_codec, SevenZMode::Lzma2, level)
-            }
-            _ => (zip_codec, SevenZMode::Store, 0),
-        }
+        resolve_compression(self.format, self.preset, self.zip_codec)
     }
 
     pub(super) fn resolve_output_path(&self) -> Result<PathBuf, String> {
@@ -600,8 +623,14 @@ mod tests {
         state.set_preset(CompressionPreset::Maximum);
         assert_eq!(state.preset, CompressionPreset::Store);
 
+        // The chosen level survives the formats that cannot honour it.
         state.set_format(ArchiveFormat::Zip);
+        assert_eq!(state.preset, CompressionPreset::Fast);
+        state.set_preset(CompressionPreset::Store);
+        state.set_format(ArchiveFormat::TarZst);
         assert_eq!(state.preset, CompressionPreset::Normal);
+        state.set_format(ArchiveFormat::Zip);
+        assert_eq!(state.preset, CompressionPreset::Store);
     }
 
     #[test]

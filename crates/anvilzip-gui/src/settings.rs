@@ -11,6 +11,13 @@ use crate::fs_model::display_clean_path;
 
 pub const MAX_EXTRACT_HISTORY: usize = 10;
 
+/// What the OS calls the place deleted files go to.
+pub const TRASH_NAME: &str = if cfg!(windows) {
+    "Recycle Bin"
+} else {
+    "Trash"
+};
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeMode {
@@ -72,6 +79,16 @@ impl DefaultConflictPolicy {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DefaultCompressionLevel {
+    Store,
+    Fast,
+    #[default]
+    Normal,
+    Maximum,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 #[allow(clippy::struct_excessive_bools)]
@@ -86,10 +103,14 @@ pub struct GuiSettings {
     pub confirm_delete: bool,
     pub delete_to_trash: bool,
     pub default_archive_format: DefaultArchiveFormat,
+    pub default_compression_level: DefaultCompressionLevel,
     pub default_threads: usize,
     pub default_test_after_pack: bool,
     pub default_conflict_policy: DefaultConflictPolicy,
     pub open_destination_after_extract: bool,
+    /// Pre-filled in the Extract dialog only; `None` offers the folder of the archive.
+    pub default_extract_dir: Option<PathBuf>,
+    pub delete_archive_after_extract: bool,
     pub strict_extract_quotas: bool,
     pub propagate_motw: bool,
     pub allow_degraded_sandbox: bool,
@@ -109,10 +130,13 @@ impl Default for GuiSettings {
             confirm_delete: true,
             delete_to_trash: true,
             default_archive_format: DefaultArchiveFormat::Zip,
+            default_compression_level: DefaultCompressionLevel::Normal,
             default_threads: 0,
             default_test_after_pack: false,
             default_conflict_policy: DefaultConflictPolicy::Ask,
             open_destination_after_extract: false,
+            default_extract_dir: None,
+            delete_archive_after_extract: false,
             strict_extract_quotas: false,
             propagate_motw: true,
             allow_degraded_sandbox: false,
@@ -248,10 +272,13 @@ mod tests {
             confirm_delete: false,
             delete_to_trash: false,
             default_archive_format: DefaultArchiveFormat::SevenZ,
+            default_compression_level: DefaultCompressionLevel::Maximum,
             default_threads: 4,
             default_test_after_pack: true,
             default_conflict_policy: DefaultConflictPolicy::Overwrite,
             open_destination_after_extract: true,
+            default_extract_dir: Some(PathBuf::from("/tmp/default")),
+            delete_archive_after_extract: true,
             strict_extract_quotas: true,
             propagate_motw: false,
             allow_degraded_sandbox: true,
@@ -277,6 +304,12 @@ mod tests {
         assert_eq!(loaded.theme_mode, ThemeMode::Dark);
         assert!(loaded.compact_rows);
         assert_eq!(loaded.extract_history, Vec::<String>::new());
+        assert_eq!(
+            loaded.default_compression_level,
+            DefaultCompressionLevel::Normal
+        );
+        assert_eq!(loaded.default_extract_dir, None);
+        assert!(!loaded.delete_archive_after_extract);
 
         fs::write(&path, r#"{"default_conflict_policy":"fail"}"#).expect("write legacy policy");
         assert_eq!(

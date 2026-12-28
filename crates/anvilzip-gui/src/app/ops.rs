@@ -15,12 +15,14 @@ use crate::dialogs::extract::KnownArchiveRoot;
 use crate::dialogs::{AddDialogState, ExtractDialogState, PasswordDialogState, ViewerState};
 use crate::fs_model::{RowKind, detect_openable_archive, display_clean_path, format_size};
 use crate::jobs::{
-    ActiveJob, ExtractJobSpec, JobSpec, JobSuccess, TestJobSpec, Toast, file_name_string,
+    ActiveJob, ArchiveCleanup, ExtractJobSpec, JobSpec, JobSuccess, TestJobSpec, Toast,
+    file_name_string,
 };
 use crate::mutate::{
     ArchiveMutationJobSpec, ArchiveMutationOp, ArchiveMutationOutcome, check_archive_mutable,
 };
 use crate::pack::{SevenZMode, ZipMode, default_pack_threads};
+use crate::settings::TRASH_NAME;
 use crate::theme::Theme;
 use crate::viewer::ViewOutcome;
 
@@ -36,6 +38,8 @@ pub(super) struct BatchJobQueue {
     pub total: usize,
     pub succeeded: usize,
     pub failed: Vec<(String, String)>,
+    /// Problems of jobs that otherwise succeeded, shown once the batch ends.
+    pub warnings: Vec<String>,
     pub refresh_dir: Option<PathBuf>,
 }
 
@@ -393,6 +397,7 @@ impl AnvilZipApp {
                             allow_degraded_sandbox,
                             password: None,
                             open_destination: false,
+                            delete_archive: self.settings.delete_archive_after_extract,
                         })
                     })
                     .collect();
@@ -419,6 +424,7 @@ impl AnvilZipApp {
             allow_degraded_sandbox: self.settings.allow_degraded_sandbox,
             password: target.password,
             open_destination: self.settings.open_destination_after_extract,
+            delete_archive: self.settings.delete_archive_after_extract,
         };
         self.start_job(JobSpec::Extract(spec), ctx);
     }
@@ -483,6 +489,7 @@ impl AnvilZipApp {
             total,
             succeeded: 0,
             failed: Vec::new(),
+            warnings: Vec::new(),
             refresh_dir,
         });
         self.start_job(first, ctx);
@@ -511,12 +518,11 @@ impl AnvilZipApp {
             self.refresh_local_dir_if_related(dir, ctx);
         }
         self.toast = Some(Toast::info(format_batch_summary(&batch)));
+        for warning in &batch.warnings {
+            self.append_banner_error(warning.clone());
+        }
         if !batch.failed.is_empty() {
-            let details = format_batch_failures(&batch.failed);
-            self.banner_error = Some(match self.banner_error.take() {
-                Some(existing) => format!("{existing} {details}"),
-                None => details,
-            });
+            self.append_banner_error(format_batch_failures(&batch.failed));
         } else if self.standalone_shell && self.banner_error.is_none() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -547,6 +553,14 @@ impl AnvilZipApp {
             Ok(success) => {
                 if let Some(batch) = self.batch_queue.as_mut() {
                     batch.succeeded += 1;
+                    if let JobSuccess::Extracted {
+                        cleanup: ArchiveCleanup::Failed(err),
+                        ..
+                    } = &success
+                    {
+                        let name = finished.spec.archive_display_name();
+                        batch.warnings.push(trash_failure_message(&name, err));
+                    }
                     if finished.cancelling {
                         self.batch_queue = None;
                         if self.standalone_shell {
@@ -636,8 +650,9 @@ impl AnvilZipApp {
                 dirs,
                 bytes,
                 open_destination,
+                cleanup,
             } => {
-                let summary = if dirs > 0 {
+                let mut summary = if dirs > 0 {
                     format!(
                         "Extracted {files} file(s), {dirs} folder(s) ({})",
                         format_size(bytes)
@@ -645,12 +660,26 @@ impl AnvilZipApp {
                 } else {
                     format!("Extracted {files} file(s) ({})", format_size(bytes))
                 };
+                match cleanup {
+                    ArchiveCleanup::Untouched => {}
+                    ArchiveCleanup::Trashed(archive) => {
+                        summary = format!("{summary}; archive moved to {TRASH_NAME}");
+                        self.leave_removed_archive(&archive, ctx);
+                    }
+                    ArchiveCleanup::KeptSkipped(skipped) => {
+                        summary = format!("{summary}; archive kept, {skipped} file(s) skipped");
+                    }
+                    ArchiveCleanup::Failed(err) => {
+                        self.append_banner_error(trash_failure_message("the archive", &err));
+                    }
+                }
                 self.toast = Some(Toast::info(summary));
                 self.refresh_local_dir_if_related(&destination, ctx);
                 if open_destination && let Err(err) = open::that_detached(&destination) {
                     warn!(path = %destination.display(), error = %err, "failed to open destination folder");
-                    self.banner_error =
-                        Some(format!("Extracted, but failed to open folder: {err}"));
+                    self.append_banner_error(format!(
+                        "Extracted, but failed to open folder: {err}"
+                    ));
                 }
             }
             JobSuccess::CopiedFromArchive {
@@ -740,6 +769,26 @@ impl AnvilZipApp {
             self.start_archive_list(archive_path, outcome.format, next_dir, password, false, ctx);
         } else {
             self.refresh_local_dir_if_related(&outcome.archive_path, ctx);
+        }
+    }
+
+    fn append_banner_error(&mut self, message: String) {
+        self.banner_error = Some(match self.banner_error.take() {
+            Some(existing) => format!("{existing} {message}"),
+            None => message,
+        });
+    }
+
+    /// A browsed archive that no longer exists is left for its folder.
+    fn leave_removed_archive(&mut self, archive: &Path, ctx: &Context) {
+        let browsing_it = self
+            .open_archive
+            .as_ref()
+            .is_some_and(|open| open.archive_path == archive);
+        if browsing_it && let Some(dir) = archive.parent() {
+            self.load_local_dir(dir, None, ctx);
+        } else {
+            self.refresh_local_dir_if_related(archive, ctx);
         }
     }
 
@@ -896,6 +945,10 @@ fn format_batch_failures(failed: &[(String, String)]) -> String {
     }
 }
 
+fn trash_failure_message(name: &str, err: &str) -> String {
+    format!("Extracted, but failed to move {name} to the {TRASH_NAME}: {err}")
+}
+
 fn asks_about_conflicts(spec: &JobSpec) -> bool {
     matches!(spec, JobSpec::Extract(s) if s.policy.conflict_policy == ConflictPolicy::Ask)
 }
@@ -954,6 +1007,7 @@ mod tests {
             allow_degraded_sandbox: false,
             password: Some(Zeroizing::new("secret".to_owned())),
             open_destination: false,
+            delete_archive: false,
         })
     }
 
