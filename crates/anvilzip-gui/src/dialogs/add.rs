@@ -97,15 +97,27 @@ pub const fn resolve_compression(
             };
             (zip_codec, SevenZMode::Lzma2, level)
         }
+        ArchiveFormat::TarGz | ArchiveFormat::TarXz | ArchiveFormat::TarBz2 => {
+            let level = match preset {
+                CompressionPreset::Store | CompressionPreset::Fast => 1,
+                CompressionPreset::Normal => 6,
+                CompressionPreset::Maximum => 9,
+            };
+            (zip_codec, SevenZMode::Lzma2, level)
+        }
         _ => (zip_codec, SevenZMode::Store, 0),
     }
 }
 
-/// The level actually applied: `.tar` cannot compress and `.tar.zst` cannot store.
+/// The level actually applied: `.tar` cannot compress, compressed tarballs cannot store.
 const fn preset_for(format: ArchiveFormat, chosen: CompressionPreset) -> CompressionPreset {
     match (format, chosen) {
         (ArchiveFormat::Tar, _) => CompressionPreset::Store,
         (ArchiveFormat::TarZst, CompressionPreset::Store) => CompressionPreset::Normal,
+        (
+            ArchiveFormat::TarGz | ArchiveFormat::TarXz | ArchiveFormat::TarBz2,
+            CompressionPreset::Store,
+        ) => CompressionPreset::Fast,
         _ => chosen,
     }
 }
@@ -197,7 +209,14 @@ impl AddDialogState {
     pub(super) fn set_preset(&mut self, preset: CompressionPreset) {
         match self.format {
             ArchiveFormat::Tar => self.preset = CompressionPreset::Store,
-            ArchiveFormat::TarZst if preset == CompressionPreset::Store => return,
+            ArchiveFormat::TarZst
+            | ArchiveFormat::TarGz
+            | ArchiveFormat::TarXz
+            | ArchiveFormat::TarBz2
+                if preset == CompressionPreset::Store =>
+            {
+                return;
+            }
             _ => {
                 self.preset = preset;
                 self.chosen_preset = preset;

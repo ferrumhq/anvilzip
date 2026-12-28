@@ -36,12 +36,15 @@ pub(super) fn render_two_columns(ui: &mut Ui, theme: &Theme, state: &mut AddDial
 fn render_left_column(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState, col_w: f32) {
     ui.label(RichText::new("Archive format").color(theme.text_2));
     ui.add_space(4.0);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         for (fmt, label) in [
             (ArchiveFormat::Zip, "ZIP"),
             (ArchiveFormat::SevenZ, "7Z"),
             (ArchiveFormat::TarZst, "TAR.ZST"),
             (ArchiveFormat::Tar, "TAR"),
+            (ArchiveFormat::TarGz, "TAR.GZ"),
+            (ArchiveFormat::TarXz, "TAR.XZ"),
+            (ArchiveFormat::TarBz2, "TAR.BZ2"),
         ] {
             if choice_button(ui, theme, label, state.format == fmt) {
                 state.set_format(fmt);
@@ -60,7 +63,10 @@ fn render_left_column(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState, co
             .show_ui(ui, |ui| {
                 let choices: &[CompressionPreset] = match state.format {
                     ArchiveFormat::Tar => &[CompressionPreset::Store],
-                    ArchiveFormat::TarZst => &[
+                    ArchiveFormat::TarZst
+                    | ArchiveFormat::TarGz
+                    | ArchiveFormat::TarXz
+                    | ArchiveFormat::TarBz2 => &[
                         CompressionPreset::Fast,
                         CompressionPreset::Normal,
                         CompressionPreset::Maximum,
@@ -85,7 +91,7 @@ fn render_left_column(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState, co
     if !level_enabled {
         level_resp
             .response
-            .on_disabled_hover_text("Tar containers are uncompressed");
+            .on_disabled_hover_text("Plain .tar is uncompressed");
     }
 
     ui.add_space(10.0);
@@ -109,6 +115,16 @@ fn render_secondary_format_control(
                     )
                     .size(12.0)
                     .color(theme.text_2),
+                )
+                .wrap(),
+            );
+        }
+        ArchiveFormat::TarGz | ArchiveFormat::TarXz | ArchiveFormat::TarBz2 => {
+            ui.add(
+                egui::Label::new(
+                    RichText::new("Compressed tarball. It can be created but not edited later.")
+                        .size(12.0)
+                        .color(theme.text_2),
                 )
                 .wrap(),
             );

@@ -16,7 +16,7 @@ pub fn run(args: &PackArgs) -> Result<()> {
     let format = detect_format(&args.output)?;
     if !format.supports_creation() {
         return Err(AnvilZipError::UnsupportedFormat(format!(
-            "creating `.{format}` archives is not supported (use .zip, .7z, .tar.zst, or .tar)"
+            "creating `.{format}` archives is not supported (use .zip, .7z, .tar, .tar.zst, .tar.gz, .tar.xz, or .tar.bz2)"
         )));
     }
     let opts = build_pack_options(args, format)?;
@@ -67,10 +67,16 @@ fn build_pack_options(args: &PackArgs, format: ArchiveFormat) -> Result<PackOpti
         return Err(invalid_input("--level is not supported for .tar archives"));
     }
     if args.store {
-        if format == ArchiveFormat::TarZst {
-            return Err(invalid_input(
-                "--store is not supported for .tar.zst archives",
-            ));
+        if matches!(
+            format,
+            ArchiveFormat::TarZst
+                | ArchiveFormat::TarGz
+                | ArchiveFormat::TarXz
+                | ArchiveFormat::TarBz2
+        ) {
+            return Err(invalid_input(&format!(
+                "--store is not supported for .{format} archives"
+            )));
         }
         if args.zip_zstd {
             return Err(invalid_input("--store cannot be combined with --zip-zstd"));
@@ -99,6 +105,9 @@ fn build_pack_options(args: &PackArgs, format: ArchiveFormat) -> Result<PackOpti
         },
         ArchiveFormat::TarZst => PackMethod::TarZst { level: args.level },
         ArchiveFormat::Tar => PackMethod::Tar,
+        ArchiveFormat::TarGz => PackMethod::TarGz { level: args.level },
+        ArchiveFormat::TarXz => PackMethod::TarXz { level: args.level },
+        ArchiveFormat::TarBz2 => PackMethod::TarBz2 { level: args.level },
         other => {
             return Err(AnvilZipError::UnsupportedFormat(format!(
                 "creating `.{other}` archives is not supported"

@@ -15,9 +15,9 @@ use crate::common::{
     is_reparse_point,
 };
 use crate::seven_z::{self, SevenZPackOptions};
-use crate::tar_raw;
 use crate::tar_zst::{self, TarZstPackOptions};
 use crate::zip::{self, ZipCompression, ZipPackOptions};
+use crate::{tar_bz2, tar_gz, tar_raw, tar_xz};
 
 pub const MAX_7Z_SOLID_BLOCK_MIB: u64 = 512;
 const MIB: u64 = 1024 * 1024;
@@ -52,6 +52,15 @@ pub enum PackMethod {
         level: Option<i32>,
     },
     Tar,
+    TarGz {
+        level: Option<i32>,
+    },
+    TarXz {
+        level: Option<i32>,
+    },
+    TarBz2 {
+        level: Option<i32>,
+    },
 }
 
 #[derive(Clone)]
@@ -193,6 +202,9 @@ pub fn validate_pack_options(opts: &PackOptions) -> Result<()> {
             }
         }
         PackMethod::Tar => {}
+        PackMethod::TarGz { level } => check_level(level, 0, ".tar.gz")?,
+        PackMethod::TarXz { level } => check_level(level, 0, ".tar.xz")?,
+        PackMethod::TarBz2 { level } => check_level(level, 1, ".tar.bz2")?,
     }
 
     if let Some(pw) = opts.password.as_deref() {
@@ -207,6 +219,15 @@ pub fn validate_pack_options(opts: &PackOptions) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn check_level(level: Option<i32>, min: i32, format: &str) -> Result<()> {
+    match level {
+        Some(lvl) if !(min..=9).contains(&lvl) => Err(invalid_input(&format!(
+            "invalid compression level {lvl} for {format} (expected {min}..=9)"
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// Recursively collects input files and directories into sorted, deduplicated archive entries.
@@ -331,7 +352,17 @@ pub fn pack_entries_to_writer<W: Write + Seek>(
     entries: &[InputEntry],
     opts: &PackOptions,
 ) -> Result<PackReport> {
+    write_entries(writer, entries, opts, &AtomicBool::new(false))
+}
+
+fn write_entries<W: Write + Seek>(
+    writer: &mut W,
+    entries: &[InputEntry],
+    opts: &PackOptions,
+    cancel: &AtomicBool,
+) -> Result<PackReport> {
     validate_pack_options(opts)?;
+    let mut noop = |_| {};
 
     match opts.method {
         PackMethod::Zip { mode, level } => {
@@ -391,10 +422,15 @@ pub fn pack_entries_to_writer<W: Write + Seek>(
             }
             tar_zst::pack_entries_to_writer(writer, entries, &tz_opts)
         }
-        PackMethod::Tar => {
-            let never_cancel = AtomicBool::new(false);
-            let mut noop = |_| {};
-            tar_raw::pack_entries_to_writer(entries, writer, &never_cancel, &mut noop)
+        PackMethod::Tar => tar_raw::pack_entries_to_writer(entries, writer, cancel, &mut noop),
+        PackMethod::TarGz { level } => {
+            tar_gz::pack_entries_to_writer(entries, writer, tar_level(level)?, cancel, &mut noop)
+        }
+        PackMethod::TarXz { level } => {
+            tar_xz::pack_entries_to_writer(entries, writer, tar_level(level)?, cancel, &mut noop)
+        }
+        PackMethod::TarBz2 { level } => {
+            tar_bz2::pack_entries_to_writer(entries, writer, tar_level(level)?, cancel, &mut noop)
         }
     }
 }
@@ -458,7 +494,7 @@ pub fn pack_entries_to_temp_file<F: FnMut(PackProgress)>(
             total_files,
             &mut on_progress,
         );
-        pack_entries_to_writer(&mut writer, entries, opts)
+        write_entries(&mut writer, entries, opts, cancel_flag)
             .and_then(|report| writer.flush().map(|()| report).map_err(AnvilZipError::Io))
     };
 
@@ -596,6 +632,10 @@ impl<W: Seek, F: FnMut(PackProgress)> Seek for CancelProgressWriter<'_, W, F> {
         self.check_cancelled()?;
         self.inner.seek(pos)
     }
+}
+
+fn tar_level(level: Option<i32>) -> Result<u32> {
+    u32::try_from(level.unwrap_or(6)).map_err(|_| invalid_input("invalid compression level"))
 }
 
 fn cancelled_error() -> AnvilZipError {

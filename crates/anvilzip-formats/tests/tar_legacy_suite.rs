@@ -1,7 +1,10 @@
 use std::fs;
 use std::io::{self, Cursor, Write};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use anvilzip_formats::pack::{
+    PackMethod, PackOptions, pack_entries_to_writer, pack_inputs_to_file, validate_pack_options,
+};
 use anvilzip_formats::single_stream::{self, StreamCodec};
 use anvilzip_formats::{tar_bz2, tar_gz, tar_raw, tar_xz, zip as az_zip};
 use anvilzip_guard::{ExtractionPolicy, GuardContext};
@@ -741,4 +744,107 @@ fn single_stream_aborts_decompression_bombs() {
         );
         assert!(!bomb_dir.join("bomb.bin").exists());
     }
+}
+
+fn compressed_tar_methods() -> [(&'static str, PackMethod); 3] {
+    [
+        ("out.tar.gz", PackMethod::TarGz { level: Some(1) }),
+        ("out.tar.xz", PackMethod::TarXz { level: Some(1) }),
+        ("out.tar.bz2", PackMethod::TarBz2 { level: Some(1) }),
+    ]
+}
+
+fn pack_opts(method: PackMethod) -> PackOptions {
+    PackOptions {
+        method,
+        threads: None,
+        include_root: false,
+        password: None,
+    }
+}
+
+#[test]
+fn compressed_tar_creation_roundtrips_nested_folders() -> Result<(), Box<dyn std::error::Error>> {
+    let temp = TempDir::new()?;
+    let source = temp.path().join("source");
+    fs::create_dir_all(source.join("sub/deeper"))?;
+    fs::write(source.join("top.txt"), b"top")?;
+    fs::write(source.join("sub/deeper/leaf.txt"), "leaf ".repeat(4096))?;
+
+    for (name, method) in compressed_tar_methods() {
+        let archive = temp.path().join(name);
+        let outcome = pack_inputs_to_file(
+            std::slice::from_ref(&source),
+            &archive,
+            &pack_opts(method),
+            &AtomicBool::new(false),
+            |_| {},
+        )?;
+        assert_eq!(outcome.report.files_compressed, 2, "{name}");
+
+        let dest = temp.path().join(format!("{name}.out"));
+        let policy = ExtractionPolicy::default();
+        match method {
+            PackMethod::TarGz { .. } => tar_gz::extract_file(&archive, &dest, policy)?,
+            PackMethod::TarXz { .. } => tar_xz::extract_file(&archive, &dest, policy)?,
+            _ => tar_bz2::extract_file(&archive, &dest, policy)?,
+        };
+        assert_eq!(fs::read(dest.join("top.txt"))?, b"top");
+        assert_eq!(
+            fs::read_to_string(dest.join("sub/deeper/leaf.txt"))?,
+            "leaf ".repeat(4096)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn compressed_tar_creation_handles_empty_sets_and_bad_levels()
+-> Result<(), Box<dyn std::error::Error>> {
+    for (name, method) in compressed_tar_methods() {
+        let mut out = Cursor::new(Vec::new());
+        pack_entries_to_writer(&mut out, &[], &pack_opts(method))?;
+        let bytes = out.into_inner();
+        let listed = match method {
+            PackMethod::TarGz { .. } => tar_gz::list_reader(Cursor::new(bytes))?,
+            PackMethod::TarXz { .. } => tar_xz::list_reader(Cursor::new(bytes))?,
+            _ => tar_bz2::list_reader(Cursor::new(bytes))?,
+        };
+        assert!(listed.is_empty(), "{name}");
+    }
+    for method in [
+        PackMethod::TarGz { level: Some(10) },
+        PackMethod::TarXz { level: Some(-1) },
+        PackMethod::TarBz2 { level: Some(0) },
+    ] {
+        assert!(
+            validate_pack_options(&pack_opts(method)).is_err(),
+            "{method:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn cancelled_compressed_tar_leaves_no_file() -> Result<(), Box<dyn std::error::Error>> {
+    let temp = TempDir::new()?;
+    let input = temp.path().join("input.bin");
+    fs::write(&input, vec![7u8; 2 * 1024 * 1024])?;
+
+    for (name, method) in compressed_tar_methods() {
+        let archive = temp.path().join(name);
+        let cancel = AtomicBool::new(false);
+        let result = pack_inputs_to_file(
+            std::slice::from_ref(&input),
+            &archive,
+            &pack_opts(method),
+            &cancel,
+            |_| cancel.store(true, Ordering::SeqCst),
+        );
+        assert!(result.is_err(), "{name}");
+        assert!(!archive.exists(), "{name}");
+    }
+    let leftovers = fs::read_dir(temp.path())?.count();
+    assert_eq!(leftovers, 1, "only the input file may remain");
+    Ok(())
 }

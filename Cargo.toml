@@ -31,7 +31,7 @@ anvilzip-types = { path = "crates/anvilzip-types" }
 flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
 indicatif = "0.18"
 libc = "0.2.192"
-lzma-rust2 = { version = "0.27.0", default-features = false, features = ["std", "optimization", "xz"] }
+lzma-rust2 = { version = "0.27.0", default-features = false, features = ["std", "encoder", "optimization", "xz"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sevenz-rust2 = { version = "0.30.0", default-features = false, features = ["aes256", "bzip2", "compress", "deflate", "ppmd"] }

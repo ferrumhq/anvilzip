@@ -190,6 +190,13 @@ pub fn pack_directory(source_dir: &Path, archive_path: &Path) -> Result<PackRepo
     Ok(report)
 }
 
+/// Re-labels a `.tar` report for a stream that goes through a compressor.
+pub(crate) fn as_compressed_report(mut report: PackReport) -> PackReport {
+    report.files_compressed = report.files_compressed.saturating_add(report.files_stored);
+    report.files_stored = 0;
+    report
+}
+
 fn append_dir_entry<W: Write>(
     builder: &mut tar::Builder<W>,
     entry: &InputEntry,
