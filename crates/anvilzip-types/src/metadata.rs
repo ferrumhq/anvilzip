@@ -19,6 +19,7 @@ pub enum ArchiveFormat {
     Xz,
     Bz2,
     Rar,
+    Cab,
     Pe,
 }
 
@@ -78,6 +79,9 @@ impl ArchiveFormat {
         if ext.eq_ignore_ascii_case("tar") {
             return Some(Self::Tar);
         }
+        if ext.eq_ignore_ascii_case("cab") {
+            return Some(Self::Cab);
+        }
         if SEVEN_Z_CONTAINER_EXTENSIONS
             .iter()
             .any(|candidate| ext.eq_ignore_ascii_case(candidate))
@@ -134,6 +138,7 @@ impl ArchiveFormat {
             Self::Xz => "xz",
             Self::Bz2 => "bz2",
             Self::Rar => "rar",
+            Self::Cab => "cab",
             Self::Pe => "exe",
         }
     }

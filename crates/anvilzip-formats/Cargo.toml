@@ -19,6 +19,7 @@ anvilzip-types.workspace = true
 bzip2.workspace = true
 flate2.workspace = true
 lzma-rust2.workspace = true
+lzxd.workspace = true
 sevenz-rust2.workspace = true
 tar.workspace = true
 tempfile.workspace = true

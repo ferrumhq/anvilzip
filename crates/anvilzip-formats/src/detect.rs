@@ -15,6 +15,9 @@ const RAR4_MAGIC: [u8; 7] = [0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x00];
 const RAR5_MAGIC: [u8; 8] = [0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x01, 0x00];
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 const GZIP_MAGIC: [u8; 3] = [0x1F, 0x8B, 0x08];
+const CAB_MAGIC: [u8; 4] = *b"MSCF";
+/// Resource path of the payload `IExpress` puts into its self-extracting executables.
+const IEXPRESS_RESOURCE_PREFIX: &str = ".rsrc/RCDATA/CABINET/";
 const XZ_MAGIC: [u8; 6] = [0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00];
 const ZIP_LOCAL_MAGIC: [u8; 4] = [0x50, 0x4B, 0x03, 0x04];
 const ZIP_EOCD_MAGIC: [u8; 4] = [0x50, 0x4B, 0x05, 0x06];
@@ -37,8 +40,8 @@ pub struct DetectedContainer {
 /// Probes `reader` by magic signatures and container structure to identify its archive or
 /// PE format and byte offset, restoring the stream cursor to `0` before returning.
 ///
-/// For `MZ`/PE files, embedded self-extracting archives (`ZIP`, `7z`, `RAR`) take precedence
-/// over raw [`ArchiveFormat::Pe`].
+/// For `MZ`/PE files, embedded self-extracting archives (`ZIP`, `7z`, `RAR`, `CAB`) take
+/// precedence over raw [`ArchiveFormat::Pe`].
 ///
 /// # Errors
 ///
@@ -78,6 +81,16 @@ pub fn probe_reader<R: Read + Seek>(reader: &mut R) -> Result<DetectedContainer>
         if let Some(sfx) = find_embedded_7z_or_rar_sfx(reader, file_len, pe_bounds)? {
             reader.seek(SeekFrom::Start(0))?;
             return Ok(sfx);
+        }
+
+        if let Some(bounds) = pe_bounds
+            && let Some(offset) = find_embedded_cab(reader, file_len, bounds)?
+        {
+            reader.seek(SeekFrom::Start(0))?;
+            return Ok(DetectedContainer {
+                format: ArchiveFormat::Cab,
+                offset,
+            });
         }
 
         if pe_bounds.is_some() {
@@ -147,7 +160,56 @@ impl CompressedMagic {
     }
 }
 
+/// Looks for a cabinet at the start of the PE overlay, then in the `IExpress` resource.
+fn find_embedded_cab<R: Read + Seek>(
+    reader: &mut R,
+    file_len: u64,
+    bounds: PeBounds,
+) -> Result<Option<u64>> {
+    let overlay = [bounds.sections_end, bounds.image_end]
+        .into_iter()
+        .flat_map(|end| [Some(end), align_up(end, 512), align_up(end, 4096)])
+        .flatten();
+    for offset in overlay {
+        if offset < file_len && is_cab_header_at(reader, offset)? {
+            return Ok(Some(offset));
+        }
+    }
+
+    let entries = match pe::collect_pe_entries(reader) {
+        Ok(entries) => entries,
+        // A damaged resource tree only means there is no cabinet to find.
+        Err(AnvilZipError::CorruptArchive { .. } | AnvilZipError::InvalidPath(_)) => {
+            return Ok(None);
+        }
+        Err(err) => return Err(err),
+    };
+    for entry in entries {
+        if entry
+            .metadata
+            .path
+            .as_str()
+            .starts_with(IEXPRESS_RESOURCE_PREFIX)
+            && is_cab_header_at(reader, entry.file_offset)?
+        {
+            return Ok(Some(entry.file_offset));
+        }
+    }
+    Ok(None)
+}
+
+/// Checks the signature, the zeroed reserved field and the version, so stray bytes do not match.
+fn is_cab_header_at<R: Read + Seek>(reader: &mut R, offset: u64) -> Result<bool> {
+    reader.seek(SeekFrom::Start(offset))?;
+    let mut header = [0u8; 26];
+    let n = read_prefix(reader, &mut header)?;
+    Ok(n == header.len() && header[..4] == CAB_MAGIC && header[4..8] == [0; 4] && header[25] == 1)
+}
+
 fn detect_container_magic(prefix: &[u8]) -> Option<ArchiveFormat> {
+    if prefix.starts_with(&CAB_MAGIC) {
+        return Some(ArchiveFormat::Cab);
+    }
     if prefix.starts_with(&SEVEN_Z_MAGIC) {
         return Some(ArchiveFormat::SevenZ);
     }

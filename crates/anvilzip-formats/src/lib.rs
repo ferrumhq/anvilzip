@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod cab;
 pub mod common;
 pub mod detect;
 pub(crate) mod extract_pipeline;
