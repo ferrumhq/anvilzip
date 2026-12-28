@@ -10,13 +10,16 @@ pub enum ExternalCategory {
     Audio,
     Pdf,
     Office,
-    Image,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreviewKind {
     Text,
     Binary {
+        format_label: &'static str,
+    },
+    /// Raster image; decoded only by the sandboxed worker.
+    Image {
         format_label: &'static str,
     },
     ExternalCard {
@@ -169,14 +172,7 @@ fn classify_image(
         return None;
     };
 
-    Some(PreviewKind::ExternalCard {
-        category: ExternalCategory::Image,
-        format_label,
-        note: Some(
-            "Images are not decoded inside the main GUI process for security; open externally to view."
-                .to_owned(),
-        ),
-    })
+    Some(PreviewKind::Image { format_label })
 }
 
 #[must_use]

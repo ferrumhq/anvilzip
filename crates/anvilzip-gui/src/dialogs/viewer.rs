@@ -6,7 +6,9 @@ use egui::{
 
 use super::layout::{DialogLayout, modal_max_height};
 use super::misc::{modal_footer_right, modal_frame};
-use super::viewer_panels::{BinaryUiState, show_binary_panel, show_external_card_panel};
+use super::viewer_panels::{
+    BinaryUiState, ImageUiState, show_binary_panel, show_external_card_panel, show_image_panel,
+};
 use super::viewer_text::{TextUiState, show_text_panel};
 use crate::fs_model::format_size;
 use crate::icons::Icon;
@@ -17,6 +19,7 @@ use crate::viewer::{PreviewData, PreviewPayload, ViewJobSpec};
 enum ViewerUiState {
     Text(TextUiState),
     Binary(BinaryUiState),
+    Image(ImageUiState),
     ExternalCard,
 }
 
@@ -28,10 +31,11 @@ pub struct ViewerState {
 
 impl ViewerState {
     #[must_use]
-    pub fn new(data: PreviewData) -> Self {
-        let ui_state = match &data.payload {
+    pub fn new(mut data: PreviewData) -> Self {
+        let ui_state = match &mut data.payload {
             PreviewPayload::Text(t) => ViewerUiState::Text(TextUiState::new(&t.content)),
             PreviewPayload::Binary(b) => ViewerUiState::Binary(BinaryUiState::new(b)),
+            PreviewPayload::Image(i) => ViewerUiState::Image(ImageUiState::new(i)),
             PreviewPayload::ExternalCard(_) => ViewerUiState::ExternalCard,
         };
         Self {
@@ -99,6 +103,9 @@ pub fn show_viewer(
                     &state.data.motw,
                     bin_ui,
                 );
+            }
+            (PreviewPayload::Image(image), ViewerUiState::Image(image_ui)) => {
+                show_image_panel(ui, theme, image, &state.data.motw, image_ui);
             }
             (PreviewPayload::ExternalCard(card), ViewerUiState::ExternalCard) => {
                 show_external_card_panel(

@@ -3,8 +3,11 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use anvilzip_guard::{ExtractionPolicy, is_dangerous_extension};
-use anvilzip_sandbox::{Broker, CancelHandle, SandboxConfig, SecureTempDir, SecureTempFile};
+use anvilzip_sandbox::{
+    Broker, CancelHandle, ImagePreviewPixels, SandboxConfig, SecureTempDir, SecureTempFile,
+};
 use anvilzip_types::{ArchiveFormat, Result, SafeRelativePath};
+use tracing::warn;
 use zeroize::Zeroizing;
 
 use crate::jobs::JobProgress;
@@ -16,6 +19,8 @@ pub mod magic;
 #[cfg(test)]
 mod tests;
 pub mod text_model;
+
+const IMAGE_PREVIEW_MAX_EDGE: u32 = 2048;
 
 #[cfg(test)]
 pub use classify::ExternalCategory;
@@ -103,9 +108,15 @@ pub struct ExternalCardPreview {
     pub note: Option<String>,
 }
 
+pub struct ImagePreview {
+    pub format_label: &'static str,
+    pub pixels: ImagePreviewPixels,
+}
+
 pub enum PreviewPayload {
     Text(TextPreview),
     Binary(BinaryPreview),
+    Image(ImagePreview),
     ExternalCard(ExternalCardPreview),
 }
 
@@ -282,6 +293,7 @@ pub(crate) fn load_preview_from_path(
         PreviewKind::Binary { format_label } => {
             build_binary_preview(&probe, total_bytes, format_label)
         }
+        PreviewKind::Image { format_label } => build_image_preview(path, format_label, cancel)?,
         PreviewKind::ExternalCard {
             category: _,
             format_label,
@@ -308,6 +320,31 @@ fn build_binary_preview(
         hex_bytes: probe[..hex_len].to_vec(),
         hex_truncated: total_bytes > hex_len as u64,
     })
+}
+
+/// A decoder or sandbox failure degrades to the external-open card; nothing is decoded here.
+fn build_image_preview(
+    path: &Path,
+    format_label: &'static str,
+    cancel: Option<&CancelHandle>,
+) -> Result<PreviewPayload> {
+    let broker = Broker::new(SandboxConfig::default());
+    match broker.decode_image_preview(path, IMAGE_PREVIEW_MAX_EDGE, cancel) {
+        Ok(pixels) => Ok(PreviewPayload::Image(ImagePreview {
+            format_label,
+            pixels,
+        })),
+        Err(err) if cancel.is_some_and(CancelHandle::is_cancelled) => Err(err),
+        Err(err) => {
+            warn!(error = %err, "sandboxed image preview failed");
+            Ok(PreviewPayload::ExternalCard(ExternalCardPreview {
+                format_label,
+                note: Some(format!(
+                    "Preview unavailable: {err}. Open the file externally to view it."
+                )),
+            }))
+        }
+    }
 }
 
 fn read_up_to(path: &Path, limit: usize) -> io::Result<Vec<u8>> {

@@ -9,6 +9,8 @@ defense-in-depth layers:
    `anvilzip-guard`, `anvilzip-entropy`, `anvilzip-formats`, `anvilzip-cli`, and `anvilzip-gui`.
    No untrusted media/document container parsers or untrusted raster/SVG decoders run in the
    host GUI process.
+   Viewer previews of raster images (PNG, JPEG, GIF, WebP, BMP, ICO) are decoded by the sandboxed
+   worker, which returns size-bounded RGBA pixels.
 2. **Deterministic path and extraction guards (`anvilzip-guard`)** against directory traversal,
    symlink/hardlink escapes, NTFS Alternate Data Streams, reserved Windows device names,
    Unicode extension spoofing, zip bombs, disk exhaustion, and Mark-of-the-Web (MoTW)
