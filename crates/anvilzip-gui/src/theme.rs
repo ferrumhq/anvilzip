@@ -1,6 +1,8 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
-use egui::{Color32, Context, CornerRadius, FontId, Stroke, Style, TextStyle, Visuals};
+use egui::{
+    Color32, Context, CornerRadius, FontId, Margin, Shadow, Stroke, Style, TextStyle, Visuals,
+};
 use mundy::{ColorScheme, Interest, Preferences, Srgba, Subscription};
 
 use crate::settings::ThemeMode;
@@ -87,6 +89,11 @@ pub mod size {
     pub const STATUS_H: f32 = 28.0;
     pub const RADIUS_CONTROL: u8 = 4;
     pub const RADIUS_COMMAND: u8 = 6;
+    pub const RADIUS_FLYOUT: u8 = 8;
+    pub const CONTROL_H: f32 = 30.0;
+    /// Height for fields and buttons set into a bar or table row too low for `CONTROL_H`.
+    pub const CONTROL_H_INLINE: f32 = 20.0;
+    pub const MENU_PAD: i8 = 4;
     pub const SELECTION_MARK: [f32; 2] = [3.0, 16.0];
 }
 
@@ -221,7 +228,17 @@ impl Theme {
         v.widgets.hovered.corner_radius = r;
         v.widgets.active.corner_radius = r;
         v.widgets.open.corner_radius = r;
-        v.window_corner_radius = CornerRadius::same(8);
+        let flyout_radius = CornerRadius::same(size::RADIUS_FLYOUT);
+        v.window_corner_radius = flyout_radius;
+        v.menu_corner_radius = flyout_radius;
+        let shadow = Shadow {
+            offset: [0, 8],
+            blur: 24,
+            spread: 0,
+            color: Color32::from_black_alpha(if dark { 96 } else { 40 }),
+        };
+        v.popup_shadow = shadow;
+        v.window_shadow = shadow;
         v
     }
 
@@ -252,6 +269,8 @@ impl Theme {
         style.interaction.selectable_labels = false;
         style.spacing.item_spacing = egui::vec2(6.0, 6.0);
         style.spacing.button_padding = egui::vec2(10.0, 5.0);
+        style.spacing.menu_margin = Margin::same(size::MENU_PAD);
+        style.spacing.interact_size.y = size::CONTROL_H;
         ctx.set_global_style(style);
     }
 }
@@ -373,6 +392,7 @@ mod tests {
         for palette in [LIGHT, DARK] {
             assert!(contrast_ratio(palette.text, palette.panel) >= 10.0);
             assert!(contrast_ratio(palette.text, palette.base) >= 10.0);
+            assert!(contrast_ratio(palette.text, palette.flyout) >= 4.5);
             assert!(contrast_ratio(palette.text_2, palette.panel) >= 4.5);
             assert!(contrast_ratio(palette.text_off, palette.base) >= 2.5);
         }
