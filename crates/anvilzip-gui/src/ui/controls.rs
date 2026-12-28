@@ -113,7 +113,7 @@ fn paint_row(ui: &mut Ui, theme: &Theme, row: &Row<'_>) -> Response {
             .painter()
             .layout_no_wrap(row.label.to_owned(), font.clone(), ink);
         let natural = 2.0 * size::CONTROL_PAD + icon_w + label.size().x + shortcut_w;
-        natural.min(ui.available_width())
+        natural.min(ui.available_width()).min(size::ROW_MAX_W)
     } else {
         ui.available_width()
     };
