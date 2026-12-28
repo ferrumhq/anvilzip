@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 
 use anvilzip_guard::ExtractionPolicy;
 use anvilzip_sandbox::{
-    Broker, DragOutEffects, DragOutOutcome, DragRequest, DragZone, DragZoneAction, SandboxConfig,
-    SecureTempDir, start_os_file_drag,
+    Broker, CancelHandle, DragOutEffects, DragOutOutcome, DragRequest, DragZone, DragZoneAction,
+    ExtractSummary, SandboxConfig, SecureTempDir, run_with_drag_progress, start_os_file_drag,
 };
 use anvilzip_types::{AnvilZipError, ArchiveFormat, Result, SafeRelativePath};
 use egui::{Color32, Context, Rect};
@@ -246,7 +246,9 @@ impl AnvilZipApp {
             ));
             return;
         }
-        let (entries, _) = oa.tree.collect_entries_for_selection(&selected_rows);
+        let (entries, selected_bytes) = oa.tree.collect_entries_for_selection(&selected_rows);
+        let total_bytes = (selected_bytes > 0 && selected_rows.iter().all(|r| r.size_known))
+            .then_some(selected_bytes);
         let roots: Vec<(&str, bool)> = selected_rows
             .iter()
             .filter_map(|r| {
@@ -289,7 +291,13 @@ impl AnvilZipApp {
         let extracted = Cell::new(false);
         let was_extracted = &extracted;
         let materialize = move || {
-            extraction.run()?;
+            let cancel = CancelHandle::new();
+            run_with_drag_progress(
+                "Extracting the dropped files\u{2026}",
+                total_bytes,
+                &cancel,
+                |progress| extraction.run(&cancel, progress),
+            )?;
             was_extracted.set(true);
             Ok(())
         };
@@ -320,6 +328,8 @@ impl AnvilZipApp {
             Ok(DragOutOutcome::Unsupported) => {
                 self.toast = Some(Toast::info(DRAG_OUT_UNSUPPORTED_MSG));
             }
+            // Cancelled by the user from the progress dialog or with Escape.
+            Err(AnvilZipError::Io(err)) if err.kind() == io::ErrorKind::Interrupted => {}
             Err(err) => {
                 self.banner_error = Some(format!("Drag-out extraction failed: {err}"));
             }
@@ -341,18 +351,20 @@ struct DragExtraction {
 }
 
 impl DragExtraction {
-    fn run(self) -> Result<()> {
+    fn run(self, cancel: &CancelHandle, progress: &mut dyn FnMut(ExtractSummary)) -> Result<()> {
         let broker = Broker::new(SandboxConfig {
             allow_degraded_sandbox: self.allow_degraded_sandbox,
             ..SandboxConfig::default()
         });
-        broker.extract_many(
+        broker.extract_many_with_progress(
             &self.archive_path,
             self.format,
             &self.entries,
             &self.staging_path,
             &self.policy,
             self.password,
+            Some(cancel),
+            progress,
         )?;
         if let Some(missing) = self.expected.iter().find(|path| !path.exists()) {
             return Err(AnvilZipError::Io(io::Error::new(
