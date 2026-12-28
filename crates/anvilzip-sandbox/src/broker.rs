@@ -388,6 +388,39 @@ impl Broker {
         .map(|report| report.bytes_written)
     }
 
+    /// Same as [`Broker::extract_auto_with_progress`], also returning how many files were left
+    /// out of `dest_root` because something was already there.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Broker::extract_auto_with_progress`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn extract_auto_counting_skipped<F>(
+        &self,
+        archive_path: &Path,
+        format_hint: Option<ArchiveFormat>,
+        dest_root: &Path,
+        policy: &ExtractionPolicy,
+        password: Option<Zeroizing<String>>,
+        targets: Vec<SafeRelativePath>,
+        cancel: Option<&CancelHandle>,
+        mut on_progress: F,
+    ) -> Result<(ExtractReport, u64)>
+    where
+        F: FnMut(ExtractSummary),
+    {
+        self.extract_staged_counting(
+            archive_path,
+            format_hint,
+            dest_root,
+            policy,
+            password,
+            targets,
+            cancel,
+            Some(&mut on_progress),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn extract_staged(
         &self,
@@ -400,6 +433,31 @@ impl Broker {
         cancel: Option<&CancelHandle>,
         on_progress: Option<&mut dyn FnMut(ExtractSummary)>,
     ) -> Result<ExtractReport> {
+        self.extract_staged_counting(
+            archive_path,
+            format,
+            dest_root,
+            policy,
+            password,
+            targets,
+            cancel,
+            on_progress,
+        )
+        .map(|(report, _)| report)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn extract_staged_counting(
+        &self,
+        archive_path: &Path,
+        format: Option<ArchiveFormat>,
+        dest_root: &Path,
+        policy: &ExtractionPolicy,
+        password: Option<Zeroizing<String>>,
+        targets: Vec<SafeRelativePath>,
+        cancel: Option<&CancelHandle>,
+        on_progress: Option<&mut dyn FnMut(ExtractSummary)>,
+    ) -> Result<(ExtractReport, u64)> {
         if cancel.is_some_and(CancelHandle::is_cancelled) {
             return Err(cancelled_error());
         }
@@ -458,7 +516,7 @@ impl Broker {
 
         // Worker has already exited and its temporary ACL grant has been revoked;
         // commit validated staging entries (applying trusted broker-side MoTW) into the target.
-        let left = match commit_target {
+        let (left, skipped) = match commit_target {
             StagingCommitTarget::NewDir {
                 canonical_parent,
                 leaf,
@@ -474,11 +532,12 @@ impl Broker {
                 source_motw.as_ref(),
             )?,
         };
-        Ok(ExtractReport {
+        let report = ExtractReport {
             files_extracted: report.files_extracted.saturating_sub(left.files),
             bytes_written: report.bytes_written.saturating_sub(left.bytes),
             ..report
-        })
+        };
+        Ok((report, skipped))
     }
 
     /// Spawns a locked-down worker with no allowed filesystem paths and no network access

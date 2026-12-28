@@ -77,7 +77,7 @@ impl StagingDir {
         target_name: &OsStr,
         conflict_policy: ConflictPolicy,
         source_motw: Option<&MotwTag>,
-    ) -> Result<LeftBehind> {
+    ) -> Result<(LeftBehind, u64)> {
         let src_meta = ensure_not_symlink_or_reparse(&self.path, canonical_parent)?;
         if !src_meta.is_dir() {
             return Err(AnvilZipError::RootEscape {
@@ -92,7 +92,7 @@ impl StagingDir {
         match rename_dir_noreplace(&self.path, &dest_dir) {
             Ok(()) => {
                 self.cleaned = true;
-                Ok(LeftBehind::default())
+                Ok((LeftBehind::default(), 0))
             }
             Err(rename_err)
                 if matches!(
@@ -120,6 +120,8 @@ impl StagingDir {
     /// Moves all validated entries from the staging directory into `canonical_dest`
     /// according to `conflict_policy` and removes the empty staging directory.
     ///
+    /// Also returns how many staged files were discarded instead of reaching the destination.
+    ///
     /// # Errors
     ///
     /// Returns [`AnvilZipError::FileAlreadyExists`] when `conflict_policy` is
@@ -132,7 +134,7 @@ impl StagingDir {
         canonical_dest: &Path,
         conflict_policy: ConflictPolicy,
         source_motw: Option<&MotwTag>,
-    ) -> Result<LeftBehind> {
+    ) -> Result<(LeftBehind, u64)> {
         self.commit_to_with(
             canonical_dest,
             conflict_policy,
@@ -147,7 +149,7 @@ impl StagingDir {
         conflict_policy: ConflictPolicy,
         source_motw: Option<&MotwTag>,
         mover: ShellMover<'_>,
-    ) -> Result<LeftBehind> {
+    ) -> Result<(LeftBehind, u64)> {
         let src_meta = ensure_not_symlink_or_reparse(&self.path, canonical_dest)?;
         if !src_meta.is_dir() {
             return Err(AnvilZipError::RootEscape {
@@ -172,19 +174,21 @@ impl StagingDir {
                     if conflict_policy == ConflictPolicy::Ask =>
                 {
                     // Dropping `self` removes whatever stays in staging.
-                    return merge_with_prompt(
+                    let left = merge_with_prompt(
                         &self.path,
                         canonical_dest,
                         source_motw,
                         conflict,
                         mover,
-                    );
+                    )?;
+                    let skipped = left.files;
+                    return Ok((left, skipped));
                 }
                 scanned => scanned?,
             }
         }
 
-        move_dir_contents(
+        let skipped = move_dir_contents(
             &self.path,
             canonical_dest,
             &self.path,
@@ -196,11 +200,11 @@ impl StagingDir {
         match fs::remove_dir(&self.path) {
             Ok(()) => {
                 self.cleaned = true;
-                Ok(LeftBehind::default())
+                Ok((LeftBehind::default(), skipped))
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 self.cleaned = true;
-                Ok(LeftBehind::default())
+                Ok((LeftBehind::default(), skipped))
             }
             Err(err) => Err(AnvilZipError::Io(err)),
         }
@@ -277,7 +281,8 @@ fn move_dir_contents(
     dest_root: &Path,
     conflict_policy: ConflictPolicy,
     source_motw: Option<&MotwTag>,
-) -> Result<()> {
+) -> Result<u64> {
+    let mut skipped = 0u64;
     let mut entries: Vec<(OsString, DirEntryKind)> = Vec::new();
     visit_dir_entries(src_dir, |entry| {
         entries.push((entry.name.to_os_string(), entry.kind));
@@ -298,7 +303,7 @@ fn move_dir_contents(
 
         match kind {
             DirEntryKind::Dir => {
-                merge_or_create_dir(
+                skipped += merge_or_create_dir(
                     &src_path,
                     &dst_path,
                     staging_root,
@@ -312,7 +317,7 @@ fn move_dir_contents(
                 if let Some(tag) = source_motw {
                     apply_broker_motw_preserving_mtime(&src_path, tag, &file_name)?;
                 }
-                move_regular_file(&src_path, &dst_path, dest_root, conflict_policy)?;
+                skipped += move_regular_file(&src_path, &dst_path, dest_root, conflict_policy)?;
             }
             DirEntryKind::ReparseOrSymlink | DirEntryKind::Other => {
                 return Err(AnvilZipError::RootEscape {
@@ -322,7 +327,7 @@ fn move_dir_contents(
             }
         }
     }
-    Ok(())
+    Ok(skipped)
 }
 
 fn merge_or_create_dir(
@@ -332,7 +337,7 @@ fn merge_or_create_dir(
     dest_root: &Path,
     conflict_policy: ConflictPolicy,
     source_motw: Option<&MotwTag>,
-) -> Result<()> {
+) -> Result<u64> {
     let mut motw_for_merge = source_motw;
     match fs::symlink_metadata(dst_dir) {
         Ok(dst_meta) => {
@@ -345,7 +350,7 @@ fn merge_or_create_dir(
             verify_clean_staging_tree(src_dir, dest_root, source_motw)?;
             motw_for_merge = None;
             match rename_dir_noreplace(src_dir, dst_dir) {
-                Ok(()) => return Ok(()),
+                Ok(()) => return Ok(0),
                 Err(rename_err) if rename_err.kind() == io::ErrorKind::AlreadyExists => {
                     let dst_meta = ensure_not_symlink_or_reparse(dst_dir, dest_root)?;
                     if !dst_meta.is_dir() {
@@ -369,7 +374,7 @@ fn merge_or_create_dir(
         Err(err) => return Err(AnvilZipError::Io(err)),
     }
 
-    move_dir_contents(
+    let skipped = move_dir_contents(
         src_dir,
         dst_dir,
         staging_root,
@@ -378,7 +383,7 @@ fn merge_or_create_dir(
         motw_for_merge,
     )?;
     fs::remove_dir(src_dir)?;
-    Ok(())
+    Ok(skipped)
 }
 
 fn non_dir_conflict_error(dst_dir: &Path, conflict_policy: ConflictPolicy) -> AnvilZipError {
@@ -417,7 +422,7 @@ fn move_regular_file(
     dst_file: &Path,
     dest_root: &Path,
     conflict_policy: ConflictPolicy,
-) -> Result<()> {
+) -> Result<u64> {
     match fs::symlink_metadata(dst_file) {
         Ok(dst_meta) => {
             if let Some(res) = handle_existing_file_target(
@@ -439,7 +444,7 @@ fn move_regular_file(
         ConflictPolicy::Fail | ConflictPolicy::Ask | ConflictPolicy::Skip
     ) {
         return match move_file_noreplace(src_file, dst_file) {
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(0),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                 resolve_noreplace_race(src_file, dst_file, dest_root, conflict_policy)
             }
@@ -448,7 +453,7 @@ fn move_regular_file(
     }
 
     match fs::rename(src_file, dst_file) {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(0),
         #[cfg(windows)]
         Err(err)
             if matches!(
@@ -458,7 +463,7 @@ fn move_regular_file(
         {
             staging_fs::ensure_target_is_absent_or_regular_file(dst_file, dest_root)?;
             crate::platform::windows::replace_file_atomic(src_file, dst_file)?;
-            Ok(())
+            Ok(0)
         }
         Err(err) => Err(AnvilZipError::Io(err)),
     }
@@ -470,7 +475,7 @@ fn handle_existing_file_target(
     dst_meta: &fs::Metadata,
     dest_root: &Path,
     conflict_policy: ConflictPolicy,
-) -> Option<Result<()>> {
+) -> Option<Result<u64>> {
     if let Err(err) = reject_symlink_or_reparse(dst_file, dst_meta, dest_root) {
         return Some(Err(err));
     }
@@ -478,7 +483,9 @@ fn handle_existing_file_target(
         ConflictPolicy::Fail | ConflictPolicy::Ask => Some(Err(AnvilZipError::FileAlreadyExists {
             path: dst_file.to_path_buf(),
         })),
-        ConflictPolicy::Skip if dst_meta.is_file() => Some(remove_staged_file(src_file)),
+        ConflictPolicy::Skip if dst_meta.is_file() => {
+            Some(remove_staged_file(src_file).map(|()| 1))
+        }
         ConflictPolicy::Skip | ConflictPolicy::Overwrite if !dst_meta.is_file() => {
             Some(Err(AnvilZipError::Io(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -497,7 +504,7 @@ fn resolve_noreplace_race(
     dst_file: &Path,
     dest_root: &Path,
     conflict_policy: ConflictPolicy,
-) -> Result<()> {
+) -> Result<u64> {
     match fs::symlink_metadata(dst_file) {
         Ok(dst_meta) => {
             handle_existing_file_target(src_file, dst_file, &dst_meta, dest_root, conflict_policy)
@@ -618,10 +625,10 @@ mod fast_commit_tests {
         let dir = TempDir::new().unwrap();
         let dest = fs::canonicalize(dir.path()).unwrap();
         let no_prompt = |_: &[PathBuf], _: &Path| panic!("nothing to ask about");
-        let left = staged(&dest)
+        let committed = staged(&dest)
             .commit_to_with(&dest, ConflictPolicy::Ask, None, &no_prompt)
             .unwrap();
-        assert_eq!(left, LeftBehind::default());
+        assert_eq!(committed, (LeftBehind::default(), 0));
         assert_eq!(fs::read(dest.join("a.txt")).unwrap(), b"incoming");
     }
 
@@ -633,11 +640,32 @@ mod fast_commit_tests {
         let staging = staged(&dest);
         let staging_path = staging.path().to_path_buf();
         let skip_all = |_: &[PathBuf], _: &Path| Ok(ShellMoveOutcome::Completed);
-        let left = staging
+        let committed = staging
             .commit_to_with(&dest, ConflictPolicy::Ask, None, &skip_all)
             .unwrap();
-        assert_eq!(left, LeftBehind { files: 1, bytes: 8 });
+        assert_eq!(committed, (LeftBehind { files: 1, bytes: 8 }, 1));
         assert_eq!(fs::read(dest.join("a.txt")).unwrap(), b"existing");
         assert!(!staging_path.exists());
+    }
+
+    #[test]
+    fn skip_policy_counts_every_discarded_file() {
+        let dir = TempDir::new().unwrap();
+        let dest = fs::canonicalize(dir.path()).unwrap();
+        fs::write(dest.join("a.txt"), b"existing").unwrap();
+        fs::create_dir(dest.join("sub")).unwrap();
+        fs::write(dest.join("sub/b.txt"), b"existing").unwrap();
+
+        let staging = staged(&dest);
+        fs::create_dir(staging.path().join("sub")).unwrap();
+        fs::write(staging.path().join("sub/b.txt"), b"incoming").unwrap();
+        fs::write(staging.path().join("sub/c.txt"), b"incoming").unwrap();
+
+        let (_, skipped) = staging
+            .commit_to(&dest, ConflictPolicy::Skip, None)
+            .unwrap();
+        assert_eq!(skipped, 2);
+        assert_eq!(fs::read(dest.join("sub/c.txt")).unwrap(), b"incoming");
+        assert_eq!(fs::read(dest.join("a.txt")).unwrap(), b"existing");
     }
 }
