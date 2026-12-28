@@ -618,6 +618,7 @@ mod tests {
             ConflictPolicy::Fail,
             ConflictPolicy::Skip,
             ConflictPolicy::Overwrite,
+            ConflictPolicy::Ask,
         ] {
             let policy = ExtractionPolicy {
                 conflict_policy: policy_kind,
