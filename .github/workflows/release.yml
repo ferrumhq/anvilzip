@@ -73,15 +73,8 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 60
     permissions:
-      actions: read
       contents: read
     steps:
-      - name: Require signing or an explicit opt-out
-        if: ${{ vars.SIGNPATH_ORGANIZATION_ID == '' && vars.ALLOW_UNSIGNED != 'true' }}
-        shell: pwsh
-        run: |
-          Write-Host "::error::SIGNPATH_ORGANIZATION_ID is empty. Set the repository variable ALLOW_UNSIGNED to 'true' to publish an unsigned release."
-          exit 1
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
@@ -109,41 +102,6 @@ jobs:
           $secReport = $secJson | ConvertFrom-Json
           if (-not $secReport.passed) {
             throw "Security self-test did not pass: $secJson"
-          }
-      - name: Upload unsigned Windows binaries for SignPath
-        if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
-        id: upload-unsigned-binaries
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: windows-binaries-unsigned
-          retention-days: 1
-          path: |
-            target/release/anvilzip.exe
-            target/release/anvilzip-cli.exe
-      - name: Sign Windows binaries via SignPath
-        if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
-        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3.3
-        with:
-          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
-          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
-          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'anvilzip' }}
-          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
-          artifact-configuration-slug: binaries
-          github-artifact-id: ${{ steps.upload-unsigned-binaries.outputs.artifact-id }}
-          wait-for-completion: true
-          output-artifact-directory: signed-binaries
-      - name: Install signed Windows binaries
-        if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          foreach ($bin in @("anvilzip.exe", "anvilzip-cli.exe")) {
-            $signedPath = Join-Path "${{ github.workspace }}\signed-binaries" $bin
-            $sig = Get-AuthenticodeSignature -FilePath $signedPath
-            if ($sig.Status -ne "Valid") {
-              throw "Authenticode signature invalid for ${bin}: $($sig.Status) ($($sig.StatusMessage))"
-            }
-            Copy-Item -Force $signedPath (Join-Path "${{ github.workspace }}\target\release" $bin)
           }
       - name: Package Windows installer and portable binary
         shell: pwsh
@@ -180,41 +138,6 @@ jobs:
           )) {
             if ((Get-Item $artifact).Length -le 0) {
               throw "Release artifact is empty: $artifact"
-            }
-          }
-      - name: Upload unsigned Windows installer for SignPath
-        if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
-        id: upload-unsigned-installer
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: windows-installer-unsigned
-          retention-days: 1
-          path: dist/AnvilZip-Setup-x64.exe
-      - name: Sign Windows installer via SignPath
-        if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
-        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3.3
-        with:
-          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
-          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
-          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'anvilzip' }}
-          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
-          artifact-configuration-slug: installer
-          github-artifact-id: ${{ steps.upload-unsigned-installer.outputs.artifact-id }}
-          wait-for-completion: true
-          output-artifact-directory: signed-installer
-      - name: Install and verify signed Windows release artifacts
-        if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          Copy-Item -Force "${{ github.workspace }}\signed-installer\AnvilZip-Setup-x64.exe" "${{ github.workspace }}\dist\AnvilZip-Setup-x64.exe"
-          foreach ($artifact in @(
-            "${{ github.workspace }}\dist\AnvilZip-Setup-x64.exe",
-            "${{ github.workspace }}\dist\AnvilZip-Portable-x64.exe"
-          )) {
-            $sig = Get-AuthenticodeSignature -FilePath $artifact
-            if ($sig.Status -ne "Valid") {
-              throw "Authenticode signature invalid for ${artifact}: $($sig.Status) ($($sig.StatusMessage))"
             }
           }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

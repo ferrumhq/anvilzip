@@ -75,14 +75,9 @@ cargo test --workspace
 cargo test -p anvilzip-formats -p anvilzip-sandbox -p anvilzip-cli -p anvilzip-gui --features rar
 ```
 
-## Code Signing Policy
+## Privacy
 
-Free code signing on Windows provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org).
-
-- **Team roles:**
-  - **Authors, Committers, Reviewers, and Approvers:** [@SpolzerMod](https://github.com/SpolzerMod) ([FerrumHQ](https://github.com/ferrumhq))
-- **Build provenance:** Official Windows release artifacts (`anvilzip.exe`, `anvilzip-cli.exe`, `AnvilZip-Portable-x64.exe`, and `AnvilZip-Setup-x64.exe`) are built deterministically from tagged commits in [`ferrumhq/anvilzip`](https://github.com/ferrumhq/anvilzip) exclusively on GitHub-hosted runners via [`.github/workflows/release.yml`](.github/workflows/release.yml). Locally compiled binaries are never submitted for signing.
-- **Privacy policy:** This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. See [PRIVACY.md](PRIVACY.md) for details.
+This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. See [PRIVACY.md](PRIVACY.md) for details.
 
 ## License
 
