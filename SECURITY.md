@@ -11,6 +11,8 @@ defense-in-depth layers:
    host GUI process.
    Viewer previews of raster images (PNG, JPEG, GIF, WebP, BMP, ICO) are decoded by the sandboxed
    worker, which returns size-bounded RGBA pixels.
+   Archive comments are read by the worker, size-limited, and displayed as plain text with control
+   and bidirectional formatting characters removed.
 2. **Deterministic path and extraction guards (`anvilzip-guard`)** against directory traversal,
    symlink/hardlink escapes, NTFS Alternate Data Streams, reserved Windows device names,
    Unicode extension spoofing, zip bombs, disk exhaustion, and Mark-of-the-Web (MoTW)
@@ -32,6 +34,8 @@ defense-in-depth layers:
 
 - Sandboxing confines archive parsing and decompression, not third-party applications chosen
   by the user to open an extracted file.
+- Legacy ZipCrypto (opt-in when creating a `.zip`) is breakable and does not protect secrets.
+  Both ZIP ciphers leave file names and sizes readable.
 - Protecting against compromised host OS kernels, privileged local attackers, or physical
   memory inspection is outside the threat model.
 
