@@ -37,7 +37,7 @@ pub(crate) struct LeftBehind {
 /// # Errors
 ///
 /// Returns [`AnvilZipError::Io`] when the shell operation itself fails.
-#[cfg_attr(not(windows), allow(unused_variables))]
+#[cfg_attr(not(windows), allow(unused_variables, clippy::unnecessary_wraps))]
 pub(crate) fn move_with_shell_prompt(
     items: &[PathBuf],
     dest_dir: &Path,
