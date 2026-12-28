@@ -54,7 +54,7 @@ pub(super) fn ensure_not_symlink_or_reparse(path: &Path, dest_root: &Path) -> Re
     Ok(meta)
 }
 
-pub(super) fn reject_symlink_or_reparse(
+pub(crate) fn reject_symlink_or_reparse(
     path: &Path,
     meta: &fs::Metadata,
     dest_root: &Path,
@@ -89,7 +89,7 @@ pub(super) fn ensure_single_normal_component(
 /// on Windows, applies `:Zone.Identifier` to every file in the same pass while preserving
 /// each file's modification timestamp.
 #[cfg_attr(not(windows), allow(unused_variables))]
-pub(super) fn verify_clean_staging_tree(
+pub(crate) fn verify_clean_staging_tree(
     src_dir: &Path,
     dest_root: &Path,
     source_motw: Option<&MotwTag>,

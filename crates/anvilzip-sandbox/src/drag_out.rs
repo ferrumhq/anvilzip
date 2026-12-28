@@ -10,7 +10,7 @@ use crate::cancel::CancelHandle;
 use crate::ipc::ExtractSummary;
 
 #[cfg(windows)]
-mod windows;
+pub(crate) mod windows;
 
 #[cfg(any(windows, test))]
 const WINDOWS_SHORT_PATH_LIMIT: usize = 248;

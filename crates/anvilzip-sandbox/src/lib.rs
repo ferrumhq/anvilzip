@@ -7,6 +7,7 @@ pub mod platform;
 pub mod qos;
 pub mod reflink;
 pub mod secure_temp;
+mod shell_replace;
 pub mod volumes;
 pub mod worker;
 
