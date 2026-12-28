@@ -1,6 +1,6 @@
 # AnvilZip
 
-AnvilZip is an open-source, security-first archive manager written in Rust for Windows and Linux, supporting standards-compatible `.zip`, `.7z`, seekable `.tar.zst`, `.tar`, `.tar.gz`/`.tar.xz`/`.tar.bz2`, single-file `.gz`/`.bz2`/`.xz`/`.zst` streams, opt-in read-only `.rar`, and sandboxed content auto-detection for ZIP-based packages, SFX executables, and PE images.
+AnvilZip is an open-source, security-first archive manager written in Rust for Windows and Linux, supporting standards-compatible `.zip`, `.7z`, seekable `.tar.zst`, `.tar`, `.tar.gz`/`.tar.xz`/`.tar.bz2`, single-file `.gz`/`.bz2`/`.xz`/`.zst` streams, read-only `.cab` and `.iso`, opt-in read-only `.rar`, and sandboxed content auto-detection for ZIP-based packages, SFX executables, and PE images.
 
 ## Architecture Principles
 
@@ -18,9 +18,13 @@ AnvilZip is an open-source, security-first archive manager written in Rust for W
   - **`.zip`:** Defaults to `Store` + parallel SIMD `Deflate` (`zlib-rs`) for full compatibility with Windows 11 Explorer (`zipfldr.dll`). Zstandard (ZIP method 93) is opt-in only.
   - **`.7z`:** Chunked solid `LZMA2` blocks (16 MiB default, grouped by extension) with `Copy`/`Store` routing for incompressible data and optional AES-256 encryption.
   - **`.tar.zst`:** Single-pass parallel framed Zstandard (4 MiB frames) with per-payload entropy classification, RFC 8878 skippable seek table, and trailing `AZTOC001` index for O(1) listing and targeted extraction while staying readable by standard `tar --zstd`.
-  - **`.tar.gz` / `.tar.xz`:** Streaming list, full extraction, and targeted extraction guarded by `anvilzip-guard`.
+  - **`.tar.gz` / `.tar.xz` / `.tar.bz2`:** Creation, streaming list, full and targeted extraction. These archives cannot be edited after creation.
+  - **Passwords:** `.7z` uses AES-256. `.zip` uses AES-256 by default, which Windows Explorer cannot open; legacy ZipCrypto is opt-in for Explorer compatibility and is weak. File names inside an encrypted `.zip` stay readable.
+  - **Comments:** `.zip` comments are read and written, `.rar` comments are read. They are shown as plain text with control and bidirectional characters removed.
+  - **`.cab` (read-only):** Stored, MSZIP and LZX folders, including self-extracting and IExpress executables. Quantum compression and multi-cabinet sets are not supported.
+  - **`.iso` (read-only):** ISO 9660 with Joliet names. UDF images (including Windows installation media) and multi-extent files are rejected, and Rock Ridge extensions are ignored.
   - **`.rar` (opt-in read-only):** Disabled by default so the default build remains strictly `MIT OR Apache-2.0`. Enabling `--features rar` adds read-only `.rar` listing and sandboxed extraction via `unrar-rs` under UnRAR license terms (no RAR creation or compression).
-  - **Content auto-detection, SFX, and PE inspection (read-only):** Inside the sandboxed worker, AnvilZip detects real container formats by magic bytes regardless of file extension — opening ZIP-based packages (`.jar`, `.apk`, `.whl`, `.nupkg`, `.vsix`, `.docx`/`.xlsx`/`.pptx`, `.epub`, `.cbz`), self-extracting `.exe` archives (ZIP/7z/RAR SFX), and raw PE32/PE32+ executables (`.exe`/`.dll` sections, `.rsrc` tree, certificates, and overlays) safely without running them.
+  - **Content auto-detection, SFX, and PE inspection (read-only):** Inside the sandboxed worker, AnvilZip detects real container formats by magic bytes regardless of file extension — opening ZIP-based packages (`.jar`, `.apk`, `.whl`, `.nupkg`, `.vsix`, `.docx`/`.xlsx`/`.pptx`, `.epub`, `.cbz`), self-extracting `.exe` archives (ZIP/7z/RAR/CAB SFX), and raw PE32/PE32+ executables (`.exe`/`.dll` sections, `.rsrc` tree, certificates, and overlays) safely without running them.
 
 ## Installation & Usage
 
@@ -36,7 +40,7 @@ AnvilZip is an open-source, security-first archive manager written in Rust for W
   - `anvilzip --extract-to <archive>` — opens the extraction dialog for the archive.
   - `anvilzip --add <paths...>` — opens the create-archive dialog pre-populated with `<paths...>`.
 - **CLI subcommands** (also available via the headless `anvilzip-cli` binary):
-  - `anvilzip pack <output> <inputs...>` — creates `.zip`, `.7z`, or seekable `.tar.zst` archives.
+  - `anvilzip pack <output> <inputs...>` — creates `.zip`, `.7z`, seekable `.tar.zst`, `.tar`, `.tar.gz`, `.tar.xz`, or `.tar.bz2` archives (`--password`, `--zip-crypto`, `--comment`).
   - `anvilzip unpack <archive> -o <dir>` — extracts an archive inside the OS sandbox.
   - `anvilzip list <archive> [--json]` — lists archive entries inside the OS sandbox.
   - `anvilzip extract-one <archive> <entry> -o <dir>` — extracts a single validated entry.
@@ -49,7 +53,7 @@ AnvilZip is an open-source, security-first archive manager written in Rust for W
 | `crates/anvilzip-types` | Shared error types (`AnvilZipError`), archive/entry metadata, and `SafeRelativePath` validation. |
 | `crates/anvilzip-guard` | Extraction policy enforcement: symlink/hardlink blocking, root-containment checks, streaming zip-bomb quotas, and Windows Mark-of-the-Web (`Zone.Identifier`) propagation. |
 | `crates/anvilzip-entropy` | 16 KiB magic-byte and Shannon entropy classifier for adaptive `Store` vs `Compress` routing. |
-| `crates/anvilzip-formats` | Format engines for `.zip`, `.7z`, seekable `.tar.zst`, `.tar.gz`, `.tar.xz`, and opt-in read-only `.rar` (`rar` feature), integrated with `anvilzip-guard` and `anvilzip-entropy`. |
+| `crates/anvilzip-formats` | Format engines for `.zip`, `.7z`, the tar family, single streams, read-only `.cab`, `.iso` and PE, and opt-in read-only `.rar` (`rar` feature), integrated with `anvilzip-guard` and `anvilzip-entropy`. |
 | `crates/anvilzip-sandbox` | Broker/Worker OS sandbox runtime (`--internal-sandbox-worker`), Windows `AppContainer`/`JobObject` and Linux `Landlock`/`seccomp-bpf` isolation, staged commits, and zeroizing `SecureTemp`. |
 | `crates/anvilzip-cli` | Shared CLI command library and headless `anvilzip-cli` binary (`pack`, `unpack`, `list`, `extract-one`, `verify-security`). |
 | `crates/anvilzip-gui` | Unified `anvilzip` desktop application (`egui`/`eframe`) combining the GUI, shell-action flags, CLI dispatch, `--internal-sandbox-worker`, and `--internal-viewer-watch`. |
