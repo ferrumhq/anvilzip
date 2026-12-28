@@ -6,6 +6,7 @@ use flate2::read::MultiGzDecoder;
 use lzma_rust2::XzReader;
 
 use crate::common::read_prefix;
+use crate::iso;
 use crate::offset_reader::OffsetReader;
 use crate::pe::{self, PeBounds};
 use crate::tar_xz::DEFAULT_XZ_MEM_LIMIT_KB;
@@ -67,7 +68,26 @@ pub fn probe_reader<R: Read + Seek>(reader: &mut R) -> Result<DetectedContainer>
         return Ok(DetectedContainer { format, offset: 0 });
     }
 
-    if prefix.len() >= 2 && &prefix[..2] == b"MZ" {
+    let is_executable = prefix.starts_with(b"MZ");
+    if !is_executable && file_len >= TAR_BLOCK_LEN as u64 && is_raw_tar_at_zero(reader)? {
+        reader.seek(SeekFrom::Start(0))?;
+        return Ok(DetectedContainer {
+            format: ArchiveFormat::Tar,
+            offset: 0,
+        });
+    }
+
+    // Before the `MZ` and ZIP fallbacks: a ZIP stored inside an image must not win.
+    if is_iso_image(reader, file_len)? {
+        reader.seek(SeekFrom::Start(0))?;
+        return Ok(DetectedContainer {
+            format: ArchiveFormat::Iso,
+            offset: 0,
+        });
+    }
+
+    if is_executable {
+        reader.seek(SeekFrom::Start(0))?;
         let pe_bounds = pe::inspect_pe_bounds(reader)?;
 
         if is_valid_zip_stream(reader)? {
@@ -100,21 +120,12 @@ pub fn probe_reader<R: Read + Seek>(reader: &mut R) -> Result<DetectedContainer>
                 offset: 0,
             });
         }
-    } else {
-        if file_len >= TAR_BLOCK_LEN as u64 && is_raw_tar_at_zero(reader)? {
-            reader.seek(SeekFrom::Start(0))?;
-            return Ok(DetectedContainer {
-                format: ArchiveFormat::Tar,
-                offset: 0,
-            });
-        }
-        if is_valid_zip_stream(reader)? {
-            reader.seek(SeekFrom::Start(0))?;
-            return Ok(DetectedContainer {
-                format: ArchiveFormat::Zip,
-                offset: 0,
-            });
-        }
+    } else if is_valid_zip_stream(reader)? {
+        reader.seek(SeekFrom::Start(0))?;
+        return Ok(DetectedContainer {
+            format: ArchiveFormat::Zip,
+            offset: 0,
+        });
     }
 
     reader.seek(SeekFrom::Start(0))?;
@@ -158,6 +169,18 @@ impl CompressedMagic {
             (Self::Zst, false) => ArchiveFormat::Zst,
         }
     }
+}
+
+/// Checks for the `ISO 9660` identifier of the first volume descriptor.
+fn is_iso_image<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<bool> {
+    let at = iso::FIRST_DESCRIPTOR_SECTOR * iso::SECTOR + 1;
+    if file_len < at + 5 {
+        return Ok(false);
+    }
+    reader.seek(SeekFrom::Start(at))?;
+    let mut identifier = [0u8; 5];
+    reader.read_exact(&mut identifier)?;
+    Ok(&identifier == b"CD001")
 }
 
 /// Looks for a cabinet at the start of the PE overlay, then in the `IExpress` resource.

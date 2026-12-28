@@ -251,21 +251,23 @@ pub const fn integration_supported() -> bool {
     cfg!(windows)
 }
 
+/// Containers that can be opened and extracted but are never offered as default associations.
+const BROWSE_ONLY_EXTENSIONS: &[&str] = &[".cab", ".iso"];
+
 /// Builds a Windows Shell AQS `AppliesTo` expression matching every extension in
-/// [`FORMAT_ASSOC_GROUPS`].
+/// [`FORMAT_ASSOC_GROUPS`] plus the browse-only containers.
 #[must_use]
 pub fn archive_applies_to_aqs() -> String {
     let mut expr = String::new();
-    for group in FORMAT_ASSOC_GROUPS {
-        for ext in group.extensions {
-            if !expr.is_empty() {
-                expr.push_str(" OR ");
-            }
-            // Quote each extension so AQS does not tokenize `.7z` as `.7` + `z`.
-            expr.push_str("System.FileExtension:=\"");
-            expr.push_str(ext);
-            expr.push('"');
+    let associated = FORMAT_ASSOC_GROUPS.iter().flat_map(|g| g.extensions);
+    for ext in associated.chain(BROWSE_ONLY_EXTENSIONS) {
+        if !expr.is_empty() {
+            expr.push_str(" OR ");
         }
+        // Quote each extension so AQS does not tokenize `.7z` as `.7` + `z`.
+        expr.push_str("System.FileExtension:=\"");
+        expr.push_str(ext);
+        expr.push('"');
     }
     expr
 }
@@ -599,7 +601,7 @@ mod tests {
             .iter()
             .map(|group| group.extensions.len())
             .sum();
-        assert_eq!(tokens.len(), expected_count);
+        assert_eq!(tokens.len(), expected_count + BROWSE_ONLY_EXTENSIONS.len());
 
         let mut seen = HashSet::new();
         for token in &tokens {
@@ -611,6 +613,14 @@ mod tests {
             assert!(seen.insert(*token), "duplicate AQS token: {token}");
         }
         assert!(seen.contains("System.FileExtension:=\".7z\""));
+        assert!(seen.contains("System.FileExtension:=\".cab\""));
+        assert!(seen.contains("System.FileExtension:=\".iso\""));
+        let associated = FORMAT_ASSOC_GROUPS.iter().flat_map(|g| g.extensions);
+        assert!(
+            associated
+                .into_iter()
+                .all(|ext| !BROWSE_ONLY_EXTENSIONS.contains(ext))
+        );
         assert!(seen.contains("System.FileExtension:=\".zip\""));
         for group in FORMAT_ASSOC_GROUPS {
             for ext in group.extensions {
