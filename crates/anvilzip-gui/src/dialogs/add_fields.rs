@@ -1,9 +1,13 @@
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use anvilzip_types::ArchiveFormat;
 use egui::{Button, ComboBox, CornerRadius, Frame, Margin, RichText, Stroke, TextEdit, Ui, Vec2};
 
 use super::add::{AddDialogState, CompressionPreset};
+use crate::file_ops::unique_archive_output_path;
+use crate::fs_model::display_clean_path;
 use crate::icons::Icon;
 use crate::pack::{MAX_7Z_SOLID_BLOCK_MIB, ZipMode};
 use crate::theme::Theme;
@@ -385,7 +389,46 @@ pub(super) fn suggest_archive_name(
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "archive".to_owned())
     };
-    format!("{stem}.{}", format_extension(format))
+    free_archive_name(default_dir, &stem, format_extension(format))
+}
+
+fn free_archive_name(dir: &Path, stem: &str, ext: &str) -> String {
+    match unique_archive_output_path(dir, stem, ext) {
+        Ok(path) => path.file_name().map_or_else(
+            || format!("{stem}.{ext}"),
+            |name| name.to_string_lossy().into_owned(),
+        ),
+        Err(err) => {
+            tracing::warn!(dir = %dir.display(), error = %err, "no free archive name found");
+            format!("{stem}.{ext}")
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OutputState {
+    Free,
+    Exists,
+}
+
+pub(super) fn inspect_output(inputs: &[PathBuf], output: &Path) -> Result<OutputState, String> {
+    let describe =
+        |path: &Path, err: io::Error| format!("Cannot access {}: {err}", display_clean_path(path));
+    let meta = match fs::metadata(output) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(OutputState::Free),
+        Err(err) => return Err(describe(output, err)),
+    };
+    if meta.is_dir() {
+        return Err("A folder with this name already exists.".to_owned());
+    }
+    let canonical = fs::canonicalize(output).map_err(|err| describe(output, err))?;
+    for input in inputs {
+        if fs::canonicalize(input).map_err(|err| describe(input, err))? == canonical {
+            return Err("The archive cannot replace a file that is being added.".to_owned());
+        }
+    }
+    Ok(OutputState::Exists)
 }
 
 pub(super) fn swap_archive_extension(raw: &str, next: ArchiveFormat) -> String {
@@ -439,6 +482,45 @@ mod tests {
                 ArchiveFormat::TarZst
             ),
             "Screenshots.tar.zst"
+        );
+    }
+
+    #[test]
+    fn suggests_the_next_free_name_without_splitting_compound_extensions() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let input = dir.path().join("notes.txt");
+        for taken in ["notes.zip", "notes.tar.zst", "notes (2).tar.zst"] {
+            fs::write(dir.path().join(taken), b"x").unwrap();
+        }
+        let suggest =
+            |format| suggest_archive_name(std::slice::from_ref(&input), dir.path(), format);
+        assert_eq!(suggest(ArchiveFormat::Zip), "notes (2).zip");
+        assert_eq!(suggest(ArchiveFormat::TarZst), "notes (3).tar.zst");
+        assert_eq!(suggest(ArchiveFormat::SevenZ), "notes.7z");
+    }
+
+    #[test]
+    fn output_check_separates_free_existing_input_and_folder_targets() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let source = dir.path().join("photos.zip");
+        let other = dir.path().join("other.zip");
+        fs::write(&source, b"x").unwrap();
+        fs::write(&other, b"y").unwrap();
+        let inputs = [source.clone()];
+
+        let free = dir.path().join("new.zip");
+        assert_eq!(inspect_output(&inputs, &free), Ok(OutputState::Free));
+        assert_eq!(inspect_output(&inputs, &other), Ok(OutputState::Exists));
+        let same = dir.path().join(".").join("photos.zip");
+        assert!(
+            inspect_output(&inputs, &same)
+                .unwrap_err()
+                .contains("being added")
+        );
+        assert!(
+            inspect_output(&inputs, dir.path())
+                .unwrap_err()
+                .contains("folder")
         );
     }
 
