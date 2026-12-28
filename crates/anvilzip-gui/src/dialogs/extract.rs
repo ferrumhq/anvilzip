@@ -2,17 +2,21 @@ use std::path::{Path, PathBuf};
 
 use anvilzip_guard::{ConflictPolicy, ExtractionPolicy};
 use anvilzip_types::{ArchiveFormat, SafeRelativePath};
-use egui::{Button, CollapsingHeader, Context, CornerRadius, Key, RichText, Stroke, TextEdit, Ui};
+use egui::{Context, Key, Label, RichText, TextEdit, Ui};
 use tracing::warn;
 use zeroize::Zeroizing;
 
+use super::add_fields::field_label;
 use super::layout::{DialogLayout, FooterNote, dialog_title, show_modal};
 use crate::fs_model::{archive_stem, display_clean_path};
 use crate::icons::Icon;
 use crate::jobs::ExtractJobSpec;
 use crate::settings::GuiSettings;
 use crate::theme::{Theme, size};
-use crate::ui::controls::{path_row, primary_button, secondary_button, segmented, text_field};
+use crate::ui::controls::{
+    disclosure, menu_row, menu_separator, path_row, primary_button, secondary_button, segmented,
+    text_field, toggle,
+};
 
 pub struct ExtractSecurityOptions {
     pub strict_quotas: bool,
@@ -37,6 +41,7 @@ pub enum KnownArchiveRoot {
     SingleDir(String),
 }
 
+#[allow(clippy::struct_excessive_bools)]
 pub struct ExtractDialogState {
     pub archive_path: PathBuf,
     pub format: Option<ArchiveFormat>,
@@ -51,6 +56,7 @@ pub struct ExtractDialogState {
     pub conflict_policy: ConflictPolicy,
     pub open_destination: bool,
     delete_archive: bool,
+    pub more_open: bool,
     pub security: ExtractSecurityOptions,
     pub error: Option<String>,
 }
@@ -73,13 +79,14 @@ impl ExtractDialogState {
             .filter(|p| !p.as_os_str().is_empty())
             .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
         let create_archive_subdir = entries.is_empty();
-        let mut quick_places = Vec::new();
+        let mut quick_places: Vec<(&'static str, PathBuf)> = Vec::new();
         for (label, maybe_dir) in [
+            ("Archive folder", Some(parent.clone())),
             ("Desktop", dirs::desktop_dir()),
             ("Downloads", dirs::download_dir()),
         ] {
             if let Some(dir) = maybe_dir.filter(|p| p.is_dir())
-                && dir != parent
+                && !quick_places.iter().any(|(_, known)| *known == dir)
             {
                 quick_places.push((label, dir));
             }
@@ -108,6 +115,7 @@ impl ExtractDialogState {
             conflict_policy: settings.default_conflict_policy.to_guard_policy(),
             open_destination: settings.open_destination_after_extract,
             delete_archive: settings.delete_archive_after_extract,
+            more_open: false,
             security: ExtractSecurityOptions {
                 strict_quotas: settings.strict_extract_quotas,
                 propagate_motw: settings.propagate_motw,
@@ -137,20 +145,17 @@ impl ExtractDialogState {
             .unwrap_or_else(|| self.parent_dir());
         if self.create_archive_subdir && self.entries.is_empty() {
             match &self.known_single_root {
-                KnownArchiveRoot::SingleDir(root) => (
-                    base,
-                    Some(format!(
-                        "Archive already contains a single root folder \"{root}/\""
-                    )),
-                ),
+                KnownArchiveRoot::SingleDir(_) => {
+                    (base, Some("archive already has one root folder".to_owned()))
+                }
                 KnownArchiveRoot::FlatOrMultiRoot => {
                     (base.join(archive_stem(&self.archive_path)), None)
                 }
                 KnownArchiveRoot::Unknown => {
                     let stem = archive_stem(&self.archive_path);
-                    let note = format!(
-                        "A \"{stem}\" subfolder is created unless the archive already has a single root folder"
-                    );
+                    let sep = std::path::MAIN_SEPARATOR;
+                    let note =
+                        format!("\"{stem}{sep}\" is added if the archive has several root items");
                     (base, Some(note))
                 }
             }
@@ -247,46 +252,24 @@ pub fn show_extract_content(
     } else {
         format!("{} selected items", state.entries.len())
     };
-    ui.label(RichText::new(format!("{name}  •  {scope}")).color(theme.text_2));
-    ui.add_space(12.0);
+    let subject = RichText::new(format!("{name}  •  {scope}")).color(theme.text_2);
+    ui.add(Label::new(subject).truncate());
+    ui.add_space(6.0);
 
     let submitted_enter = layout.body(ui, |ui| {
         let submitted = render_destination_picker(ui, theme, state);
+        render_subfolder_choice(ui, theme, state);
 
-        ui.add_space(12.0);
-        ui.label(RichText::new("If a file already exists").color(theme.text_2));
-        ui.add_space(4.0);
+        field_label(ui, theme, "If a file already exists");
         conflict_selector(ui, theme, &mut state.conflict_policy);
-
-        ui.add_space(10.0);
-        ui.checkbox(&mut state.open_destination, "Open destination when done");
-
-        ui.add_space(8.0);
-        CollapsingHeader::new("More options")
-            .default_open(false)
-            .show(ui, |ui| {
-                ui.checkbox(
-                    &mut state.security.strict_quotas,
-                    "Strict quotas (128 MiB/file, 512 MiB total, 10,000 entries, 50x ratio)",
-                );
-                ui.checkbox(
-                    &mut state.security.propagate_motw,
-                    "Propagate Mark-of-the-Web (Zone.Identifier)",
-                );
-                ui.checkbox(
-                    &mut state.security.allow_degraded_sandbox,
-                    "Allow degraded OS sandbox if strict isolation is unavailable",
-                );
-                if state.security.allow_degraded_sandbox {
-                    ui.label(
-                        RichText::new(
-                            "Warning: enables fallback when full OS sandboxing cannot initialize.",
-                        )
-                        .size(12.0)
-                        .color(theme.danger),
-                    );
-                }
-            });
+        ui.add_space(6.0);
+        toggle(
+            ui,
+            theme,
+            &mut state.open_destination,
+            "Open destination when done",
+        );
+        render_more_options(ui, theme, state);
         submitted
     });
 
@@ -313,12 +296,12 @@ pub fn show_extract_content(
 }
 
 fn render_destination_picker(ui: &mut Ui, theme: &Theme, state: &mut ExtractDialogState) -> bool {
-    ui.label(RichText::new("Destination folder").color(theme.text_2));
-    ui.add_space(4.0);
+    /// Room kept beside the field for `Browse...` and `Recent`.
+    const BUTTONS_WIDTH: f32 = 186.0;
+
+    field_label(ui, theme, "Destination folder");
     let mut submitted_enter = false;
-    let has_history = !state.history.is_empty();
-    let reserve = if has_history { 186.0 } else { 94.0 };
-    let input_w = (ui.available_width() - reserve).max(160.0);
+    let input_w = (ui.available_width() - BUTTONS_WIDTH).max(160.0);
 
     ui.horizontal(|ui| {
         let field = TextEdit::singleline(&mut state.destination)
@@ -332,109 +315,105 @@ fn render_destination_picker(ui: &mut Ui, theme: &Theme, state: &mut ExtractDial
             submitted_enter = true;
         }
         if secondary_button(ui, theme, "Browse...", None).clicked() {
-            let mut picker = rfd::FileDialog::new().set_title("Extract destination");
-            let cur = PathBuf::from(state.destination.trim());
-            if cur.is_dir() {
-                picker = picker.set_directory(&cur);
-            } else {
-                let parent = state.parent_dir();
-                if parent.is_dir() {
-                    picker = picker.set_directory(&parent);
-                }
-            }
-            if let Some(dir) = picker.pick_folder() {
-                state.destination = display_clean_path(&dir);
-                state.error = None;
-            }
+            browse_destination(state);
         }
-        if has_history {
-            let recent = secondary_button(ui, theme, "Recent", Some(Icon::ChevronDown));
-            egui::Popup::menu(&recent)
-                .gap(f32::from(size::MENU_PAD))
-                .show(|ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    let mut picked = None;
-                    for entry in &state.history {
-                        if path_row(ui, theme, entry) {
-                            picked = Some(entry.clone());
-                            ui.close();
-                        }
-                    }
-                    if let Some(path) = picked {
-                        state.destination = path;
-                        state.error = None;
-                    }
-                });
-        }
+        render_recent_menu(ui, theme, state);
     });
-
-    ui.add_space(6.0);
-    render_destination_quick_rows(ui, theme, state);
     submitted_enter
 }
 
-fn render_destination_quick_rows(ui: &mut Ui, theme: &Theme, state: &mut ExtractDialogState) {
-    let full_archive = state.entries.is_empty();
-    let stem = archive_stem(&state.archive_path);
-    let sep = std::path::MAIN_SEPARATOR;
-    let subdir_label = format!("Extract to \"{stem}{sep}\" (smart — avoids duplicate root folder)");
-    let checkbox = ui.add_enabled(
-        full_archive,
-        egui::Checkbox::new(&mut state.create_archive_subdir, subdir_label),
-    );
-    if !full_archive {
-        checkbox.on_disabled_hover_text("Smart subfolder applies when extracting the full archive");
-    }
-
-    let (preview_path, preview_note) = state.effective_destination_preview();
-    ui.add_space(3.0);
-    ui.label(
-        RichText::new(format!("Output: {}", display_clean_path(&preview_path)))
-            .size(12.0)
-            .color(theme.text_2),
-    );
-    if let Some(note) = preview_note {
-        ui.label(RichText::new(note).size(12.0).color(theme.text_2));
-    }
-
-    ui.add_space(6.0);
-    let parent_dir = state.parent_dir();
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new("Quick places:")
-                .size(12.0)
-                .color(theme.text_2),
-        );
-        if quick_chip(ui, theme, "Archive folder", &state.destination, &parent_dir) {
-            state.destination = display_clean_path(&parent_dir);
-            state.error = None;
+fn browse_destination(state: &mut ExtractDialogState) {
+    let mut picker = rfd::FileDialog::new().set_title("Extract destination");
+    let cur = PathBuf::from(state.destination.trim());
+    if cur.is_dir() {
+        picker = picker.set_directory(&cur);
+    } else {
+        let parent = state.parent_dir();
+        if parent.is_dir() {
+            picker = picker.set_directory(&parent);
         }
-        for (label, dir) in &state.quick_places {
-            if quick_chip(ui, theme, label, &state.destination, dir) {
-                state.destination = display_clean_path(dir);
-                state.error = None;
-            }
-        }
-    });
+    }
+    if let Some(dir) = picker.pick_folder() {
+        state.destination = display_clean_path(&dir);
+        state.error = None;
+    }
 }
 
-fn quick_chip(ui: &mut Ui, theme: &Theme, label: &str, current_dest: &str, target: &Path) -> bool {
-    let active = Path::new(current_dest.trim()) == target;
-    let fill = if active {
-        theme.selected
-    } else {
-        theme.control
-    };
-    let stroke = if active {
-        Stroke::new(1.0, theme.accent)
-    } else {
-        Stroke::new(1.0, theme.line)
-    };
-    let btn = Button::new(RichText::new(label).size(12.0).color(theme.text))
-        .fill(fill)
-        .stroke(stroke)
-        .corner_radius(CornerRadius::same(4));
-    ui.add(btn).clicked()
+fn render_recent_menu(ui: &mut Ui, theme: &Theme, state: &mut ExtractDialogState) {
+    let recent = secondary_button(ui, theme, "Recent", Some(Icon::ChevronDown));
+    egui::Popup::menu(&recent)
+        .gap(f32::from(size::MENU_PAD))
+        .show(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let mut picked = None;
+            for (label, dir) in &state.quick_places {
+                if menu_row(ui, theme, None, label, "", true) {
+                    picked = Some(display_clean_path(dir));
+                    ui.close();
+                }
+            }
+            if !state.history.is_empty() {
+                menu_separator(ui);
+                for entry in &state.history {
+                    if path_row(ui, theme, entry) {
+                        picked = Some(entry.clone());
+                        ui.close();
+                    }
+                }
+            }
+            if let Some(path) = picked {
+                state.destination = path;
+                state.error = None;
+            }
+        });
+}
+
+/// The smart subfolder switch and the single line saying where the files will land.
+fn render_subfolder_choice(ui: &mut Ui, theme: &Theme, state: &mut ExtractDialogState) {
+    let stem = archive_stem(&state.archive_path);
+    let sep = std::path::MAIN_SEPARATOR;
+    let label = format!("Create a subfolder \"{stem}{sep}\"");
+    let subfolder = ui.add_enabled_ui(state.entries.is_empty(), |ui| {
+        toggle(ui, theme, &mut state.create_archive_subdir, &label)
+    });
+    subfolder
+        .inner
+        .on_disabled_hover_text("Smart subfolder applies when extracting the full archive");
+
+    let (path, note) = state.effective_destination_preview();
+    let mut line = format!("Output: {}", display_clean_path(&path));
+    if let Some(note) = note {
+        line = format!("{line}  •  {note}");
+    }
+    let line = RichText::new(line).size(12.0).color(theme.text_2);
+    ui.add(Label::new(line).truncate());
+}
+
+fn render_more_options(ui: &mut Ui, theme: &Theme, state: &mut ExtractDialogState) {
+    ui.add_space(6.0);
+    disclosure(ui, theme, &mut state.more_open, "More options");
+    if !state.more_open {
+        return;
+    }
+    let security = &mut state.security;
+    toggle(ui, theme, &mut security.strict_quotas, "Strict quotas")
+        .on_hover_text("128 MiB/file, 512 MiB total, 10,000 entries, 50x ratio");
+    toggle(
+        ui,
+        theme,
+        &mut security.propagate_motw,
+        "Propagate Mark-of-the-Web",
+    );
+    toggle(
+        ui,
+        theme,
+        &mut security.allow_degraded_sandbox,
+        "Allow degraded OS sandbox",
+    );
+    if security.allow_degraded_sandbox {
+        let text = "Warning: enables fallback when full OS sandboxing cannot initialize.";
+        ui.add(Label::new(RichText::new(text).size(12.0).color(theme.danger)).wrap());
+    }
 }
 
 fn conflict_selector(ui: &mut Ui, theme: &Theme, policy: &mut ConflictPolicy) {
@@ -502,7 +481,7 @@ mod tests {
             make_dialog(Vec::new(), KnownArchiveRoot::SingleDir("bundle".to_owned()));
         let (preview, note) = with_single_root.effective_destination_preview();
         assert_eq!(preview, PathBuf::from("/tmp"));
-        assert!(note.as_deref().is_some_and(|n| n.contains("bundle/")));
+        assert_eq!(note.as_deref(), Some("archive already has one root folder"));
         let spec = with_single_root.to_job_spec().expect("job spec");
         assert_eq!(spec.destination, PathBuf::from("/tmp"));
         assert!(!spec.smart_subdir);
@@ -518,10 +497,9 @@ mod tests {
         let unknown_root = make_dialog(Vec::new(), KnownArchiveRoot::Unknown);
         let (preview, note) = unknown_root.effective_destination_preview();
         assert_eq!(preview, PathBuf::from("/tmp"));
-        assert!(
-            note.as_deref()
-                .is_some_and(|n| n.contains("\"bundle\" subfolder"))
-        );
+        let sep = std::path::MAIN_SEPARATOR;
+        let expected = format!("\"bundle{sep}\" is added if the archive has several root items");
+        assert_eq!(note, Some(expected));
         let spec = unknown_root.to_job_spec().expect("job spec");
         assert_eq!(spec.destination, PathBuf::from("/tmp"));
         assert!(spec.smart_subdir);
