@@ -94,6 +94,12 @@ pub mod size {
     /// Height for fields and buttons set into a bar or table row too low for `CONTROL_H`.
     pub const CONTROL_H_INLINE: f32 = 20.0;
     pub const MENU_PAD: i8 = 4;
+    pub const MENU_W: f32 = 240.0;
+    pub const MENU_ROW_H: f32 = 28.0;
+    pub const MENU_ICON: f32 = 16.0;
+    /// Side padding inside rows and fields, and the gap between an icon and its label.
+    pub const CONTROL_PAD: f32 = 8.0;
+    pub const FOCUS_STROKE: f32 = 1.0;
     pub const SELECTION_MARK: [f32; 2] = [3.0, 16.0];
 }
 

@@ -6,6 +6,7 @@ use egui::{Pos2, Response, Sense, Shape, Stroke, Ui, Vec2, vec2};
 use crate::theme::size;
 
 pub mod address;
+pub mod controls;
 pub mod status;
 pub mod table;
 pub mod table_dnd;
