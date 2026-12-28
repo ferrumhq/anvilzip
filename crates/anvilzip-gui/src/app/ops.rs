@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use anvilzip_guard::ConflictPolicy;
 use anvilzip_types::{AnvilZipError, ArchiveFormat, SafeRelativePath};
 use egui::{Align2, Area, Context, CornerRadius, Frame, Id, Margin, Order, RichText, Stroke};
 use tracing::warn;
@@ -12,7 +13,7 @@ use super::{AnvilZipApp, Location};
 use crate::clipboard;
 use crate::dialogs::extract::KnownArchiveRoot;
 use crate::dialogs::{AddDialogState, ExtractDialogState, PasswordDialogState, ViewerState};
-use crate::fs_model::{RowKind, detect_openable_archive, format_size};
+use crate::fs_model::{RowKind, detect_openable_archive, display_clean_path, format_size};
 use crate::jobs::{
     ActiveJob, ExtractJobSpec, JobSpec, JobSuccess, TestJobSpec, Toast, file_name_string,
 };
@@ -582,18 +583,22 @@ impl AnvilZipApp {
                 self.password_dialog = Some(PasswordDialogState::new(name, true));
             }
             Err(AnvilZipError::Io(err)) if err.kind() == io::ErrorKind::Interrupted => {
-                self.batch_queue = None;
-                if self.standalone_shell {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                } else {
-                    self.toast = Some(Toast::info("Operation cancelled"));
+                self.finish_cancelled(ctx);
+            }
+            // Reached only where the system dialog cannot be shown.
+            Err(AnvilZipError::FileAlreadyExists { path })
+                if !finished.cancelling && asks_about_conflicts(&finished.spec) =>
+            {
+                match conflict_retry(finished.spec, &ask_about_conflict(&path)) {
+                    Some(spec) => self.spawn_queued_job(spec, ctx),
+                    None => self.finish_cancelled(ctx),
                 }
             }
             Err(err) => {
                 if let Some(batch) = self.batch_queue.as_mut() {
                     batch
                         .failed
-                        .push((finished.spec.archive_display_name(), err.to_string()));
+                        .push((finished.spec.archive_display_name(), error_message(&err)));
                     if finished.cancelling {
                         self.batch_queue = None;
                         if self.standalone_shell {
@@ -607,9 +612,19 @@ impl AnvilZipApp {
                 } else if self.standalone_shell && finished.cancelling {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 } else {
-                    self.banner_error = Some(format!("{} failed: {err}", finished.title));
+                    let message = error_message(&err);
+                    self.banner_error = Some(format!("{} failed: {message}", finished.title));
                 }
             }
+        }
+    }
+
+    fn finish_cancelled(&mut self, ctx: &Context) {
+        self.batch_queue = None;
+        if self.standalone_shell {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else {
+            self.toast = Some(Toast::info("Operation cancelled"));
         }
     }
 
@@ -878,5 +893,99 @@ fn format_batch_failures(failed: &[(String, String)]) -> String {
         )
     } else {
         format!("Failed ({}): {}.", failed.len(), shown.join("; "))
+    }
+}
+
+fn asks_about_conflicts(spec: &JobSpec) -> bool {
+    matches!(spec, JobSpec::Extract(s) if s.policy.conflict_policy == ConflictPolicy::Ask)
+}
+
+fn ask_about_conflict(path: &Path) -> rfd::MessageDialogResult {
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Warning)
+        .set_title("Replace or skip files")
+        .set_description(format!(
+            "{} already exists.\n\nYes: replace all existing files.\nNo: skip existing files.\nCancel: do not extract.",
+            display_clean_path(path)
+        ))
+        .set_buttons(rfd::MessageButtons::YesNoCancel)
+        .show()
+}
+
+/// The same extraction under the policy the answer stands for, or `None` to give up.
+fn conflict_retry(mut spec: JobSpec, answer: &rfd::MessageDialogResult) -> Option<JobSpec> {
+    let policy = match answer {
+        rfd::MessageDialogResult::Yes => ConflictPolicy::Overwrite,
+        rfd::MessageDialogResult::No => ConflictPolicy::Skip,
+        _ => return None,
+    };
+    let JobSpec::Extract(extract) = &mut spec else {
+        return None;
+    };
+    extract.policy.conflict_policy = policy;
+    Some(spec)
+}
+
+/// Error text without the Windows verbatim prefixes that canonical paths carry.
+fn error_message(err: &AnvilZipError) -> String {
+    err.to_string()
+        .replace(r"\\?\UNC\", r"\\")
+        .replace(r"\\?\", "")
+}
+
+#[cfg(test)]
+mod tests {
+    use anvilzip_guard::ExtractionPolicy;
+
+    use super::*;
+
+    fn ask_job() -> JobSpec {
+        JobSpec::Extract(ExtractJobSpec {
+            archive_path: PathBuf::from("bundle.7z"),
+            format: None,
+            destination: PathBuf::from("out"),
+            smart_subdir: false,
+            entries: Vec::new(),
+            expected_bytes: None,
+            policy: ExtractionPolicy {
+                conflict_policy: ConflictPolicy::Ask,
+                ..ExtractionPolicy::default()
+            },
+            allow_degraded_sandbox: false,
+            password: Some(Zeroizing::new("secret".to_owned())),
+            open_destination: false,
+        })
+    }
+
+    #[test]
+    fn conflict_answer_maps_to_a_retry_that_keeps_the_password() {
+        use rfd::MessageDialogResult::{Cancel, No, Yes};
+
+        assert!(asks_about_conflicts(&ask_job()));
+        for (answer, expected) in [(Yes, ConflictPolicy::Overwrite), (No, ConflictPolicy::Skip)] {
+            let Some(JobSpec::Extract(spec)) = conflict_retry(ask_job(), &answer) else {
+                panic!("expected a retry");
+            };
+            assert_eq!(spec.policy.conflict_policy, expected);
+            assert!(spec.password.is_some());
+        }
+        assert!(conflict_retry(ask_job(), &Cancel).is_none());
+    }
+
+    #[test]
+    fn error_messages_drop_verbatim_prefixes() {
+        for (raw, shown) in [
+            (r"\\?\C:\out\a.txt", r"C:\out\a.txt"),
+            (r"\\?\UNC\server\share\a.txt", r"\\server\share\a.txt"),
+        ] {
+            let err = AnvilZipError::FileAlreadyExists {
+                path: PathBuf::from(raw),
+            };
+            let message = error_message(&err);
+            assert!(
+                message.contains(shown) && !message.contains('?'),
+                "{message}"
+            );
+        }
     }
 }
