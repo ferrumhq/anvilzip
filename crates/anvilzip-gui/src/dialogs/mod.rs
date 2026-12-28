@@ -1,5 +1,6 @@
 pub mod add;
 mod add_fields;
+mod add_options;
 pub mod extract;
 pub mod file_dialogs;
 pub mod info;

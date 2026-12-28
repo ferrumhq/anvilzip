@@ -6,8 +6,10 @@ use egui::{Context, Key, RichText, TextEdit, Ui};
 use zeroize::Zeroizing;
 
 use super::add_fields::{
-    OutputState, inspect_output, render_two_columns, suggest_archive_name, swap_archive_extension,
+    OutputState, field_label, inspect_output, render_main_fields, suggest_archive_name,
+    swap_archive_extension,
 };
+use super::add_options::render_more_options;
 use super::layout::{DialogLayout, FooterNote, dialog_title, show_modal};
 use crate::fs_model::display_clean_path;
 use crate::icons::Icon;
@@ -17,6 +19,8 @@ use crate::pack::{
 use crate::settings::{DefaultCompressionLevel, GuiSettings};
 use crate::theme::Theme;
 use crate::ui::controls::{primary_button, secondary_button, text_field};
+
+const WINDOW_WIDTH: f32 = 520.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompressionPreset {
@@ -152,12 +156,12 @@ pub struct AddDialogState {
     /// Archive comment, used for `.zip` only.
     pub comment: String,
     pub reveal_password: bool,
-    pub password_expanded: bool,
     pub threads: usize,
     pub include_root: bool,
     pub test_after_creation: bool,
     pub delete_sources_after_creation: bool,
     pub needs_initial_focus: bool,
+    pub more_open: bool,
     /// Output path whose replacement the system save dialog has already confirmed.
     pub replace_confirmed: Option<PathBuf>,
     pub error: Option<String>,
@@ -188,12 +192,12 @@ impl AddDialogState {
             zip_legacy: false,
             comment: String::new(),
             reveal_password: false,
-            password_expanded: false,
             threads,
             include_root: true,
             test_after_creation: settings.default_test_after_pack,
             delete_sources_after_creation: false,
             needs_initial_focus: true,
+            more_open: false,
             replace_confirmed: None,
             error: None,
         }
@@ -344,7 +348,7 @@ pub fn show_add_dialog(
     state: &mut AddDialogState,
 ) -> Option<AddDialogAction> {
     let mut action = None;
-    let close = show_modal(ctx, theme, "add_dialog", 560.0, |ui, layout| {
+    let close = show_modal(ctx, theme, "add_dialog", WINDOW_WIDTH, |ui, layout| {
         action = show_add_content(ui, theme, state, layout);
     });
 
@@ -363,10 +367,12 @@ pub fn show_add_content(
     let mut action = None;
 
     render_header(ui, theme, state);
-    let submitted_enter = render_archive_name_row(ui, theme, state);
-    ui.add_space(12.0);
-
-    layout.body(ui, |ui| render_two_columns(ui, theme, state));
+    let submitted_enter = layout.body(ui, |ui| {
+        let submitted = render_archive_name_row(ui, theme, state);
+        render_main_fields(ui, theme, state);
+        render_more_options(ui, theme, state);
+        submitted
+    });
 
     let can_create = !state.inputs.is_empty() && !state.archive_name.trim().is_empty();
     let error = state.error.clone();
@@ -468,8 +474,7 @@ fn render_header(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState) {
 }
 
 fn render_archive_name_row(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState) -> bool {
-    ui.label(RichText::new("Archive name").color(theme.text_2));
-    ui.add_space(4.0);
+    field_label(ui, theme, "Archive name");
     let mut submitted_enter = false;
     let input_w = (ui.available_width() - 94.0).max(180.0);
 
@@ -518,15 +523,8 @@ fn render_archive_name_row(ui: &mut Ui, theme: &Theme, state: &mut AddDialogStat
     });
 
     if !Path::new(state.archive_name.trim()).is_absolute() {
-        ui.add_space(3.0);
-        ui.add(
-            egui::Label::new(
-                RichText::new(format!("Folder: {}", display_clean_path(&state.base_dir)))
-                    .size(12.0)
-                    .color(theme.text_2),
-            )
-            .truncate(),
-        );
+        let folder = format!("Folder: {}", display_clean_path(&state.base_dir));
+        ui.add(egui::Label::new(RichText::new(folder).size(12.0).color(theme.text_2)).truncate());
     }
     submitted_enter
 }
@@ -584,7 +582,7 @@ mod tests {
         assert_eq!(state.base_dir, PathBuf::from("/tmp/work"));
         assert_eq!(state.archive_name, "sample.zip");
         assert!(state.needs_initial_focus);
-        assert!(!state.password_expanded);
+        assert!(!state.more_open);
         assert_eq!(state.format, ArchiveFormat::Zip);
         assert_eq!(state.preset, CompressionPreset::Normal);
         assert_eq!(state.zip_codec, ZipMode::Deflate);
@@ -660,13 +658,11 @@ mod tests {
 
         state.password = Zeroizing::new("secret".to_owned());
         state.confirm_password = Zeroizing::new("secret".to_owned());
-        state.password_expanded = true;
 
         state.set_format(ArchiveFormat::TarZst);
         assert_eq!(state.archive_name, "sample.tar.zst");
         assert_eq!(*state.password, "secret");
         assert_eq!(*state.confirm_password, "secret");
-        assert!(state.password_expanded);
         assert_eq!(state.resolved_compression().2, 19);
         state.set_preset(CompressionPreset::Store);
         assert_eq!(state.preset, CompressionPreset::Maximum);
@@ -752,5 +748,49 @@ mod tests {
         state.password = Zeroizing::new(String::new());
         state.archive_name = "typed.tar.age".to_owned();
         assert_eq!(name(&state), "typed.tar");
+    }
+
+    #[test]
+    fn content_fits_the_window_width_in_every_format() {
+        use crate::theme::LIGHT;
+        use egui::{CentralPanel, Pos2, RawInput, Rect, vec2};
+
+        for format in [
+            ArchiveFormat::Zip,
+            ArchiveFormat::SevenZ,
+            ArchiveFormat::TarZst,
+            ArchiveFormat::Tar,
+            ArchiveFormat::TarGz,
+            ArchiveFormat::TarXz,
+            ArchiveFormat::TarBz2,
+        ] {
+            let mut state = new_state();
+            state.set_format(format);
+            state.password = Zeroizing::new("secret".to_owned());
+            state.zip_legacy = format == ArchiveFormat::Zip;
+            state.more_open = true;
+            state.inputs = vec![PathBuf::from("a".repeat(200))];
+            let ctx = Context::default();
+            LIGHT.apply_to_ctx(&ctx, false);
+            let mut width = 0.0;
+            for _ in 0..3 {
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 900.0))),
+                    ..RawInput::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    CentralPanel::default().show(ui, |ui| {
+                        ui.allocate_ui(vec2(WINDOW_WIDTH, 800.0), |ui| {
+                            ui.set_width(WINDOW_WIDTH);
+                            let mut layout = DialogLayout::begin(ui, 800.0);
+                            show_add_content(ui, &LIGHT, &mut state, &mut layout);
+                            width = ui.min_rect().width();
+                        });
+                    });
+                });
+                output.textures_delta.clear();
+            }
+            assert!(width <= WINDOW_WIDTH + 0.5, "{format}: {width}");
+        }
     }
 }

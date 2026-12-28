@@ -346,6 +346,95 @@ pub fn toggle(ui: &mut Ui, theme: &Theme, on: &mut bool, label: &str) -> Respons
     response
 }
 
+/// A chevron and a label that show or hide the section below.
+pub fn disclosure(ui: &mut Ui, theme: &Theme, open: &mut bool, label: &str) -> Response {
+    let font = TextStyle::Button.resolve(ui.style());
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, theme.text);
+    let text_x = size::CHEVRON + size::BUTTON_GAP;
+    let desired = vec2(text_x + galley.size().x, size::CONTROL_H);
+    let (rect, mut response) = ui.allocate_exact_size(desired, Sense::click());
+    if response.clicked() {
+        *open = !*open;
+        response.mark_changed();
+    }
+    let expanded = *open;
+    let enabled = ui.is_enabled();
+    response.widget_info(|| WidgetInfo::selected(Role::Button, enabled, expanded, label));
+
+    let icon = if expanded {
+        Icon::ChevronDown
+    } else {
+        Icon::ChevronRight
+    };
+    let center = pos2(rect.min.x + size::CHEVRON / 2.0, rect.center().y);
+    let icon_rect = Rect::from_center_size(center, Vec2::splat(size::CHEVRON));
+    icon.image(size::CHEVRON, theme.text)
+        .paint_at(ui, icon_rect);
+    let pos = pos2(rect.min.x + text_x, rect.center().y - galley.size().y / 2.0);
+    ui.painter().galley(pos, galley, theme.text);
+    if response.has_focus() {
+        paint_focus(ui, theme, rect, StrokeKind::Outside);
+    }
+    response
+}
+
+/// A password field filling the row, with a square button that reveals the text.
+/// Returns the field's response.
+pub fn password_row(
+    ui: &mut Ui,
+    theme: &Theme,
+    value: &mut String,
+    reveal: &mut bool,
+    hint: &str,
+) -> Response {
+    ui.horizontal(|ui| {
+        let width = ui.available_width() - size::CONTROL_H - ui.spacing().item_spacing.x;
+        let field = TextEdit::singleline(value)
+            .password(!*reveal)
+            .desired_width(width)
+            .hint_text(hint);
+        let response = text_field(ui, theme, field).response.response;
+        eye_button(ui, theme, reveal);
+        response
+    })
+    .inner
+}
+
+fn eye_button(ui: &mut Ui, theme: &Theme, reveal: &mut bool) {
+    let (icon, label) = if *reveal {
+        (Icon::EyeOff, "Hide password")
+    } else {
+        (Icon::Eye, "Show password")
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(size::CONTROL_H), Sense::click());
+    let enabled = ui.is_enabled();
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label));
+
+    let widgets = &ui.visuals().widgets;
+    let fill = if response.is_pointer_button_down_on() {
+        widgets.active.bg_fill
+    } else if response.hovered() {
+        widgets.hovered.bg_fill
+    } else {
+        theme.control
+    };
+    let radius = CornerRadius::same(size::RADIUS_CONTROL);
+    let border = Stroke::new(size::STROKE, theme.line_strong);
+    ui.painter()
+        .rect(rect, radius, fill, border, StrokeKind::Inside);
+    let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(size::MENU_ICON));
+    icon.image(size::MENU_ICON, theme.text_2)
+        .paint_at(ui, icon_rect);
+    if response.has_focus() {
+        paint_focus(ui, theme, rect, StrokeKind::Outside);
+    }
+    if response.on_hover_text(label).clicked() {
+        *reveal = !*reveal;
+    }
+}
+
 /// The one accented button of a dialog; neutral and inert while `enabled` is false.
 pub fn primary_button(ui: &mut Ui, theme: &Theme, label: &str, enabled: bool) -> Response {
     button(ui, theme, ButtonKind::Primary, label, None, enabled)

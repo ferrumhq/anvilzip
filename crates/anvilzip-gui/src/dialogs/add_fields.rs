@@ -3,62 +3,35 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use anvilzip_types::ArchiveFormat;
-use egui::{Button, CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, TextEdit, Ui, Vec2};
+use egui::{RichText, TextEdit, Ui};
 
 use super::add::{AddDialogState, CompressionPreset, is_tar_family};
 use crate::file_ops::unique_archive_output_path;
 use crate::fs_model::display_clean_path;
-use crate::icons::Icon;
-use crate::pack::{MAX_7Z_SOLID_BLOCK_MIB, ZipEncryption, ZipMode};
-use crate::theme::{Theme, size};
-use crate::ui::controls::{dropdown, option_row, segmented, text_field, toggle};
+use crate::theme::Theme;
+use crate::ui::controls::{dropdown, option_row, password_row, segmented, text_field};
 
-const SOLID_BLOCK_CHOICES_MIB: &[u64] = &[16, 32, 64, 128, 256];
+const LEVEL_WIDTH: f32 = 240.0;
 
-pub(super) fn render_two_columns(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState) {
-    const COL_GAP: f32 = 16.0;
-    let total_w = ui.available_width();
-    let left_w = ((total_w - COL_GAP) * 0.49).clamp(180.0, 270.0);
-    let right_w = (total_w - COL_GAP - left_w).max(180.0);
-
-    ui.horizontal_top(|ui| {
-        ui.vertical(|ui| {
-            ui.set_width(left_w);
-            render_left_column(ui, theme, state, left_w);
-        });
-        ui.add_space(COL_GAP);
-        ui.vertical(|ui| {
-            ui.set_width(right_w);
-            render_right_column(ui, theme, state, right_w);
-        });
-    });
-    if state.format == ArchiveFormat::Zip {
-        render_comment_field(ui, theme, state);
-    }
+/// The caption above a field.
+pub(super) fn field_label(ui: &mut Ui, theme: &Theme, text: &str) {
+    ui.add_space(6.0);
+    ui.label(RichText::new(text).color(theme.text_2));
 }
 
-fn render_comment_field(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState) {
-    ui.add_space(10.0);
-    ui.label(RichText::new("Comment").color(theme.text_2));
-    ui.add_space(4.0);
-    ScrollArea::vertical()
-        .id_salt("add_comment")
-        .max_height(72.0)
-        .show(ui, |ui| {
-            let edit = ui.add(
-                TextEdit::multiline(&mut state.comment)
-                    .desired_rows(2)
-                    .desired_width(f32::INFINITY),
-            );
-            if edit.changed() {
-                state.error = None;
-            }
-        });
+/// A wrapped quiet note under a field.
+pub(super) fn field_note(ui: &mut Ui, theme: &Theme, text: &str) {
+    ui.add(egui::Label::new(RichText::new(text).size(12.0).color(theme.text_2)).wrap());
 }
 
-fn render_left_column(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState, col_w: f32) {
-    ui.label(RichText::new("Archive format").color(theme.text_2));
-    ui.add_space(4.0);
+pub(super) fn render_main_fields(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState) {
+    render_format(ui, theme, state);
+    render_level(ui, theme, state);
+    render_password(ui, theme, state);
+}
+
+fn render_format(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState) {
+    field_label(ui, theme, "Format");
     let formats = [
         (ArchiveFormat::Zip, "ZIP"),
         (ArchiveFormat::SevenZ, "7Z"),
@@ -71,10 +44,10 @@ fn render_left_column(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState, co
     if let Some(format) = segmented(ui, theme, state.format, &formats) {
         state.set_format(format);
     }
+}
 
-    ui.add_space(10.0);
-    ui.label(RichText::new("Compression level").color(theme.text_2));
-    ui.add_space(4.0);
+fn render_level(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState) {
+    field_label(ui, theme, "Compression level");
     let level_enabled = state.format != ArchiveFormat::Tar;
     let level = ui.add_enabled_ui(level_enabled, |ui| {
         let choices: &[CompressionPreset] = match state.format {
@@ -95,7 +68,8 @@ fn render_left_column(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState, co
             ],
         };
         let current = state.preset.label();
-        dropdown(ui, theme, "add_compression_level", current, col_w, |ui| {
+        let salt = "add_compression_level";
+        dropdown(ui, theme, salt, current, LEVEL_WIDTH, |ui| {
             for &preset in choices {
                 if option_row(ui, theme, preset.label(), state.preset == preset) {
                     state.set_preset(preset);
@@ -108,269 +82,30 @@ fn render_left_column(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState, co
             .inner
             .on_disabled_hover_text("Plain .tar is uncompressed");
     }
-
-    ui.add_space(10.0);
-    render_secondary_format_control(ui, theme, state, col_w);
 }
 
-fn render_secondary_format_control(
-    ui: &mut Ui,
-    theme: &Theme,
-    state: &mut AddDialogState,
-    col_w: f32,
-) {
-    match state.format {
-        ArchiveFormat::Zip => render_zip_codec_control(ui, theme, state, col_w),
-        ArchiveFormat::SevenZ => render_seven_z_solid_control(ui, theme, state, col_w),
-        ArchiveFormat::TarZst => {
-            ui.add(
-                egui::Label::new(
-                    RichText::new(
-                        "Single-pass seekable .tar.zst (4 MiB frames). Use .tar for uncompressed archives.",
-                    )
-                    .size(12.0)
-                    .color(theme.text_2),
-                )
-                .wrap(),
-            );
-        }
-        ArchiveFormat::TarGz | ArchiveFormat::TarXz | ArchiveFormat::TarBz2 => {
-            ui.add(
-                egui::Label::new(
-                    RichText::new("Compressed tarball. It can be created but not edited later.")
-                        .size(12.0)
-                        .color(theme.text_2),
-                )
-                .wrap(),
-            );
-        }
-        ArchiveFormat::Tar => {
-            ui.add(
-                egui::Label::new(
-                    RichText::new("Uncompressed POSIX/GNU tar container.")
-                        .size(12.0)
-                        .color(theme.text_2),
-                )
-                .wrap(),
-            );
-        }
-        _ => {}
+fn render_password(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState) {
+    field_label(ui, theme, "Password");
+    let reveal = &mut state.reveal_password;
+    let field = password_row(ui, theme, &mut state.password, reveal, "Optional");
+    if field.changed() {
+        state.error = None;
     }
-}
-
-fn render_zip_codec_control(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState, col_w: f32) {
-    ui.label(RichText::new("Compression method").color(theme.text_2));
-    ui.add_space(4.0);
-    let enabled = state.preset != CompressionPreset::Store;
-    let selected_label = zip_codec_label(state.zip_codec);
-    ui.add_enabled_ui(enabled, |ui| {
-        dropdown(ui, theme, "add_zip_codec", selected_label, col_w, |ui| {
-            for codec in [ZipMode::Deflate, ZipMode::Zstd] {
-                let selected = state.zip_codec == codec;
-                if option_row(ui, theme, zip_codec_label(codec), selected) {
-                    state.set_zip_codec(codec);
-                }
-            }
-        });
-    });
-    if !enabled {
-        ui.add_space(4.0);
-        ui.add(
-            egui::Label::new(
-                RichText::new("Uncompressed (Windows Explorer compatible).")
-                    .size(12.0)
-                    .color(theme.text_2),
-            )
-            .wrap(),
-        );
-    } else if state.zip_codec == ZipMode::Zstd {
-        ui.add_space(6.0);
-        ui.horizontal_top(|ui| {
-            ui.add(Icon::Warning.image(14.0, theme.danger));
-            ui.add(
-                egui::Label::new(
-                    RichText::new(
-                        "ZIP Zstandard (method 93) is not supported by Windows 11 Explorer (zipfldr.dll).",
-                    )
-                    .size(12.0)
-                    .color(theme.danger),
-                )
-                .wrap(),
-            );
-        });
+    if state.password.is_empty() {
+        return;
     }
-}
-
-fn render_seven_z_solid_control(
-    ui: &mut Ui,
-    theme: &Theme,
-    state: &mut AddDialogState,
-    col_w: f32,
-) {
-    ui.label(RichText::new("Solid block size").color(theme.text_2));
-    ui.add_space(4.0);
-    let enabled = state.preset != CompressionPreset::Store;
-    let current_label = format!("{} MiB", state.solid_block_mib);
-    ui.add_enabled_ui(enabled, |ui| {
-        dropdown(
-            ui,
-            theme,
-            "add_7z_solid_block",
-            &current_label,
-            col_w,
-            |ui| {
-                for &mib in SOLID_BLOCK_CHOICES_MIB {
-                    if mib > MAX_7Z_SOLID_BLOCK_MIB {
-                        continue;
-                    }
-                    let selected = state.solid_block_mib == mib;
-                    if option_row(ui, theme, &format!("{mib} MiB"), selected) {
-                        state.solid_block_mib = mib;
-                        state.error = None;
-                    }
-                }
-            },
-        );
-    });
-    if !enabled {
-        ui.add_space(4.0);
-        ui.add(
-            egui::Label::new(
-                RichText::new("Uncompressed copy mode.")
-                    .size(12.0)
-                    .color(theme.text_2),
-            )
-            .wrap(),
-        );
+    let confirm = TextEdit::singleline(&mut *state.confirm_password)
+        .password(!state.reveal_password)
+        .desired_width(field.rect.width())
+        .hint_text("Confirm password");
+    if text_field(ui, theme, confirm).response.changed() {
+        state.error = None;
     }
-}
-
-const fn zip_codec_label(codec: ZipMode) -> &'static str {
-    match codec {
-        ZipMode::Zstd => "Zstandard (method 93)",
-        ZipMode::Deflate | ZipMode::Store => "Deflate (Windows Explorer)",
-    }
-}
-
-fn render_right_column(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState, col_w: f32) {
-    let single_dir = state.inputs.len() == 1 && state.inputs[0].is_dir();
-
-    Frame::NONE
-        .fill(theme.panel)
-        .stroke(Stroke::new(1.0, theme.line))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::same(10))
-        .show(ui, |ui| {
-            ui.set_min_width((col_w - 20.0).max(120.0));
-            ui.label(
-                RichText::new("Archiving options")
-                    .size(12.5)
-                    .strong()
-                    .color(theme.text_2),
-            );
-            ui.add_space(6.0);
-            ui.spacing_mut().item_spacing.y = 0.0;
-            let delete = &mut state.delete_sources_after_creation;
-            toggle(ui, theme, delete, "Delete files after archiving").on_hover_text(
-                "Moves archived source files to Recycle Bin / Trash after successful creation",
-            );
-            toggle(
-                ui,
-                theme,
-                &mut state.test_after_creation,
-                "Test archived files",
-            );
-            let root = ui.add_enabled_ui(single_dir, |ui| {
-                toggle(ui, theme, &mut state.include_root, "Include root folder")
-            });
-            if !single_dir {
-                root.inner
-                    .on_disabled_hover_text("Applies when archiving a single folder");
-            }
-        });
-
-    ui.add_space(10.0);
-    render_password_controls(ui, theme, state, col_w);
-}
-
-fn render_password_controls(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState, col_w: f32) {
-    let has_password = !state.password.is_empty();
-    let pwd_label = if !has_password {
-        "Set password..."
-    } else if is_tar_family(state.format) {
-        "Password set (age)"
-    } else if state.zip_encryption() == ZipEncryption::ZipCrypto {
-        "Password set (ZipCrypto)"
-    } else {
-        "Password set (AES-256)"
-    };
-    let pwd_btn = Button::new(RichText::new(pwd_label).color(theme.text))
-        .fill(theme.control)
-        .stroke(Stroke::new(
-            1.0,
-            if has_password {
-                theme.accent
-            } else {
-                theme.line
-            },
-        ))
-        .corner_radius(CornerRadius::same(4));
-    if ui.add(pwd_btn).clicked() {
-        state.password_expanded = !state.password_expanded;
-    }
-
-    if state.password_expanded {
-        ui.add_space(6.0);
-        let field_w = (col_w - size::CONTROL_H - ui.spacing().item_spacing.x).max(110.0);
-        ui.horizontal(|ui| {
-            // Keeps the eye button square: the default side padding would push it past the column.
-            let pad = (size::CONTROL_H - size::MENU_ICON) / 2.0;
-            ui.spacing_mut().button_padding.x = pad;
-            let field = TextEdit::singleline(&mut *state.password)
-                .password(!state.reveal_password)
-                .desired_width(field_w)
-                .hint_text("Password");
-            if text_field(ui, theme, field).response.changed() {
-                state.error = None;
-            }
-            let eye = if state.reveal_password {
-                Icon::EyeOff
-            } else {
-                Icon::Eye
-            };
-            let toggle = Button::image(eye.image(size::MENU_ICON, theme.text_2))
-                .fill(theme.control)
-                .stroke(Stroke::new(1.0, theme.line))
-                .min_size(Vec2::splat(size::CONTROL_H));
-            if ui
-                .add(toggle)
-                .on_hover_text(if state.reveal_password {
-                    "Hide password"
-                } else {
-                    "Show password"
-                })
-                .clicked()
-            {
-                state.reveal_password = !state.reveal_password;
-            }
-        });
-        ui.add_space(4.0);
-        let field = TextEdit::singleline(&mut *state.confirm_password)
-            .password(!state.reveal_password)
-            .desired_width(field_w)
-            .hint_text("Confirm password");
-        if text_field(ui, theme, field).response.changed() {
-            state.error = None;
-        }
-        if state.format == ArchiveFormat::Zip {
-            render_zip_cipher_choice(ui, theme, state);
-        }
-        render_envelope_note(ui, theme, state);
-    }
+    render_envelope_note(ui, theme, state);
 }
 
 fn render_envelope_note(ui: &mut Ui, theme: &Theme, state: &AddDialogState) {
-    if !is_tar_family(state.format) || state.password.is_empty() {
+    if !is_tar_family(state.format) {
         return;
     }
     let Ok(path) = state.resolve_output_path() else {
@@ -379,25 +114,8 @@ fn render_envelope_note(ui: &mut Ui, theme: &Theme, state: &AddDialogState) {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return;
     };
-    ui.add_space(4.0);
     let note = format!("Saved as \"{name}\". Only AnvilZip and age-compatible tools can open it.");
-    ui.add(egui::Label::new(RichText::new(note).size(12.0).color(theme.text_2)).wrap());
-}
-
-fn render_zip_cipher_choice(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState) {
-    ui.add_space(4.0);
-    let allowed = state.zip_codec != ZipMode::Zstd;
-    ui.add_enabled(
-        allowed,
-        egui::Checkbox::new(&mut state.zip_legacy, "ZIP legacy (ZipCrypto)"),
-    )
-    .on_disabled_hover_text("ZipCrypto cannot be combined with Zstandard");
-    let note = if state.zip_legacy && allowed {
-        "ZipCrypto is weak and can be broken. Use it only for Explorer compatibility."
-    } else {
-        "Windows Explorer cannot open AES-encrypted ZIP files."
-    };
-    ui.add(egui::Label::new(RichText::new(note).size(12.0).color(theme.text_2)).wrap());
+    field_note(ui, theme, &note);
 }
 
 pub(super) fn suggest_archive_name(
