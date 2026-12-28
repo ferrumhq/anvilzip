@@ -362,7 +362,7 @@ pub fn inspect_pe_bounds<R: Read + Seek>(reader: &mut R) -> Result<Option<PeBoun
     }
 }
 
-fn collect_pe_entries<R: Read + Seek>(reader: &mut R) -> Result<Vec<PeSliceEntry>> {
+pub(crate) fn collect_pe_entries<R: Read + Seek>(reader: &mut R) -> Result<Vec<PeSliceEntry>> {
     let parsed = parse_pe_headers(reader)?;
     let mut used_paths = UsedPaths::default();
 
