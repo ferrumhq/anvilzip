@@ -49,13 +49,6 @@ impl DialogLayout {
             .auto_shrink([false, true])
             .show(ui, add);
         self.clipped = (output.content_size.y - output.inner_rect.height()).max(0.0);
-        eprintln!(
-            "DBG content={} inner={:?} cursor={} margin={:?}",
-            output.content_size.y,
-            output.inner_rect,
-            ui.next_widget_position().y,
-            ui.spacing().scroll.content_margin
-        );
         output.inner
     }
 
