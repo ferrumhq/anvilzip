@@ -47,7 +47,25 @@ fn base_input(pos: Option<Pos2>) -> TableDragInput {
         pointer_pos: pos,
         viewport_rect: Rect::from_min_max(pos2(0.0, 0.0), pos2(1000.0, 600.0)),
         can_interact: true,
+        over_resize_handle: false,
     }
+}
+
+#[test]
+fn press_on_a_column_resize_handle_neither_arms_nor_selects() {
+    let geom = sample_geom(true);
+    let rows = vec![make_row("a.txt", RowKind::File)];
+    let mut state = TableDragState::default();
+    // Inside the first data row, away from the right edge of the columns.
+    let mut press = base_input(Some(pos2(430.0, 85.0)));
+    press.primary_pressed = true;
+    press.native = true;
+    press.over_resize_handle = true;
+
+    let out = step_table_drag(&mut state, press, &geom, &rows, &HashSet::new(), false);
+
+    assert_eq!(out.select, None);
+    assert!(matches!(state.phase, DragPhase::Idle));
 }
 
 #[test]

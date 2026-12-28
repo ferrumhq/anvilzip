@@ -1,8 +1,8 @@
 use std::collections::HashSet;
 
 use egui::{
-    Area, CornerRadius, Frame, Id, Key, Margin, Order, Pos2, Rect, RichText, Stroke, StrokeKind,
-    Ui, pos2, vec2,
+    Area, CornerRadius, CursorIcon, Frame, Id, Key, Margin, Order, Pos2, Rect, RichText, Stroke,
+    StrokeKind, Ui, pos2, vec2,
 };
 
 use crate::fs_model::{BrowserRow, RowKind};
@@ -81,6 +81,8 @@ struct TableDragInput {
     pointer_pos: Option<Pos2>,
     viewport_rect: Rect,
     can_interact: bool,
+    /// The table's column resize handle is under the pointer or being dragged.
+    over_resize_handle: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -107,6 +109,10 @@ pub fn update_and_paint_table_drag(
         pointer_pos: i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()),
         viewport_rect: i.content_rect(),
         can_interact,
+        // `egui_extras` sets this cursor while building the table, earlier in the same frame.
+        over_resize_handle: ui
+            .ctx()
+            .output(|o| o.cursor_icon == CursorIcon::ResizeColumn),
     });
     let (pointer_pos, ctrl) = (input.pointer_pos, input.ctrl);
 
@@ -241,7 +247,7 @@ fn arm_on_press(
     current_selection: &HashSet<String>,
 ) -> Option<SelectionUpdate> {
     let pos = input.pointer_pos.filter(|_| input.primary_pressed)?;
-    if (pos.x - geom.columns_end_x).abs() <= geom.resize_grab_radius {
+    if input.over_resize_handle || (pos.x - geom.columns_end_x).abs() <= geom.resize_grab_radius {
         return None;
     }
     let TableHit::DataRow(idx) = hit_test_table_body(pos, geom, rows.len()) else {
