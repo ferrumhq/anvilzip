@@ -136,13 +136,13 @@ impl ExtractDialogState {
                 KnownArchiveRoot::FlatOrMultiRoot => {
                     (base.join(archive_stem(&self.archive_path)), None)
                 }
-                KnownArchiveRoot::Unknown => (
-                    base.join(archive_stem(&self.archive_path)),
-                    Some(
-                        "Checked automatically in sandbox to avoid duplicate root folders"
-                            .to_owned(),
-                    ),
-                ),
+                KnownArchiveRoot::Unknown => {
+                    let stem = archive_stem(&self.archive_path);
+                    let note = format!(
+                        "A \"{stem}\" subfolder is created unless the archive already has a single root folder"
+                    );
+                    (base, Some(note))
+                }
             }
         } else {
             (base, None)
@@ -428,7 +428,7 @@ fn quick_chip(ui: &mut Ui, theme: &Theme, label: &str, current_dest: &str, targe
 fn conflict_selector(ui: &mut Ui, theme: &Theme, policy: &mut ConflictPolicy) {
     ui.horizontal(|ui| {
         for (value, label) in [
-            (ConflictPolicy::Fail, "Fail"),
+            (ConflictPolicy::Ask, "Ask"),
             (ConflictPolicy::Skip, "Skip existing"),
             (ConflictPolicy::Overwrite, "Overwrite"),
         ] {
@@ -495,8 +495,11 @@ mod tests {
 
         let unknown_root = make_dialog(Vec::new(), KnownArchiveRoot::Unknown);
         let (preview, note) = unknown_root.effective_destination_preview();
-        assert_eq!(preview, PathBuf::from("/tmp").join("bundle"));
-        assert!(note.is_some());
+        assert_eq!(preview, PathBuf::from("/tmp"));
+        assert!(
+            note.as_deref()
+                .is_some_and(|n| n.contains("\"bundle\" subfolder"))
+        );
         let spec = unknown_root.to_job_spec().expect("job spec");
         assert_eq!(spec.destination, PathBuf::from("/tmp"));
         assert!(spec.smart_subdir);

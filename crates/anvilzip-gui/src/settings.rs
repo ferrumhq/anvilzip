@@ -55,7 +55,8 @@ impl DefaultArchiveFormat {
 #[serde(rename_all = "snake_case")]
 pub enum DefaultConflictPolicy {
     #[default]
-    Fail,
+    #[serde(alias = "fail")]
+    Ask,
     Skip,
     Overwrite,
 }
@@ -64,7 +65,7 @@ impl DefaultConflictPolicy {
     #[must_use]
     pub const fn to_guard_policy(self) -> ConflictPolicy {
         match self {
-            Self::Fail => ConflictPolicy::Fail,
+            Self::Ask => ConflictPolicy::Ask,
             Self::Skip => ConflictPolicy::Skip,
             Self::Overwrite => ConflictPolicy::Overwrite,
         }
@@ -110,7 +111,7 @@ impl Default for GuiSettings {
             default_archive_format: DefaultArchiveFormat::Zip,
             default_threads: 0,
             default_test_after_pack: false,
-            default_conflict_policy: DefaultConflictPolicy::Fail,
+            default_conflict_policy: DefaultConflictPolicy::Ask,
             open_destination_after_extract: false,
             strict_extract_quotas: false,
             propagate_motw: true,
@@ -276,6 +277,12 @@ mod tests {
         assert_eq!(loaded.theme_mode, ThemeMode::Dark);
         assert!(loaded.compact_rows);
         assert_eq!(loaded.extract_history, Vec::<String>::new());
+
+        fs::write(&path, r#"{"default_conflict_policy":"fail"}"#).expect("write legacy policy");
+        assert_eq!(
+            GuiSettings::load_from(&path).default_conflict_policy,
+            DefaultConflictPolicy::Ask
+        );
 
         let tar_json = serde_json::to_string(&DefaultArchiveFormat::Tar).expect("serialize tar");
         assert_eq!(tar_json, "\"tar\"");

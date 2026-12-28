@@ -172,8 +172,8 @@ pub(super) fn render_archiving_tab(ui: &mut Ui, theme: &Theme, settings: &mut Gu
         theme,
         &mut settings.default_conflict_policy,
         &[
-            (DefaultConflictPolicy::Fail, "Fail"),
-            (DefaultConflictPolicy::Skip, "Skip"),
+            (DefaultConflictPolicy::Ask, "Ask"),
+            (DefaultConflictPolicy::Skip, "Skip existing"),
             (DefaultConflictPolicy::Overwrite, "Overwrite"),
         ],
     );
