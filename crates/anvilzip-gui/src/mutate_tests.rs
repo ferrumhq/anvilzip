@@ -191,6 +191,15 @@ fn check_archive_mutable_enforces_format_sfx_and_encryption_rules() {
     assert!(check_archive_mutable(Path::new("a.tar"), ArchiveFormat::Tar, false).is_ok());
 
     assert!(check_archive_mutable(Path::new("enc.zip"), ArchiveFormat::Zip, true).is_err());
+    for (name, format) in [
+        ("a.tar.age", ArchiveFormat::Tar),
+        ("a.tar.zst.age", ArchiveFormat::TarZst),
+    ] {
+        for is_encrypted in [false, true] {
+            assert!(check_archive_mutable(Path::new(name), format, is_encrypted).is_err());
+        }
+    }
+    assert!(check_archive_mutable(Path::new("renamed.tar"), ArchiveFormat::Tar, true).is_err());
     assert!(check_archive_mutable(Path::new("a.tar.gz"), ArchiveFormat::TarGz, false).is_err());
     assert!(check_archive_mutable(Path::new("a.gz"), ArchiveFormat::Gz, false).is_err());
     assert!(check_archive_mutable(Path::new("a.rar"), ArchiveFormat::Rar, false).is_err());
