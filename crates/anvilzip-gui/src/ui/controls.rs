@@ -1,9 +1,10 @@
 //! Controls drawn by hand so that menus and dialogs share one look.
 
 use egui::text::{LayoutJob, TextWrapping};
+use egui::text_edit::TextEditOutput;
 use egui::{
-    ComboBox, CornerRadius, Rect, Response, Role, Sense, Separator, Stroke, StrokeKind, TextStyle,
-    Ui, Vec2, WidgetInfo, pos2, vec2,
+    Align2, ComboBox, CornerRadius, Margin, Rect, Response, Role, Sense, Separator, Stroke,
+    StrokeKind, TextEdit, TextStyle, Ui, Vec2, WidgetInfo, pos2, vec2,
 };
 
 use crate::icons::Icon;
@@ -345,6 +346,11 @@ pub fn toggle(ui: &mut Ui, theme: &Theme, on: &mut bool, label: &str) -> Respons
     response
 }
 
+/// The one accented button of a dialog; neutral and inert while `enabled` is false.
+pub fn primary_button(ui: &mut Ui, theme: &Theme, label: &str, enabled: bool) -> Response {
+    button(ui, theme, ButtonKind::Primary, label, None, enabled)
+}
+
 /// The quiet button of a dialog, with an optional mark after its label.
 pub fn secondary_button(
     ui: &mut Ui,
@@ -352,27 +358,60 @@ pub fn secondary_button(
     label: &str,
     trailing: Option<Icon>,
 ) -> Response {
-    let enabled = ui.is_enabled();
-    let ink = if enabled { theme.text } else { theme.text_off };
+    button(ui, theme, ButtonKind::Secondary, label, trailing, true)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ButtonKind {
+    Primary,
+    Secondary,
+}
+
+fn button(
+    ui: &mut Ui,
+    theme: &Theme,
+    kind: ButtonKind,
+    label: &str,
+    trailing: Option<Icon>,
+    enabled: bool,
+) -> Response {
+    let enabled = enabled && ui.is_enabled();
+    let ink = match (enabled, kind) {
+        (false, _) => theme.text_off,
+        (true, ButtonKind::Primary) => theme.on_accent,
+        (true, ButtonKind::Secondary) => theme.text,
+    };
     let font = TextStyle::Button.resolve(ui.style());
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font, ink);
     let trailing_w = trailing.map_or(0.0, |_| size::BUTTON_GAP + size::CHEVRON);
     let width = galley.size().x + trailing_w + 2.0 * size::BUTTON_PAD;
-    let (rect, response) = ui.allocate_exact_size(vec2(width, size::CONTROL_H), Sense::click());
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(vec2(width, size::CONTROL_H), sense);
     response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label));
 
+    let down = response.is_pointer_button_down_on();
+    let over = response.hovered();
     let widgets = &ui.visuals().widgets;
-    let fill = if response.is_pointer_button_down_on() {
-        widgets.active.bg_fill
-    } else if response.hovered() {
-        widgets.hovered.bg_fill
-    } else {
-        theme.control
+    let (fill, border) = match (enabled, kind) {
+        (false, _) => (theme.control, Some(theme.line)),
+        (true, ButtonKind::Primary) if down => (theme.accent_press, None),
+        (true, ButtonKind::Primary) if over => (theme.accent_hover, None),
+        (true, ButtonKind::Primary) => (theme.accent, None),
+        (true, ButtonKind::Secondary) if down => (widgets.active.bg_fill, Some(theme.line_strong)),
+        (true, ButtonKind::Secondary) if over => (widgets.hovered.bg_fill, Some(theme.line_strong)),
+        (true, ButtonKind::Secondary) => (theme.control, Some(theme.line_strong)),
     };
-    let border = Stroke::new(size::STROKE, theme.line_strong);
     let radius = CornerRadius::same(size::RADIUS_CONTROL);
-    ui.painter()
-        .rect(rect, radius, fill, border, StrokeKind::Inside);
+    ui.painter().rect_filled(rect, radius, fill);
+    if let Some(color) = border {
+        let stroke = Stroke::new(size::STROKE, color);
+        ui.painter()
+            .rect_stroke(rect, radius, stroke, StrokeKind::Inside);
+    }
 
     let text = pos2(
         rect.min.x + size::BUTTON_PAD,
@@ -391,4 +430,18 @@ pub fn secondary_button(
         paint_focus(ui, theme, rect, StrokeKind::Outside);
     }
     response
+}
+
+/// Shows a single-line field at the shared height; the caller keeps the cursor state.
+pub fn text_field(ui: &mut Ui, theme: &Theme, edit: TextEdit<'_>) -> TextEditOutput {
+    let [x, y] = size::FIELD_MARGIN;
+    let output = edit
+        .margin(Margin::symmetric(x, y))
+        .align(Align2::LEFT_CENTER)
+        .min_size(vec2(0.0, size::CONTROL_H))
+        .show(ui);
+    if output.response.has_focus() {
+        paint_focus(ui, theme, output.response.rect, StrokeKind::Inside);
+    }
+    output
 }

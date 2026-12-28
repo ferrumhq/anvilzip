@@ -15,7 +15,7 @@ use crate::icons::Icon;
 use crate::jobs::ExtractJobSpec;
 use crate::settings::GuiSettings;
 use crate::theme::{Theme, size};
-use crate::ui::controls::{path_row, secondary_button, segmented};
+use crate::ui::controls::{path_row, primary_button, secondary_button, segmented, text_field};
 
 pub struct ExtractSecurityOptions {
     pub strict_quotas: bool,
@@ -302,14 +302,10 @@ pub fn show_extract_content(
             ui.add_space(8.0);
         }
         modal_footer_right(ui, |ui| {
-            if ui.button("Cancel").clicked() {
+            if secondary_button(ui, theme, "Cancel", None).clicked() {
                 action = Some(ExtractDialogAction::Cancel);
             }
-            let extract_btn = Button::new(RichText::new("Extract").color(theme.on_accent))
-                .fill(theme.accent)
-                .stroke(Stroke::NONE)
-                .corner_radius(CornerRadius::same(4));
-            if ui.add(extract_btn).clicked() || submitted_enter {
+            if primary_button(ui, theme, "Extract", true).clicked() || submitted_enter {
                 match state.to_job_spec() {
                     Ok(spec) => action = Some(ExtractDialogAction::Start(Box::new(spec))),
                     Err(msg) => state.error = Some(msg),
@@ -329,11 +325,10 @@ fn render_destination_picker(ui: &mut Ui, theme: &Theme, state: &mut ExtractDial
     let input_w = (ui.available_width() - reserve).max(160.0);
 
     ui.horizontal(|ui| {
-        let edit = ui.add(
-            TextEdit::singleline(&mut state.destination)
-                .desired_width(input_w)
-                .hint_text("Choose output folder"),
-        );
+        let field = TextEdit::singleline(&mut state.destination)
+            .desired_width(input_w)
+            .hint_text("Choose output folder");
+        let edit = text_field(ui, theme, field).response;
         if edit.changed() {
             state.error = None;
         }

@@ -10,8 +10,8 @@ use crate::file_ops::unique_archive_output_path;
 use crate::fs_model::display_clean_path;
 use crate::icons::Icon;
 use crate::pack::{MAX_7Z_SOLID_BLOCK_MIB, ZipEncryption, ZipMode};
-use crate::theme::Theme;
-use crate::ui::controls::{dropdown, option_row, segmented, toggle};
+use crate::theme::{Theme, size};
+use crate::ui::controls::{dropdown, option_row, segmented, text_field, toggle};
 
 const SOLID_BLOCK_CHOICES_MIB: &[u64] = &[16, 32, 64, 128, 256];
 
@@ -321,15 +321,13 @@ fn render_password_controls(ui: &mut Ui, theme: &Theme, state: &mut AddDialogSta
 
     if state.password_expanded {
         ui.add_space(6.0);
-        let field_w = (col_w - 34.0).max(110.0);
+        let field_w = (col_w - size::CONTROL_H - ui.spacing().item_spacing.x).max(110.0);
         ui.horizontal(|ui| {
-            let edit = ui.add(
-                TextEdit::singleline(&mut *state.password)
-                    .password(!state.reveal_password)
-                    .desired_width(field_w)
-                    .hint_text("Password"),
-            );
-            if edit.changed() {
+            let field = TextEdit::singleline(&mut *state.password)
+                .password(!state.reveal_password)
+                .desired_width(field_w)
+                .hint_text("Password");
+            if text_field(ui, theme, field).response.changed() {
                 state.error = None;
             }
             let eye = if state.reveal_password {
@@ -340,7 +338,7 @@ fn render_password_controls(ui: &mut Ui, theme: &Theme, state: &mut AddDialogSta
             let toggle = Button::image(eye.image(16.0, theme.text_2))
                 .fill(theme.control)
                 .stroke(Stroke::new(1.0, theme.line))
-                .min_size(Vec2::splat(26.0));
+                .min_size(Vec2::splat(size::CONTROL_H));
             if ui
                 .add(toggle)
                 .on_hover_text(if state.reveal_password {
@@ -354,13 +352,11 @@ fn render_password_controls(ui: &mut Ui, theme: &Theme, state: &mut AddDialogSta
             }
         });
         ui.add_space(4.0);
-        let confirm = ui.add(
-            TextEdit::singleline(&mut *state.confirm_password)
-                .password(!state.reveal_password)
-                .desired_width(field_w)
-                .hint_text("Confirm password"),
-        );
-        if confirm.changed() {
+        let field = TextEdit::singleline(&mut *state.confirm_password)
+            .password(!state.reveal_password)
+            .desired_width(field_w)
+            .hint_text("Confirm password");
+        if text_field(ui, theme, field).response.changed() {
             state.error = None;
         }
         if state.format == ArchiveFormat::Zip {
