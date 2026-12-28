@@ -7,7 +7,7 @@ use anvilzip_formats::pack::{
     PackMethod, PackOptions, SevenZMode, ZipEncryption, ZipMode, pack_inputs_to_file,
     validate_pack_options,
 };
-use anvilzip_types::{AnvilZipError, ArchiveFormat, Result};
+use anvilzip_types::{AnvilZipError, ArchiveFormat, Result, strip_archive_suffix};
 use zeroize::Zeroizing;
 
 use crate::cli::{PackArgs, detect_format, invalid_input};
@@ -20,6 +20,7 @@ pub fn run(args: &PackArgs) -> Result<()> {
             "creating `.{format}` archives is not supported (use .zip, .7z, .tar, .tar.zst, .tar.gz, .tar.xz, or .tar.bz2)"
         )));
     }
+    check_envelope_name(args, format)?;
     let opts = build_pack_options(args, format)?;
     validate_pack_options(&opts)?;
 
@@ -64,6 +65,43 @@ pub fn run(args: &PackArgs) -> Result<()> {
         print_pack_summary(&args.output, outcome.report, outcome.archive_bytes);
     }
     Ok(())
+}
+
+/// Requires `.age` on the name of a password-protected tar archive, and only there.
+fn check_envelope_name(args: &PackArgs, format: ArchiveFormat) -> Result<()> {
+    let sealed_name = args
+        .output
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("age"));
+    let tar_family = matches!(
+        format,
+        ArchiveFormat::Tar
+            | ArchiveFormat::TarZst
+            | ArchiveFormat::TarGz
+            | ArchiveFormat::TarXz
+            | ArchiveFormat::TarBz2
+    );
+    if !tar_family || args.password.is_some() == sealed_name {
+        return Ok(());
+    }
+
+    let name = args
+        .output
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    Err(invalid_input(&if sealed_name {
+        format!(
+            "`{name}` names a password-protected archive: add --password, or name it `{}`",
+            name.get(..name.len().saturating_sub(4)).unwrap_or(name)
+        )
+    } else {
+        format!(
+            "a password-protected .{format} archive must be named `{}.{}.age`",
+            strip_archive_suffix(name),
+            format.extension()
+        )
+    }))
 }
 
 fn build_pack_options(args: &PackArgs, format: ArchiveFormat) -> Result<PackOptions> {

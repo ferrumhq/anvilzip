@@ -73,7 +73,8 @@ pub struct PackArgs {
     /// Solid block size cap in MiB for .7z archives (1-512)
     #[arg(long, value_name = "MIB")]
     pub solid_block_mib: Option<u64>,
-    /// Encrypt output archive (.zip and .7z; AES-256). File names inside .zip stay readable
+    /// Encrypt the output: AES-256 for .zip and .7z, `age` for tar archives (name them
+    /// *.tar.*.age). File names inside .zip stay readable
     #[arg(short = 'p', long)]
     pub password: Option<String>,
     /// Use weak legacy ZIP 2.0 encryption, the only kind Windows Explorer opens (.zip)
@@ -232,7 +233,7 @@ pub struct ExtractOneArgs {
 pub struct ListArgs {
     /// Archive file to inspect
     pub archive: PathBuf,
-    /// Password for encrypted archives (required for encrypted .7z/.rar headers)
+    /// Password for encrypted archives (required for encrypted .7z/.rar headers and .age)
     #[arg(short = 'p', long)]
     pub password: Option<String>,
     /// Emit machine-readable JSON array of entry metadata
