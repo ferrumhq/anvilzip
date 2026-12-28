@@ -8,6 +8,7 @@ pub enum Icon {
     Back,
     Check,
     ChevronDown,
+    ChevronRight,
     ChevronUp,
     Close,
     Delete,
@@ -35,11 +36,12 @@ pub enum Icon {
 
 impl Icon {
     #[cfg(test)]
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 28] = [
         Self::Add,
         Self::Back,
         Self::Check,
         Self::ChevronDown,
+        Self::ChevronRight,
         Self::ChevronUp,
         Self::Close,
         Self::Delete,
@@ -72,6 +74,7 @@ impl Icon {
             Self::Back => "bytes://icons/back.svg",
             Self::Check => "bytes://icons/check.svg",
             Self::ChevronDown => "bytes://icons/chevronDown.svg",
+            Self::ChevronRight => "bytes://icons/chevronRight.svg",
             Self::ChevronUp => "bytes://icons/chevronUp.svg",
             Self::Close => "bytes://icons/close.svg",
             Self::Delete => "bytes://icons/delete.svg",
@@ -105,6 +108,7 @@ impl Icon {
             Self::Back => include_bytes!("../assets/icons/back.svg"),
             Self::Check => include_bytes!("../assets/icons/check.svg"),
             Self::ChevronDown => include_bytes!("../assets/icons/chevronDown.svg"),
+            Self::ChevronRight => include_bytes!("../assets/icons/chevronRight.svg"),
             Self::ChevronUp => include_bytes!("../assets/icons/chevronUp.svg"),
             Self::Close => include_bytes!("../assets/icons/close.svg"),
             Self::Delete => include_bytes!("../assets/icons/delete.svg"),
