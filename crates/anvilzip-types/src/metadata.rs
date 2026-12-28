@@ -140,7 +140,16 @@ impl ArchiveFormat {
 
     #[must_use]
     pub const fn supports_creation(self) -> bool {
-        matches!(self, Self::Zip | Self::SevenZ | Self::TarZst | Self::Tar)
+        matches!(
+            self,
+            Self::Zip
+                | Self::SevenZ
+                | Self::Tar
+                | Self::TarZst
+                | Self::TarGz
+                | Self::TarXz
+                | Self::TarBz2
+        )
     }
 }
 
@@ -273,9 +282,9 @@ mod tests {
         assert!(ArchiveFormat::SevenZ.supports_creation());
         assert!(ArchiveFormat::TarZst.supports_creation());
         assert!(ArchiveFormat::Tar.supports_creation());
-        assert!(!ArchiveFormat::TarGz.supports_creation());
-        assert!(!ArchiveFormat::TarXz.supports_creation());
-        assert!(!ArchiveFormat::TarBz2.supports_creation());
+        assert!(ArchiveFormat::TarGz.supports_creation());
+        assert!(ArchiveFormat::TarXz.supports_creation());
+        assert!(ArchiveFormat::TarBz2.supports_creation());
         assert!(!ArchiveFormat::Gz.supports_creation());
         assert!(!ArchiveFormat::Bz2.supports_creation());
         assert!(!ArchiveFormat::Xz.supports_creation());

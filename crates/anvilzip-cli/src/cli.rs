@@ -61,7 +61,7 @@ pub struct PackArgs {
     /// Number of compression worker threads
     #[arg(long)]
     pub threads: Option<usize>,
-    /// Compression level (0-9 for .zip Deflate and .7z; 1-22 for .tar.zst and --zip-zstd)
+    /// Compression level (0-9 for .zip Deflate, .7z, .tar.gz and .tar.xz; 1-9 for .tar.bz2; 1-22 for .tar.zst and --zip-zstd)
     #[arg(long)]
     pub level: Option<i32>,
     /// Store files without compression (.zip and .7z only)

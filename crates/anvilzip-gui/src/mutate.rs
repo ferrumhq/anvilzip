@@ -97,7 +97,11 @@ pub fn check_archive_mutable(
     format: ArchiveFormat,
     is_encrypted: bool,
 ) -> std::result::Result<(), &'static str> {
-    if !format.supports_creation() {
+    // Compressed tarballs can be created, but live editing of them is not offered.
+    if !matches!(
+        format,
+        ArchiveFormat::Zip | ArchiveFormat::SevenZ | ArchiveFormat::TarZst | ArchiveFormat::Tar
+    ) {
         return Err("Editing is only supported for .zip, .7z, .tar.zst, and .tar archives");
     }
     if ArchiveFormat::from_path(archive_path) != Some(format) {

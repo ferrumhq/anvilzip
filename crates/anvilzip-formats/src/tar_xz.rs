@@ -1,20 +1,40 @@
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Write};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 use anvilzip_guard::{ExtractionPolicy, GuardContext};
 use anvilzip_types::{CompressionMethod, EntryMetadata, Result, SafeRelativePath};
-use lzma_rust2::XzReader;
+use lzma_rust2::{XzOptions, XzReader, XzWriter};
 
-use crate::common::ExtractReport;
+use crate::common::{ExtractReport, InputEntry, PackReport};
 use crate::tar_common::{
     SharedCountReader, extract_many_from_tar_stream, extract_tar_stream, list_tar_stream,
 };
+use crate::tar_raw;
 
 const LIST_BUF_CAPACITY: usize = 64 * 1024;
 
 /// Caps per-block XZ/LZMA2 decoder dictionary allocation (256 MiB) against OOM bombs.
 pub const DEFAULT_XZ_MEM_LIMIT_KB: u32 = 256 * 1024;
+
+/// Packs `entries` into a `.tar.xz` stream at preset `level` (`0..=9`) and finishes the stream.
+///
+/// # Errors
+///
+/// Returns validation, encoding, filesystem I/O, or cancellation errors.
+pub fn pack_entries_to_writer<W: Write>(
+    entries: &[InputEntry],
+    writer: W,
+    level: u32,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(u64),
+) -> Result<PackReport> {
+    let mut encoder = XzWriter::new(writer, XzOptions::with_preset(level))?;
+    let report = tar_raw::pack_entries_to_writer(entries, &mut encoder, cancel, on_progress)?;
+    encoder.finish()?.flush()?;
+    Ok(tar_raw::as_compressed_report(report))
+}
 
 /// Lists all entries in a `.tar.xz` / `.txz` stream, validating every path.
 ///
