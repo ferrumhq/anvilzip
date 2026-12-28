@@ -212,6 +212,10 @@ pub enum WorkerRequest {
         #[serde(default)]
         report_progress: bool,
     },
+    DecodeImage {
+        image_path: PathBuf,
+        max_edge: u32,
+    },
     SelfTest {
         forbidden_path: Option<PathBuf>,
         #[serde(default)]
@@ -254,6 +258,14 @@ impl fmt::Debug for WorkerRequest {
                 .field("min_free_bytes", min_free_bytes)
                 .field("report_progress", report_progress)
                 .finish(),
+            Self::DecodeImage {
+                image_path,
+                max_edge,
+            } => f
+                .debug_struct("DecodeImage")
+                .field("image_path", image_path)
+                .field("max_edge", max_edge)
+                .finish(),
             Self::SelfTest {
                 forbidden_path,
                 allowed_write_dir,
@@ -277,6 +289,14 @@ pub enum WorkerResponse {
     Progress(ExtractSummary),
     Extracted(ExtractSummary),
     SelfTest(SandboxSelfTestReport),
+    /// Followed on the same stream by exactly `byte_len` raw RGBA8 bytes outside any frame.
+    Image {
+        width: u32,
+        height: u32,
+        source_width: u32,
+        source_height: u32,
+        byte_len: u64,
+    },
     Error {
         kind: WorkerErrorKind,
         message: String,
