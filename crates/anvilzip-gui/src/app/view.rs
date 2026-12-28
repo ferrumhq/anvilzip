@@ -96,14 +96,14 @@ impl AnvilZipApp {
             "zip", "zipx", "7z", "cb7", "tar", "zst", "tzst", "gz", "tgz", "taz", "xz", "txz",
             "bz2", "tbz2", "tbz", "tz2", "rar", "cbr", "r00", "exe", "dll", "jar", "war", "ear",
             "apk", "aab", "ipa", "whl", "nupkg", "vsix", "xpi", "crx", "docx", "xlsx", "pptx",
-            "odt", "ods", "odp", "epub", "cbz", "love", "pk3", "pk4",
+            "odt", "ods", "odp", "epub", "cbz", "love", "pk3", "pk4", "cab", "iso",
         ];
         #[cfg(not(feature = "rar"))]
         let exts: &[&str] = &[
             "zip", "zipx", "7z", "cb7", "tar", "zst", "tzst", "gz", "tgz", "taz", "xz", "txz",
             "bz2", "tbz2", "tbz", "tz2", "exe", "dll", "jar", "war", "ear", "apk", "aab", "ipa",
             "whl", "nupkg", "vsix", "xpi", "crx", "docx", "xlsx", "pptx", "odt", "ods", "odp",
-            "epub", "cbz", "love", "pk3", "pk4",
+            "epub", "cbz", "love", "pk3", "pk4", "cab", "iso",
         ];
         dialog = dialog
             .add_filter("Archives & Executables", exts)

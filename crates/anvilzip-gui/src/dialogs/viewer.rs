@@ -1,3 +1,5 @@
+use std::path::{Path, PathBuf};
+
 use anvilzip_guard::is_dangerous_extension;
 use anvilzip_types::SafeRelativePath;
 use egui::{
@@ -14,7 +16,7 @@ use crate::fs_model::format_size;
 use crate::icons::Icon;
 use crate::system_icons::{IconKey, SystemIconCache};
 use crate::theme::Theme;
-use crate::viewer::{PreviewData, PreviewPayload, ViewJobSpec};
+use crate::viewer::{PreviewData, PreviewPayload, ViewJobSpec, ViewSource};
 
 enum ViewerUiState {
     Text(TextUiState),
@@ -61,7 +63,26 @@ impl ViewerState {
 
 pub enum ViewerAction {
     OpenExternal(Box<ViewJobSpec>),
+    /// Browse a local executable's embedded archive or sections.
+    OpenAsArchive(PathBuf),
     Close,
+}
+
+/// The local executable shown in the card, if this preview is one. Files inside an archive
+/// are excluded: opening them would mean writing them to disk first.
+fn local_executable(data: &PreviewData) -> Option<&Path> {
+    let ViewSource::Local { path } = &data.spec.source else {
+        return None;
+    };
+    let is_executable = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ["exe", "dll", "sys", "ocx", "cpl", "scr", "drv", "efi"]
+                .iter()
+                .any(|known| ext.eq_ignore_ascii_case(known))
+        });
+    (is_executable && matches!(data.payload, PreviewPayload::Binary(_))).then_some(path)
 }
 
 pub fn show_viewer(
@@ -180,6 +201,15 @@ fn show_viewer_footer(
         };
         if ui.add(open_ext).clicked() {
             *open_requested = true;
+        }
+        if let Some(path) = local_executable(&state.data) {
+            let browse = Button::new(RichText::new("Open as archive").color(theme.text))
+                .fill(theme.control)
+                .stroke(Stroke::new(1.0, theme.line))
+                .corner_radius(CornerRadius::same(4));
+            if ui.add(browse).clicked() {
+                *action = Some(ViewerAction::OpenAsArchive(path.to_path_buf()));
+            }
         }
     });
 }
