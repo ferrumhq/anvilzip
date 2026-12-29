@@ -5,6 +5,7 @@ use egui::text::{CCursor, CCursorRange};
 use egui::{Context, Key, RichText, TextEdit, Ui};
 use zeroize::Zeroizing;
 
+use super::add_comment::show_comment_editor;
 use super::add_fields::{
     OutputState, field_label, inspect_output, render_main_fields, suggest_archive_name,
     swap_archive_extension,
@@ -155,6 +156,9 @@ pub struct AddDialogState {
     pub zip_legacy: bool,
     /// Archive comment, used for `.zip` only.
     pub comment: String,
+    /// Text in the open comment editor; `None` while it is closed.
+    pub(super) comment_draft: Option<String>,
+    pub(super) comment_needs_focus: bool,
     pub reveal_password: bool,
     pub threads: usize,
     pub include_root: bool,
@@ -191,6 +195,8 @@ impl AddDialogState {
             confirm_password: Zeroizing::new(String::new()),
             zip_legacy: false,
             comment: String::new(),
+            comment_draft: None,
+            comment_needs_focus: false,
             reveal_password: false,
             threads,
             include_root: true,
@@ -395,6 +401,7 @@ pub fn show_add_content(
             }
         }
     });
+    show_comment_editor(ui.ctx(), theme, state);
     action
 }
 

@@ -1,19 +1,18 @@
 //! Everything in `Add` below the `More options` line.
 
 use anvilzip_types::ArchiveFormat;
-use egui::{RichText, ScrollArea, TextEdit, Ui};
+use egui::{RichText, Ui};
 
 use super::add::{AddDialogState, CompressionPreset};
 use super::add_fields::{field_label, field_note};
 use crate::icons::Icon;
 use crate::pack::{MAX_7Z_SOLID_BLOCK_MIB, ZipMode};
 use crate::theme::Theme;
-use crate::ui::controls::{disclosure, dropdown, option_row, toggle};
+use crate::ui::controls::{disclosure, dropdown, option_row, secondary_button, toggle};
 
 const SOLID_BLOCK_CHOICES_MIB: &[u64] = &[16, 32, 64, 128, 256];
 const METHOD_WIDTH: f32 = 300.0;
 const SOLID_BLOCK_WIDTH: f32 = 240.0;
-const COMMENT_HEIGHT: f32 = 52.0;
 
 const ZSTD_WARNING: &str =
     "ZIP Zstandard (method 93) is not supported by Windows 11 Explorer (zipfldr.dll).";
@@ -54,7 +53,7 @@ pub(super) fn render_more_options(ui: &mut Ui, theme: &Theme, state: &mut AddDia
     }
     render_toggles(ui, theme, state);
     if state.format == ArchiveFormat::Zip {
-        render_comment(ui, theme, state);
+        render_comment_button(ui, theme, state);
     }
 }
 
@@ -164,22 +163,12 @@ fn render_toggles(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState) {
         .on_disabled_hover_text("Applies when archiving a single folder");
 }
 
-fn render_comment(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState) {
-    field_label(ui, theme, "Comment");
-    ScrollArea::vertical()
-        .id_salt("add_comment")
-        .max_height(COMMENT_HEIGHT)
-        .show(ui, |ui| {
-            let edit = ui.add(
-                TextEdit::multiline(&mut state.comment)
-                    .desired_rows(2)
-                    .desired_width(f32::INFINITY)
-                    .min_size(egui::vec2(0.0, COMMENT_HEIGHT)),
-            );
-            if edit.changed() {
-                state.error = None;
-            }
-        });
+fn render_comment_button(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState) {
+    ui.add_space(4.0);
+    let written = (!state.comment.trim().is_empty()).then_some(Icon::Check);
+    if secondary_button(ui, theme, "Comment...", written).clicked() {
+        state.open_comment_editor();
+    }
 }
 
 const fn zip_codec_label(codec: ZipMode) -> &'static str {

@@ -1,4 +1,5 @@
 pub mod add;
+mod add_comment;
 mod add_fields;
 mod add_options;
 pub mod extract;
