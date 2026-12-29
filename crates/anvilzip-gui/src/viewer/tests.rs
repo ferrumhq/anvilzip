@@ -5,7 +5,6 @@ use super::classify::format_hex_dump_row;
 use super::magic::detect_magic_format;
 use super::text_model::{build_wrapped_rows, find_line_matches, split_line_ranges};
 use super::*;
-use crate::security::MotwSummary;
 
 fn make_pe_header(opt_magic: u16, is_dll: bool) -> Vec<u8> {
     let mut buf = vec![0u8; 160];
@@ -247,8 +246,7 @@ fn shreds_secure_temp_file_immediately_after_reading_preview_into_memory() {
         expected_bytes: Some(pe_bytes.len() as u64),
         mode: ViewMode::AlwaysPreview,
     };
-    let preview =
-        load_preview_from_secure_file(secure_file, spec, MotwSummary::Absent, None).expect("load");
+    let preview = load_preview_from_secure_file(secure_file, spec, None).expect("load");
     assert!(
         !temp_path.exists(),
         "temporary preview file must be shredded and removed immediately"

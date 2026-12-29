@@ -11,7 +11,6 @@ use tracing::warn;
 use zeroize::Zeroizing;
 
 use crate::jobs::JobProgress;
-use crate::security::{MotwSummary, inspect_motw};
 
 pub mod classify;
 mod external;
@@ -123,7 +122,6 @@ pub enum PreviewPayload {
 pub struct PreviewData {
     pub spec: Box<ViewJobSpec>,
     pub total_bytes: u64,
-    pub motw: MotwSummary,
     pub payload: PreviewPayload,
 }
 
@@ -161,8 +159,7 @@ where
                     from_archive: false,
                 });
             }
-            let motw = inspect_motw(&path);
-            let data = load_preview_from_path(&path, spec, motw, Some(cancel))?;
+            let data = load_preview_from_path(&path, spec, Some(cancel))?;
             Ok(ViewOutcome::Preview(Box::new(data)))
         }
         ViewSource::Archive {
@@ -208,18 +205,13 @@ where
                 return launch_external_and_watch(secure_file, &spec.display_name);
             }
 
-            let motw = match inspect_motw(secure_file.path()) {
-                MotwSummary::Present { zone_label } => MotwSummary::Present { zone_label },
-                _ => inspect_motw(&archive_path),
-            };
-
             if spec.mode == ViewMode::OpenDefault
                 && !should_inline_on_open_default(secure_file.path(), &spec)?
             {
                 return launch_external_and_watch(secure_file, &spec.display_name);
             }
 
-            let data = load_preview_from_secure_file(secure_file, spec, motw, Some(cancel))?;
+            let data = load_preview_from_secure_file(secure_file, spec, Some(cancel))?;
             Ok(ViewOutcome::Preview(Box::new(data)))
         }
     }
@@ -235,10 +227,9 @@ where
 pub fn load_preview_from_secure_file(
     secure_file: SecureTempFile,
     spec: ViewJobSpec,
-    motw: MotwSummary,
     cancel: Option<&CancelHandle>,
 ) -> Result<PreviewData> {
-    let preview_res = load_preview_from_path(secure_file.path(), spec, motw, cancel);
+    let preview_res = load_preview_from_path(secure_file.path(), spec, cancel);
     match preview_res {
         Ok(data) => {
             secure_file.shred_and_remove()?;
@@ -266,7 +257,6 @@ fn should_inline_on_open_default(path: &Path, spec: &ViewJobSpec) -> Result<bool
 pub(crate) fn load_preview_from_path(
     path: &Path,
     spec: ViewJobSpec,
-    motw: MotwSummary,
     cancel: Option<&CancelHandle>,
 ) -> Result<PreviewData> {
     let total_bytes = fs::metadata(path)?.len();
@@ -304,7 +294,6 @@ pub(crate) fn load_preview_from_path(
     Ok(PreviewData {
         spec: Box::new(spec),
         total_bytes,
-        motw,
         payload,
     })
 }

@@ -54,10 +54,6 @@ fn protection_toggles(ui: &mut Ui, theme: &Theme, settings: &mut GuiSettings) ->
     let mut changed = false;
     for (on, label) in [
         (
-            &mut settings.propagate_motw,
-            "Propagate Mark-of-the-Web (Zone.Identifier)",
-        ),
-        (
             &mut settings.strict_extract_quotas,
             "Use strict zip-bomb quotas (128 MiB/file, 512 MiB total, 50x ratio)",
         ),

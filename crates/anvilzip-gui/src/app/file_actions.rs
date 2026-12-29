@@ -24,7 +24,6 @@ impl AnvilZipApp {
             ExtractionPolicy::default()
         };
         policy.conflict_policy = self.settings.default_conflict_policy.to_guard_policy();
-        policy.propagate_motw = self.settings.propagate_motw;
         policy
     }
 

@@ -1,14 +1,13 @@
 use std::path::PathBuf;
 
 use anvilzip_types::{ArchiveFormat, CompressionMethod};
-use egui::{Context, CornerRadius, Frame, Margin, RichText, Stroke, Ui};
+use egui::Context;
 
 use super::info_props::render_properties_section;
 use super::layout::{FooterNote, dialog_title, show_modal};
 use crate::folder_size::{FolderSizeEngine, FolderSizeHandle, FolderSizePoll, FolderSizeStats};
 use crate::fs_model::{ArchiveStats, RowKind};
 use crate::icons::Icon;
-use crate::security::MotwSummary;
 use crate::system_icons::{IconKey, SystemIconCache};
 use crate::theme::Theme;
 use crate::ui::controls::secondary_button;
@@ -21,7 +20,6 @@ pub enum InfoTarget {
         stats: ArchiveStats,
         /// Already sanitized for display.
         comment: Option<String>,
-        motw: MotwSummary,
     },
     ArchiveEntry {
         archive_path: PathBuf,
@@ -33,20 +31,17 @@ pub enum InfoTarget {
         method: Option<CompressionMethod>,
         encrypted: bool,
         modified_unix_secs: Option<i64>,
-        archive_motw: MotwSummary,
     },
     LocalItem {
         path: PathBuf,
         kind: RowKind,
         size: u64,
         modified_unix_secs: Option<i64>,
-        motw: MotwSummary,
     },
     SelectionSummary {
         count: usize,
         total_bytes: u64,
         in_archive: bool,
-        motw: Option<MotwSummary>,
     },
     ComputerRoot {
         volume_count: usize,
@@ -145,10 +140,6 @@ pub fn show_info_dialog(
 
         layout.body(ui, |ui| {
             render_properties_section(ui, theme, &state.target, &state.folder_size);
-            if let Some(zone_label) = present_motw_zone(&state.target) {
-                ui.add_space(10.0);
-                render_motw_banner(ui, theme, zone_label);
-            }
         });
 
         layout.buttons(ui, theme, FooterNote::None, |ui| {
@@ -156,39 +147,4 @@ pub fn show_info_dialog(
         });
     });
     close || dismissed
-}
-
-fn present_motw_zone(target: &InfoTarget) -> Option<&str> {
-    let motw = match target {
-        InfoTarget::OpenArchive { motw, .. } | InfoTarget::LocalItem { motw, .. } => Some(motw),
-        InfoTarget::ArchiveEntry { archive_motw, .. } => Some(archive_motw),
-        InfoTarget::SelectionSummary { motw, .. } => motw.as_ref(),
-        InfoTarget::ComputerRoot { .. } => None,
-    };
-    match motw {
-        Some(MotwSummary::Present { zone_label }) => Some(zone_label.as_str()),
-        Some(MotwSummary::Absent | MotwSummary::Unsupported) | None => None,
-    }
-}
-
-fn render_motw_banner(ui: &mut Ui, theme: &Theme, zone_label: &str) {
-    let message = if zone_label.starts_with("Internet") {
-        "Downloaded from Internet — Mark-of-the-Web preserved on extract".to_owned()
-    } else {
-        format!("{zone_label} — Mark-of-the-Web preserved on extract")
-    };
-    Frame::NONE
-        .fill(theme.panel)
-        .stroke(Stroke::new(1.0, theme.danger))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::symmetric(10, 8))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.add(Icon::Warning.image(15.0, theme.danger));
-                ui.add(
-                    egui::Label::new(RichText::new(message).size(12.5).color(theme.danger)).wrap(),
-                );
-            });
-        });
 }
