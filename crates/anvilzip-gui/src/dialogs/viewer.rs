@@ -5,6 +5,7 @@ use anvilzip_types::SafeRelativePath;
 use egui::{Context, CornerRadius, Frame, Margin, RichText, Stroke};
 
 use super::layout::{FooterNote, dialog_title, modal_footer_right, show_modal};
+use super::viewer_audio::{AudioUiState, show_audio_panel};
 use super::viewer_panels::{
     BinaryUiState, ImageUiState, show_binary_panel, show_external_card_panel, show_image_panel,
 };
@@ -21,6 +22,7 @@ enum ViewerUiState {
     Binary(BinaryUiState),
     Image(ImageUiState),
     ExternalCard,
+    Audio(AudioUiState),
 }
 
 pub struct ViewerState {
@@ -37,6 +39,7 @@ impl ViewerState {
             PreviewPayload::Binary(b) => ViewerUiState::Binary(BinaryUiState::new(b)),
             PreviewPayload::Image(i) => ViewerUiState::Image(ImageUiState::new(i)),
             PreviewPayload::ExternalCard(_) => ViewerUiState::ExternalCard,
+            PreviewPayload::Audio(a) => ViewerUiState::Audio(AudioUiState::new(a)),
         };
         Self {
             data,
@@ -83,6 +86,14 @@ fn local_executable(data: &PreviewData) -> Option<&Path> {
     (is_executable && matches!(data.payload, PreviewPayload::Binary(_))).then_some(path)
 }
 
+/// A narrow card whose main action is the external application.
+const fn is_card(payload: &PreviewPayload) -> bool {
+    matches!(
+        payload,
+        PreviewPayload::ExternalCard(_) | PreviewPayload::Audio(_)
+    )
+}
+
 pub fn show_viewer(
     ctx: &Context,
     theme: &Theme,
@@ -91,7 +102,7 @@ pub fn show_viewer(
 ) -> Option<ViewerAction> {
     let mut action = None;
     let mut open_requested = false;
-    let modal_width = if matches!(state.data.payload, PreviewPayload::ExternalCard(_)) {
+    let modal_width = if is_card(&state.data.payload) {
         (ctx.content_rect().width() - 96.0).clamp(440.0, 520.0)
     } else {
         (ctx.content_rect().width() - 96.0).clamp(640.0, 920.0)
@@ -127,6 +138,9 @@ pub fn show_viewer(
                         icons,
                         &icon_key,
                     );
+                }
+                (PreviewPayload::Audio(card), ViewerUiState::Audio(audio_ui)) => {
+                    show_audio_panel(ui, theme, card, &state.data.spec.display_name, audio_ui);
                 }
                 _ => {}
             });
@@ -179,7 +193,7 @@ fn show_viewer_footer(
         *action = Some(ViewerAction::Close);
     }
     let label = "Open in external app";
-    let open = if matches!(state.data.payload, PreviewPayload::ExternalCard(_)) {
+    let open = if is_card(&state.data.payload) {
         primary_button(ui, theme, label, true)
     } else {
         secondary_button(ui, theme, label, None)

@@ -16,6 +16,7 @@ mod settings_nav;
 mod settings_security;
 mod settings_tabs;
 pub mod viewer;
+mod viewer_audio;
 mod viewer_panels;
 mod viewer_text;
 

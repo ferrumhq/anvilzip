@@ -21,6 +21,7 @@ pub enum Icon {
     Forward,
     Info,
     Lock,
+    MusicNote,
     Search,
     Test,
     Up,
@@ -36,7 +37,7 @@ pub enum Icon {
 
 impl Icon {
     #[cfg(test)]
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 29] = [
         Self::Add,
         Self::Back,
         Self::Check,
@@ -54,6 +55,7 @@ impl Icon {
         Self::Forward,
         Self::Info,
         Self::Lock,
+        Self::MusicNote,
         Self::Search,
         Self::Test,
         Self::Up,
@@ -87,6 +89,7 @@ impl Icon {
             Self::Forward => "bytes://icons/forward.svg",
             Self::Info => "bytes://icons/info.svg",
             Self::Lock => "bytes://icons/lock.svg",
+            Self::MusicNote => "bytes://icons/music_note.svg",
             Self::Search => "bytes://icons/search.svg",
             Self::Test => "bytes://icons/test.svg",
             Self::Up => "bytes://icons/up.svg",
@@ -121,6 +124,7 @@ impl Icon {
             Self::Forward => include_bytes!("../assets/icons/forward.svg"),
             Self::Info => include_bytes!("../assets/icons/info.svg"),
             Self::Lock => include_bytes!("../assets/icons/lock.svg"),
+            Self::MusicNote => include_bytes!("../assets/icons/music_note.svg"),
             Self::Search => include_bytes!("../assets/icons/search.svg"),
             Self::Test => include_bytes!("../assets/icons/test.svg"),
             Self::Up => include_bytes!("../assets/icons/up.svg"),
