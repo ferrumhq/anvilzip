@@ -7,7 +7,7 @@ use anvilzip_sandbox::{
 };
 use egui::{
     Align, Context, CornerRadius, Frame, Grid, Label, Layout, Margin, Response, RichText,
-    ScrollArea, Stroke, TextWrapMode, Ui, vec2,
+    ScrollArea, Stroke, TextWrapMode, Ui,
 };
 use tracing::warn;
 
@@ -16,7 +16,7 @@ use crate::theme::Theme;
 use crate::ui::controls::{primary_button, secondary_button};
 use crate::ui::throttled_spinner;
 
-/// Tallest the tab grows; shorter windows scroll the body above the action bar.
+/// Height of both tabs; a shorter window scrolls the body above the footer.
 pub(super) const TAB_HEIGHT: f32 = 400.0;
 const APPLYING: &str = "Applying changes...";
 
@@ -167,12 +167,7 @@ impl IntegrationTabState {
     }
 }
 
-pub(super) fn render_integration_tab(
-    ui: &mut Ui,
-    ctx: &Context,
-    theme: &Theme,
-    state: &mut IntegrationTabState,
-) {
+pub(super) fn render_integration_tab(ui: &mut Ui, theme: &Theme, state: &mut IntegrationTabState) {
     if !integration_supported() {
         render_linux_notice(ui, theme);
         return;
@@ -180,19 +175,10 @@ pub(super) fn render_integration_tab(
 
     state.ensure_loaded();
     let applying = matches!(state.op, IntegrationOpState::Applying(_));
-    let size = vec2(ui.available_width(), ui.available_height().min(TAB_HEIGHT));
-
-    // Bottom-up first, so the action bar keeps its place and the body gets what is left.
-    ui.allocate_ui_with_layout(size, Layout::bottom_up(Align::Min), |ui| {
-        render_action_bar(ui, ctx, theme, state, applying);
-        ui.add_space(8.0);
-        ui.with_layout(Layout::top_down(Align::Min), |ui| {
-            ScrollArea::vertical()
-                .id_salt("integration_tab_body")
-                .auto_shrink([false, false])
-                .show(ui, |ui| render_integration_body(ui, theme, state, applying));
-        });
-    });
+    ScrollArea::vertical()
+        .id_salt("integration_tab_body")
+        .auto_shrink([false, false])
+        .show(ui, |ui| render_integration_body(ui, theme, state, applying));
 }
 
 fn render_integration_body(
@@ -396,31 +382,50 @@ fn render_shell_column(ui: &mut Ui, theme: &Theme, draft: &mut IntegrationConfig
     });
 }
 
-fn render_action_bar(
+/// The tab's part of the window footer, drawn right to left after `Close`: `Apply` stays beside
+/// it, while `Remove all`, `Revert` and the status line start at the left edge.
+pub(super) fn render_footer_actions(
     ui: &mut Ui,
     ctx: &Context,
     theme: &Theme,
     state: &mut IntegrationTabState,
-    applying: bool,
 ) {
+    let applying = matches!(state.op, IntegrationOpState::Applying(_));
     let dirty = state.draft != state.live;
-    Frame::NONE
-        .fill(theme.panel)
-        .stroke(Stroke::new(1.0, theme.line))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::symmetric(10, 8))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                // Buttons claim their width first; a long status is elided with a tooltip.
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    render_action_buttons(ui, ctx, theme, state, applying, dirty);
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        render_action_status(ui, theme, &state.op, dirty);
-                    });
-                });
-            });
+    let can_apply = !applying && (dirty || state.setup_mode);
+    let apply = primary_button(ui, theme, "Apply", can_apply);
+    if can_apply && apply.clicked() {
+        let config = state.draft.clone();
+        state.start_apply(ctx, config, false);
+    } else if !can_apply {
+        apply.on_hover_text(if applying {
+            APPLYING
+        } else {
+            "No changes to apply."
         });
+    }
+
+    // Buttons claim their width first; a long status is elided with a tooltip.
+    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+        ui.add_enabled_ui(!applying, |ui| {
+            if state.live.is_any_enabled() {
+                let remove = secondary_button(ui, theme, "Remove all", None);
+                if remove.on_disabled_hover_text(APPLYING).clicked() {
+                    state.start_apply(ctx, IntegrationConfig::empty(), true);
+                }
+            }
+            if dirty {
+                let revert = secondary_button(ui, theme, "Revert", None);
+                if revert.on_disabled_hover_text(APPLYING).clicked() {
+                    state.draft = state.live.clone();
+                    if matches!(state.op, IntegrationOpState::Failed(_)) {
+                        state.op = IntegrationOpState::Idle;
+                    }
+                }
+            }
+        });
+        render_action_status(ui, theme, &state.op, dirty);
+    });
 }
 
 fn render_action_status(ui: &mut Ui, theme: &Theme, op: &IntegrationOpState, dirty: bool) {
@@ -439,47 +444,6 @@ fn render_action_status(ui: &mut Ui, theme: &Theme, op: &IntegrationOpState, dir
     }
     let status = RichText::new(text).size(12.0).color(color);
     ui.add(Label::new(status).truncate()).on_hover_text(text);
-}
-
-/// Laid out right to left, so the first button ends up rightmost.
-fn render_action_buttons(
-    ui: &mut Ui,
-    ctx: &Context,
-    theme: &Theme,
-    state: &mut IntegrationTabState,
-    applying: bool,
-    dirty: bool,
-) {
-    let can_apply = !applying && (dirty || state.setup_mode);
-    let apply = primary_button(ui, theme, "Apply", can_apply);
-    if can_apply && apply.clicked() {
-        let config = state.draft.clone();
-        state.start_apply(ctx, config, false);
-    } else if !can_apply {
-        apply.on_hover_text(if applying {
-            APPLYING
-        } else {
-            "No changes to apply."
-        });
-    }
-
-    ui.add_enabled_ui(!applying, |ui| {
-        if state.live.is_any_enabled() {
-            let remove = secondary_button(ui, theme, "Remove all", None);
-            if remove.on_disabled_hover_text(APPLYING).clicked() {
-                state.start_apply(ctx, IntegrationConfig::empty(), true);
-            }
-        }
-        if dirty {
-            let revert = secondary_button(ui, theme, "Revert", None);
-            if revert.on_disabled_hover_text(APPLYING).clicked() {
-                state.draft = state.live.clone();
-                if matches!(state.op, IntegrationOpState::Failed(_)) {
-                    state.op = IntegrationOpState::Idle;
-                }
-            }
-        }
-    });
 }
 
 fn integration_checkbox(
@@ -528,13 +492,15 @@ mod tests {
     use egui::{CentralPanel, Context, Pos2, RawInput, Rect, vec2};
 
     use super::*;
+    use crate::dialogs::layout::modal_footer_right;
     use crate::theme::LIGHT;
 
     #[test]
     fn integration_tab_fits_the_settings_window() {
         const WIDTH: f32 = 520.0;
         let mut state = IntegrationTabState {
-            draft: IntegrationConfig::recommended_defaults(),
+            live: IntegrationConfig::recommended_defaults(),
+            op: IntegrationOpState::Failed("registry access denied ".repeat(20)),
             setup_mode: true,
             ..IntegrationTabState::default()
         };
@@ -551,7 +517,10 @@ mod tests {
                     ui.allocate_ui(vec2(WIDTH, 800.0), |ui| {
                         ui.set_width(WIDTH);
                         render_integration_body(ui, &LIGHT, &mut state, false);
-                        render_action_bar(ui, &ctx, &LIGHT, &mut state, false);
+                        modal_footer_right(ui, |ui| {
+                            secondary_button(ui, &LIGHT, "Close", None);
+                            render_footer_actions(ui, &ctx, &LIGHT, &mut state);
+                        });
                         width = ui.min_rect().width();
                     });
                 });

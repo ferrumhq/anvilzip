@@ -1,11 +1,14 @@
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 
+use anvilzip_sandbox::integration_supported;
 use egui::{Align, Color32, Context, Layout, vec2};
 use tracing::warn;
 
 use super::layout::{FooterNote, dialog_title, show_modal};
-use super::settings_integration::{IntegrationTabState, TAB_HEIGHT, render_integration_tab};
+use super::settings_integration::{
+    IntegrationTabState, TAB_HEIGHT, render_footer_actions, render_integration_tab,
+};
 use super::settings_tabs::render_general_tab;
 use crate::security::{SecurityVerifyReport, run_security_self_test};
 use crate::settings::GuiSettings;
@@ -134,7 +137,7 @@ pub fn show_settings_dialog(
                             render_general_tab(ui, ctx, theme, settings, system_accent, state);
                     }
                     SettingsTab::Integration => {
-                        render_integration_tab(ui, ctx, theme, &mut state.integration);
+                        render_integration_tab(ui, theme, &mut state.integration);
                     }
                 }
             });
@@ -144,6 +147,9 @@ pub fn show_settings_dialog(
             if secondary_button(ui, theme, "Close", None).clicked() {
                 state.open = false;
                 state.integration.on_dialog_closed();
+            }
+            if state.tab == SettingsTab::Integration && integration_supported() {
+                render_footer_actions(ui, ctx, theme, &mut state.integration);
             }
         });
     });
