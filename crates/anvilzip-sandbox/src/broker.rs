@@ -17,10 +17,12 @@ use crate::ipc::{
 };
 use crate::platform::{query_volume_space, spawn_sandboxed_worker};
 
+mod audio;
 mod image;
 pub(crate) mod staging;
 mod staging_names;
 mod stream;
+pub use self::audio::AudioPreview;
 pub use self::image::ImagePreviewPixels;
 use self::staging::StagingDir;
 use crate::broker::stream::{

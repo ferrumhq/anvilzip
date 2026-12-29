@@ -15,7 +15,7 @@ mod window_frame;
 pub mod worker;
 mod worker_age;
 
-pub use broker::{ArchiveListing, Broker, ImagePreviewPixels, SandboxConfig};
+pub use broker::{ArchiveListing, AudioPreview, Broker, ImagePreviewPixels, SandboxConfig};
 pub use cancel::CancelHandle;
 pub use drag_out::{
     DragOutEffects, DragOutOutcome, DragRequest, DragZone, DragZoneAction, run_with_drag_progress,
