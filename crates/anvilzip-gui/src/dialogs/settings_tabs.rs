@@ -1,12 +1,11 @@
 //! The `General` tab: two columns of groups over the full-width `Security` group.
 
 use egui::{
-    Align, Color32, Context, DragValue, Label, Layout, RichText, Sense, Slider, Stroke, TextStyle,
+    Align, Color32, DragValue, Label, Layout, RichText, Sense, Slider, Stroke, TextStyle,
     TextWrapMode, Ui, Vec2, vec2,
 };
 
 use super::add_fields::field_note;
-use super::settings::SettingsDialogState;
 use super::settings_group::{group, row, two_columns};
 use super::settings_security::render_security_group;
 use crate::fs_model::display_clean_path;
@@ -28,11 +27,9 @@ const SLIDER_W: f32 = 76.0;
 
 pub(super) fn render_general_tab(
     ui: &mut Ui,
-    ctx: &Context,
     theme: &Theme,
     settings: &mut GuiSettings,
     system_accent: Option<Color32>,
-    state: &mut SettingsDialogState,
 ) -> bool {
     let mut changed = two_columns(ui, |left, right| {
         let mut changed = appearance_group(left, theme, settings, system_accent);
@@ -41,7 +38,7 @@ pub(super) fn render_general_tab(
         changed |= extraction_group(right, theme, settings);
         changed
     });
-    changed |= render_security_group(ui, ctx, theme, settings, state);
+    changed |= render_security_group(ui, theme, settings);
     changed
 }
 
