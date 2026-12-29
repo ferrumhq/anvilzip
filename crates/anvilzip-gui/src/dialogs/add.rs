@@ -10,8 +10,7 @@ use super::add_fields::{
     OutputState, field_label, inspect_output, render_main_fields, suggest_archive_name,
     swap_archive_extension,
 };
-use super::add_options::render_more_options;
-use super::layout::{DialogLayout, FooterNote, dialog_title, show_modal};
+use super::layout::{DialogLayout, FooterNote, dialog_title, modal_width, show_modal};
 use crate::fs_model::display_clean_path;
 use crate::icons::Icon;
 use crate::pack::{
@@ -21,7 +20,7 @@ use crate::settings::{DefaultCompressionLevel, GuiSettings};
 use crate::theme::Theme;
 use crate::ui::controls::{primary_button, secondary_button, text_field};
 
-const WINDOW_WIDTH: f32 = 520.0;
+const WINDOW_WIDTH: f32 = 760.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompressionPreset {
@@ -165,7 +164,6 @@ pub struct AddDialogState {
     pub test_after_creation: bool,
     pub delete_sources_after_creation: bool,
     pub needs_initial_focus: bool,
-    pub more_open: bool,
     /// Output path whose replacement the system save dialog has already confirmed.
     pub replace_confirmed: Option<PathBuf>,
     pub error: Option<String>,
@@ -203,7 +201,6 @@ impl AddDialogState {
             test_after_creation: settings.default_test_after_pack,
             delete_sources_after_creation: false,
             needs_initial_focus: true,
-            more_open: false,
             replace_confirmed: None,
             error: None,
         }
@@ -354,7 +351,8 @@ pub fn show_add_dialog(
     state: &mut AddDialogState,
 ) -> Option<AddDialogAction> {
     let mut action = None;
-    let close = show_modal(ctx, theme, "add_dialog", WINDOW_WIDTH, |ui, layout| {
+    let width = modal_width(ctx, WINDOW_WIDTH);
+    let close = show_modal(ctx, theme, "add_dialog", width, |ui, layout| {
         action = show_add_content(ui, theme, state, layout);
     });
 
@@ -376,7 +374,6 @@ pub fn show_add_content(
     let submitted_enter = layout.body(ui, |ui| {
         let submitted = render_archive_name_row(ui, theme, state);
         render_main_fields(ui, theme, state);
-        render_more_options(ui, theme, state);
         submitted
     });
 
@@ -574,6 +571,7 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dialogs::layout::DIALOG_MARGIN;
 
     fn new_state() -> AddDialogState {
         AddDialogState::new(
@@ -589,7 +587,6 @@ mod tests {
         assert_eq!(state.base_dir, PathBuf::from("/tmp/work"));
         assert_eq!(state.archive_name, "sample.zip");
         assert!(state.needs_initial_focus);
-        assert!(!state.more_open);
         assert_eq!(state.format, ArchiveFormat::Zip);
         assert_eq!(state.preset, CompressionPreset::Normal);
         assert_eq!(state.zip_codec, ZipMode::Deflate);
@@ -757,47 +754,68 @@ mod tests {
         assert_eq!(name(&state), "typed.tar");
     }
 
-    #[test]
-    fn content_fits_the_window_width_in_every_format() {
+    /// Lays `Add` out at `window` wide and returns the content width and natural height.
+    fn measure(state: &mut AddDialogState, window: f32) -> (f32, f32) {
         use crate::theme::LIGHT;
         use egui::{CentralPanel, Pos2, RawInput, Rect, vec2};
 
-        for format in [
-            ArchiveFormat::Zip,
-            ArchiveFormat::SevenZ,
-            ArchiveFormat::TarZst,
-            ArchiveFormat::Tar,
-            ArchiveFormat::TarGz,
-            ArchiveFormat::TarXz,
-            ArchiveFormat::TarBz2,
-        ] {
-            let mut state = new_state();
-            state.set_format(format);
-            state.password = Zeroizing::new("secret".to_owned());
-            state.zip_legacy = format == ArchiveFormat::Zip;
-            state.more_open = true;
-            state.inputs = vec![PathBuf::from("a".repeat(200))];
-            let ctx = Context::default();
-            LIGHT.apply_to_ctx(&ctx, false);
-            let mut width = 0.0;
-            for _ in 0..3 {
-                let input = RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 900.0))),
-                    ..RawInput::default()
-                };
-                let mut output = ctx.run_ui(input, |ui| {
-                    CentralPanel::default().show(ui, |ui| {
-                        ui.allocate_ui(vec2(WINDOW_WIDTH, 800.0), |ui| {
-                            ui.set_width(WINDOW_WIDTH);
-                            let mut layout = DialogLayout::begin(ui, 800.0);
-                            show_add_content(ui, &LIGHT, &mut state, &mut layout);
-                            width = ui.min_rect().width();
-                        });
+        let ctx = Context::default();
+        LIGHT.apply_to_ctx(&ctx, false);
+        let mut measured = (0.0, 0.0);
+        for _ in 0..3 {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 900.0))),
+                ..RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                CentralPanel::default().show(ui, |ui| {
+                    ui.allocate_ui(vec2(window, 800.0), |ui| {
+                        ui.set_width(window);
+                        let mut layout = DialogLayout::begin(ui, 800.0);
+                        show_add_content(ui, &LIGHT, state, &mut layout);
+                        measured = (ui.min_rect().width(), layout.natural_height());
                     });
                 });
-                output.textures_delta.clear();
+            });
+            output.textures_delta.clear();
+        }
+        measured
+    }
+
+    #[test]
+    fn content_fits_the_window_width_in_every_format() {
+        // `fit_standalone_window` allows this much on 1366x768 at 125 %.
+        const MAX_WINDOW_HEIGHT: f32 = 518.0;
+        let cases = [
+            (ArchiveFormat::Zip, ZipMode::Deflate, false),
+            (ArchiveFormat::Zip, ZipMode::Deflate, true),
+            (ArchiveFormat::Zip, ZipMode::Zstd, false),
+            (ArchiveFormat::SevenZ, ZipMode::Deflate, false),
+            (ArchiveFormat::TarZst, ZipMode::Deflate, false),
+            (ArchiveFormat::Tar, ZipMode::Deflate, false),
+            (ArchiveFormat::TarGz, ZipMode::Deflate, false),
+            (ArchiveFormat::TarXz, ZipMode::Deflate, false),
+            (ArchiveFormat::TarBz2, ZipMode::Deflate, false),
+        ];
+        // The second width is what is left over a 720 wide main window.
+        for window in [WINDOW_WIDTH, 672.0] {
+            for (format, codec, legacy) in cases {
+                let mut state = new_state();
+                state.set_format(format);
+                state.set_zip_codec(codec);
+                state.password = Zeroizing::new("secret".to_owned());
+                state.confirm_password = Zeroizing::new("secret".to_owned());
+                state.zip_legacy = legacy;
+                state.comment = "line\n".repeat(20);
+                state.error = Some("Passwords do not match.".to_owned());
+                state.inputs = vec![PathBuf::from("a".repeat(200))];
+
+                let (width, natural) = measure(&mut state, window);
+                let case = format!("{format} {codec:?} legacy={legacy} at {window}");
+                assert!(width <= window + 0.5, "{case}: width {width}");
+                let height = natural + 2.0 * f32::from(DIALOG_MARGIN);
+                assert!(height <= MAX_WINDOW_HEIGHT, "{case}: height {height}");
             }
-            assert!(width <= WINDOW_WIDTH + 0.5, "{format}: {width}");
         }
     }
 }
