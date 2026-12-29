@@ -18,10 +18,12 @@ use anvilzip_types::{
     AnvilZipError, ArchiveFormat, EntryMetadata, MAX_COMMENT_BYTES, Result, SafeRelativePath,
 };
 
+use crate::audio_preview::{self, DecodedAudio};
 use crate::image_preview::{self, DecodedPreview};
 use crate::ipc::{
-    ExtractSummary, ExtractionPolicyDto, SandboxSelfTestReport, SandboxStatus, WorkerEnvelope,
-    WorkerRequest, WorkerResponse, read_frame, write_entries_chunks_with_comment, write_frame,
+    CoverHeader, ExtractSummary, ExtractionPolicyDto, SandboxSelfTestReport, SandboxStatus,
+    WorkerEnvelope, WorkerRequest, WorkerResponse, read_frame, write_entries_chunks_with_comment,
+    write_frame,
 };
 use crate::platform::{apply_worker_sandbox, query_volume_space};
 use crate::worker_age;
@@ -126,6 +128,18 @@ fn dispatch_request(
                 Err(err) => write_frame(&mut writer, &WorkerResponse::from_error(&err)),
             }
         }
+        WorkerRequest::ReadAudio {
+            audio_path,
+            max_edge,
+        } => {
+            let res = open_archive_file(&audio_path, inherited_handles)
+                .and_then(|file| audio_preview::read_audio(file, max_edge));
+            let mut writer = io::stdout().lock();
+            match res {
+                Ok(audio) => write_audio(&mut writer, audio),
+                Err(err) => write_frame(&mut writer, &WorkerResponse::from_error(&err)),
+            }
+        }
         WorkerRequest::SelfTest {
             forbidden_path,
             allowed_write_dir,
@@ -153,6 +167,29 @@ fn write_image<W: Write>(writer: &mut W, preview: &DecodedPreview) -> Result<()>
         },
     )?;
     writer.write_all(&preview.rgba)?;
+    writer.flush()?;
+    Ok(())
+}
+
+fn write_audio<W: Write>(writer: &mut W, audio: DecodedAudio) -> Result<()> {
+    let cover = audio.cover.as_ref().map(|preview| CoverHeader {
+        width: preview.width,
+        height: preview.height,
+        source_width: preview.source_width,
+        source_height: preview.source_height,
+        byte_len: preview.rgba.len() as u64,
+    });
+    write_frame(
+        writer,
+        &WorkerResponse::Audio {
+            title: audio.title,
+            artist: audio.artist,
+            cover,
+        },
+    )?;
+    if let Some(preview) = &audio.cover {
+        writer.write_all(&preview.rgba)?;
+    }
     writer.flush()?;
     Ok(())
 }

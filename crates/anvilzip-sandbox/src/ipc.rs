@@ -216,6 +216,10 @@ pub enum WorkerRequest {
         image_path: PathBuf,
         max_edge: u32,
     },
+    ReadAudio {
+        audio_path: PathBuf,
+        max_edge: u32,
+    },
     SelfTest {
         forbidden_path: Option<PathBuf>,
         #[serde(default)]
@@ -266,6 +270,14 @@ impl fmt::Debug for WorkerRequest {
                 .field("image_path", image_path)
                 .field("max_edge", max_edge)
                 .finish(),
+            Self::ReadAudio {
+                audio_path,
+                max_edge,
+            } => f
+                .debug_struct("ReadAudio")
+                .field("audio_path", audio_path)
+                .field("max_edge", max_edge)
+                .finish(),
             Self::SelfTest {
                 forbidden_path,
                 allowed_write_dir,
@@ -300,10 +312,25 @@ pub enum WorkerResponse {
         source_height: u32,
         byte_len: u64,
     },
+    /// Followed by exactly `cover.byte_len` raw RGBA8 bytes when `cover` is present.
+    Audio {
+        title: Option<String>,
+        artist: Option<String>,
+        cover: Option<CoverHeader>,
+    },
     Error {
         kind: WorkerErrorKind,
         message: String,
     },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct CoverHeader {
+    pub width: u32,
+    pub height: u32,
+    pub source_width: u32,
+    pub source_height: u32,
+    pub byte_len: u64,
 }
 
 impl WorkerResponse {

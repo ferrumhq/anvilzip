@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufRead, BufReader, Seek};
 
 use anvilzip_types::{AnvilZipError, Result};
 use image::metadata::Orientation;
@@ -24,20 +24,28 @@ pub(crate) struct DecodedPreview {
     pub rgba: Vec<u8>,
 }
 
-/// Decodes the first frame of a raster image and bounds it to `max_edge` pixels per side.
+/// Decodes an image file, refusing inputs over the preview size limit.
 ///
 /// # Errors
 ///
-/// Returns `UnsupportedFormat` for anything but PNG, JPEG, GIF, WebP, BMP and ICO,
-/// `CorruptArchive` for damaged or over-limit images, and I/O errors.
+/// Returns `UnsupportedFormat` for an oversized file, otherwise as [`decode_reader`].
 pub(crate) fn decode_preview(file: File, max_edge: u32) -> Result<DecodedPreview> {
     if file.metadata()?.len() > MAX_INPUT_FILE_BYTES {
         return Err(AnvilZipError::UnsupportedFormat(
             "image file is larger than the 64 MiB preview limit".to_owned(),
         ));
     }
+    decode_reader(BufReader::new(file), max_edge)
+}
 
-    let mut reader = ImageReader::new(BufReader::new(file)).with_guessed_format()?;
+/// Decodes the first frame of a raster image and bounds it to `max_edge` pixels per side.
+///
+/// # Errors
+///
+/// Returns `UnsupportedFormat` for anything but PNG, JPEG, GIF, WebP, BMP and ICO,
+/// `CorruptArchive` for damaged or over-limit images, and I/O errors.
+pub(crate) fn decode_reader<R: BufRead + Seek>(reader: R, max_edge: u32) -> Result<DecodedPreview> {
+    let mut reader = ImageReader::new(reader).with_guessed_format()?;
     if !matches!(
         reader.format(),
         Some(
