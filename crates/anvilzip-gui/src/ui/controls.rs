@@ -298,21 +298,20 @@ pub fn toggle(ui: &mut Ui, theme: &Theme, on: &mut bool, label: &str) -> Respons
     let min = pos2(rect.min.x, rect.center().y - track_h / 2.0);
     let track = Rect::from_min_size(min, vec2(track_w, track_h));
     let hovered = response.hovered();
-    let fill = match (checked, hovered) {
-        (true, true) => Some(theme.accent_hover),
-        (true, false) => Some(theme.accent),
-        (false, true) => Some(theme.hover),
-        (false, false) => None,
+    let fill = match (enabled, checked, hovered) {
+        (false, true, _) => Some(theme.text_off),
+        (_, true, true) => Some(theme.accent_hover),
+        (_, true, false) => Some(theme.accent),
+        (_, false, true) => Some(theme.hover),
+        (_, false, false) => None,
     };
     if let Some(fill) = fill {
         painter.rect_filled(track, track_h / 2.0, fill);
     }
-    let border = if !enabled {
-        Some(theme.text_off)
-    } else if checked {
-        None
-    } else {
-        Some(theme.text_2)
+    let border = match (enabled, checked) {
+        (_, true) => None,
+        (false, false) => Some(theme.text_off),
+        (true, false) => Some(theme.text_2),
     };
     if let Some(color) = border {
         let stroke = Stroke::new(size::STROKE, color);
@@ -335,7 +334,9 @@ pub fn toggle(ui: &mut Ui, theme: &Theme, on: &mut bool, label: &str) -> Respons
         vec2(knob_w, size::SWITCH_KNOB),
     );
     let knob_color = match (enabled, checked) {
-        (false, _) => theme.text_off,
+        (false, false) => theme.text_off,
+        // The window surface stands out against the grey track in both themes.
+        (false, true) => theme.flyout,
         (true, true) => theme.on_accent,
         (true, false) => theme.text_2,
     };
@@ -519,18 +520,20 @@ fn button(
         (true, ButtonKind::DangerOutline) => (theme.control, Some(theme.danger)),
     };
     let radius = CornerRadius::same(size::RADIUS_CONTROL);
-    ui.painter().rect_filled(rect, radius, fill);
+    // The disabled colors are explicit, so egui's extra fade is switched off.
+    let mut painter = ui.painter().clone();
+    painter.set_opacity(1.0);
+    painter.rect_filled(rect, radius, fill);
     if let Some(color) = border {
         let stroke = Stroke::new(size::STROKE, color);
-        ui.painter()
-            .rect_stroke(rect, radius, stroke, StrokeKind::Inside);
+        painter.rect_stroke(rect, radius, stroke, StrokeKind::Inside);
     }
 
     let text = pos2(
         rect.min.x + size::BUTTON_PAD,
         rect.center().y - galley.size().y / 2.0,
     );
-    ui.painter().galley(text, galley, ink);
+    painter.galley(text, galley, ink);
     if let Some(icon) = trailing {
         let center = pos2(
             rect.max.x - size::BUTTON_PAD - size::CHEVRON / 2.0,
