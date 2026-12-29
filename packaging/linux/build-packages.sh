@@ -53,6 +53,10 @@ install -m 0644 "${LICENSE_MIT}" "${DEB_ROOT}/usr/share/doc/anvilzip/LICENSE-MIT
 install -m 0644 "${LICENSE_APACHE}" "${DEB_ROOT}/usr/share/doc/anvilzip/LICENSE-APACHE"
 
 INSTALLED_SIZE_KB="$(du -sk "${DEB_ROOT}/usr" | awk '{print $1}')"
+# The newest glibc symbol the binaries use: apt then refuses an older system instead of
+# installing programs that cannot start there.
+GLIBC_MIN="$(objdump -T "${GUI_BIN}" "${CLI_BIN}" | grep -o 'GLIBC_[0-9][0-9.]*' | sort -uV | tail -n 1)"
+GLIBC_MIN="${GLIBC_MIN#GLIBC_}"
 cat > "${DEB_ROOT}/DEBIAN/control" <<EOF
 Package: anvilzip
 Version: ${VERSION}
@@ -61,7 +65,7 @@ Priority: optional
 Architecture: amd64
 Installed-Size: ${INSTALLED_SIZE_KB}
 Maintainer: FerrumHQ <noreply@github.com>
-Depends: libc6, libgcc-s1, libxkbcommon0, libwayland-client0, libxcb1, libxcb-render0, libxcb-shape0, libxcb-xfixes0
+Depends: libc6 (>= ${GLIBC_MIN}), libgcc-s1, libxkbcommon0, libwayland-client0, libxcb1, libxcb-render0, libxcb-shape0, libxcb-xfixes0
 Description: Security-first archive manager written in Rust
  Sandboxed archive manager supporting ZIP, 7Z, seekable TAR.ZST,
  TAR.GZ, TAR.XZ, and read-only RAR archives.
