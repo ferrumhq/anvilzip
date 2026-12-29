@@ -10,7 +10,7 @@ use egui::{
 use crate::icons::Icon;
 use crate::theme::{Theme, size};
 
-fn paint_focus(ui: &Ui, theme: &Theme, rect: Rect, kind: StrokeKind) {
+pub(crate) fn paint_focus(ui: &Ui, theme: &Theme, rect: Rect, kind: StrokeKind) {
     ui.painter().rect_stroke(
         rect,
         CornerRadius::same(size::RADIUS_CONTROL),

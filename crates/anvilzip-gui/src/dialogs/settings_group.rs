@@ -1,23 +1,18 @@
-//! Titled groups, columns and compact rows shared by the Settings tabs.
+//! Titled groups, columns and rows shared by the Settings sections.
 
 use egui::{
-    Align, CornerRadius, Frame, Label, Layout, Margin, Rect, RichText, Stroke, TextStyle, Ui,
-    UiBuilder, pos2, vec2,
+    Align, CornerRadius, Frame, Label, Layout, Margin, Rect, Response, RichText, Stroke, TextStyle,
+    TextWrapMode, Ui, UiBuilder, pos2, vec2,
 };
 
 use crate::theme::{Theme, size};
+use crate::ui::controls::checkbox;
 
 const COLUMN_GAP: f32 = 12.0;
 const TITLE_INSET: f32 = 10.0;
 const TITLE_PAD: f32 = 6.0;
-
-/// Tightens a `ui` and its children; the global style stays as it is.
-fn compact(ui: &mut Ui) {
-    let spacing = ui.spacing_mut();
-    spacing.interact_size.y = size::CONTROL_COMPACT_H;
-    spacing.item_spacing.y = 0.0;
-    spacing.button_padding.y = 1.0;
-}
+/// Space between two groups under one another.
+pub(super) const GROUP_GAP: f32 = 8.0;
 
 /// A frame with its title set into the top line.
 pub(super) fn group<R>(
@@ -33,10 +28,10 @@ pub(super) fn group<R>(
     ui.add_space((galley.size().y / 2.0).ceil());
 
     let margin = Margin {
-        left: 10,
-        right: 10,
-        top: 8,
-        bottom: 4,
+        left: 16,
+        right: 16,
+        top: 12,
+        bottom: 8,
     };
     let framed = Frame::NONE
         .stroke(Stroke::new(size::STROKE, theme.line))
@@ -45,7 +40,8 @@ pub(super) fn group<R>(
         .show(ui, |ui| {
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
                 ui.set_width(ui.available_width());
-                compact(ui);
+                // The row height alone sets the pitch.
+                ui.spacing_mut().item_spacing.y = 0.0;
                 add(ui)
             })
             .inner
@@ -82,12 +78,20 @@ pub(super) fn two_columns<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui, &mut Ui) -> 
     .inner
 }
 
-/// One compact line with its content centered vertically.
+/// One line with its content centered vertically.
 pub(super) fn row<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
-    let desired = vec2(ui.available_width(), size::ROW_COMPACT_H);
+    let desired = vec2(ui.available_width(), size::ROW_H);
     ui.allocate_ui_with_layout(desired, Layout::left_to_right(Align::Center), |ui| {
-        ui.set_min_height(size::ROW_COMPACT_H);
+        ui.set_min_height(size::ROW_H);
         add(ui)
     })
     .inner
+}
+
+/// A checkbox on a line of its own; a long label wraps.
+pub(super) fn check_row(ui: &mut Ui, theme: &Theme, on: &mut bool, label: &str) -> Response {
+    row(ui, |ui| {
+        ui.style_mut().wrap_mode = Some(TextWrapMode::Wrap);
+        checkbox(ui, theme, on, label)
+    })
 }

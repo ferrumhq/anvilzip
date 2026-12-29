@@ -12,6 +12,7 @@ pub mod progress;
 pub mod settings;
 mod settings_group;
 mod settings_integration;
+mod settings_nav;
 mod settings_security;
 mod settings_tabs;
 pub mod viewer;

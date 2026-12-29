@@ -1,13 +1,12 @@
-//! The `General` tab: two columns of groups over the full-width `Security` group.
+//! The `Appearance`, `Files` and `Archives` sections.
 
 use egui::{
-    Align, Color32, DragValue, Label, Layout, RichText, Sense, Slider, Stroke, TextStyle,
-    TextWrapMode, Ui, Vec2, vec2,
+    Align, Color32, DragValue, Label, Layout, RichText, Sense, Slider, Stroke, TextStyle, Ui, Vec2,
+    vec2,
 };
 
 use super::add_fields::field_note;
-use super::settings_group::{group, row, two_columns};
-use super::settings_security::render_security_group;
+use super::settings_group::{GROUP_GAP, check_row, group, row};
 use crate::fs_model::display_clean_path;
 use crate::pack::max_pack_threads;
 use crate::settings::{
@@ -19,33 +18,21 @@ use crate::ui::controls::{checkbox, compact_button, dropdown, option_row};
 
 /// Width of a label column, so the lists under one another line up.
 const LABEL_W: f32 = 170.0;
-const THEME_W: f32 = 84.0;
-const CHOICE_W: f32 = 100.0;
+const CHOICE_W: f32 = 140.0;
 const SWATCH: f32 = 14.0;
-/// Fits the label column and the value box into the narrowest window.
-const SLIDER_W: f32 = 76.0;
+const SLIDER_W: f32 = 120.0;
 
-pub(super) fn render_general_tab(
-    ui: &mut Ui,
-    theme: &Theme,
-    settings: &mut GuiSettings,
-    system_accent: Option<Color32>,
-) -> bool {
-    let mut changed = two_columns(ui, |left, right| {
-        let mut changed = appearance_group(left, theme, settings, system_accent);
-        changed |= files_group(left, theme, settings);
-        changed |= archiving_group(right, theme, settings);
-        changed |= extraction_group(right, theme, settings);
-        changed
-    });
-    changed |= render_security_group(ui, theme, settings);
+pub(super) fn render_archives(ui: &mut Ui, theme: &Theme, settings: &mut GuiSettings) -> bool {
+    let mut changed = archiving_group(ui, theme, settings);
+    ui.add_space(GROUP_GAP);
+    changed |= extraction_group(ui, theme, settings);
     changed
 }
 
 /// A label in a fixed column with its control right after it.
 fn labeled<R>(ui: &mut Ui, theme: &Theme, label: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
     row(ui, |ui| {
-        let column = vec2(LABEL_W, size::ROW_COMPACT_H);
+        let column = vec2(LABEL_W, size::ROW_H);
         ui.allocate_ui_with_layout(column, Layout::left_to_right(Align::Center), |ui| {
             ui.set_min_width(LABEL_W);
             ui.add(Label::new(RichText::new(label).color(theme.text)).truncate());
@@ -78,36 +65,21 @@ fn choice<T: Copy + PartialEq>(
     changed
 }
 
-/// The accent checkbox with the color it would use; the label wraps before the color is pushed out.
-fn accent_choice(ui: &mut Ui, theme: &Theme, on: &mut bool, accent: Option<Color32>) -> bool {
-    let note = "(using default)";
-    let taken = if accent.is_some() {
-        SWATCH
-    } else {
-        let font = TextStyle::Small.resolve(ui.style());
-        let galley = ui
-            .painter()
-            .layout_no_wrap(note.to_owned(), font, theme.text_2);
-        galley.size().x
-    };
-    let room = (ui.available_width() - taken - ui.spacing().item_spacing.x).max(0.0);
-    let desired = vec2(room, size::ROW_COMPACT_H);
-    let changed = ui
-        .allocate_ui_with_layout(desired, Layout::left_to_right(Align::Center), |ui| {
-            ui.style_mut().wrap_mode = Some(TextWrapMode::Wrap);
-            checkbox(ui, theme, on, "Use system accent color").changed()
-        })
-        .inner;
-    if let Some(color) = accent {
-        let (rect, _) = ui.allocate_exact_size(Vec2::splat(SWATCH), Sense::hover());
-        ui.painter().rect_filled(rect, 3.0, color);
-    } else {
-        let text = RichText::new(note)
-            .text_style(TextStyle::Small)
-            .color(theme.text_2);
-        ui.add(Label::new(text).extend());
-    }
-    changed
+/// The accent checkbox with the color it would use.
+fn accent_row(ui: &mut Ui, theme: &Theme, on: &mut bool, accent: Option<Color32>) -> bool {
+    row(ui, |ui| {
+        let changed = checkbox(ui, theme, on, "Use system accent color").changed();
+        if let Some(color) = accent {
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(SWATCH), Sense::hover());
+            ui.painter().rect_filled(rect, 3.0, color);
+        } else {
+            let note = RichText::new("(using default)")
+                .text_style(TextStyle::Small)
+                .color(theme.text_2);
+            ui.add(Label::new(note).extend());
+        }
+        changed
+    })
 }
 
 fn scroll_speed_slider(ui: &mut Ui, theme: &Theme, speed: &mut u8) -> bool {
@@ -125,31 +97,28 @@ fn scroll_speed_slider(ui: &mut Ui, theme: &Theme, speed: &mut u8) -> bool {
     .inner
 }
 
-fn appearance_group(
+pub(super) fn render_appearance(
     ui: &mut Ui,
     theme: &Theme,
     settings: &mut GuiSettings,
     system_accent: Option<Color32>,
 ) -> bool {
     group(ui, theme, "Appearance", |ui| {
-        let mut changed = row(ui, |ui| {
-            ui.label(RichText::new("Theme").color(theme.text));
-            let mut changed = choice(
+        let mut changed = labeled(ui, theme, "Theme", |ui| {
+            choice(
                 ui,
                 theme,
                 "Theme",
-                THEME_W,
+                CHOICE_W,
                 &mut settings.theme_mode,
                 &[
                     (ThemeMode::System, "System"),
                     (ThemeMode::Light, "Light"),
                     (ThemeMode::Dark, "Dark"),
                 ],
-            );
-            let on = &mut settings.use_system_accent;
-            changed |= accent_choice(ui, theme, on, system_accent);
-            changed
+            )
         });
+        changed |= accent_row(ui, theme, &mut settings.use_system_accent, system_accent);
         changed |= labeled(ui, theme, "Toolbar labels", |ui| {
             choice(
                 ui,
@@ -165,7 +134,7 @@ fn appearance_group(
             )
         });
         let compact_rows = &mut settings.compact_rows;
-        changed |= checkbox(ui, theme, compact_rows, "Compact list rows").changed();
+        changed |= check_row(ui, theme, compact_rows, "Compact list rows").changed();
         changed |= labeled(ui, theme, "Scroll speed", |ui| {
             scroll_speed_slider(ui, theme, &mut settings.scroll_speed)
         });
@@ -173,7 +142,7 @@ fn appearance_group(
     })
 }
 
-fn files_group(ui: &mut Ui, theme: &Theme, settings: &mut GuiSettings) -> bool {
+pub(super) fn render_files(ui: &mut Ui, theme: &Theme, settings: &mut GuiSettings) -> bool {
     group(ui, theme, "Files", |ui| {
         let mut changed = false;
         for (on, label) in [
@@ -194,7 +163,7 @@ fn files_group(ui: &mut Ui, theme: &Theme, settings: &mut GuiSettings) -> bool {
                 "Confirm before deleting files",
             ),
         ] {
-            changed |= checkbox(ui, theme, on, label).changed();
+            changed |= check_row(ui, theme, on, label).changed();
         }
         field_note(
             ui,
@@ -244,7 +213,7 @@ fn archiving_group(ui: &mut Ui, theme: &Theme, settings: &mut GuiSettings) -> bo
         });
         let test = &mut settings.default_test_after_pack;
         let label = "Test archive integrity after creation by default";
-        changed |= checkbox(ui, theme, test, label).changed();
+        changed |= check_row(ui, theme, test, label).changed();
         changed
     })
 }
@@ -271,10 +240,10 @@ fn extraction_group(ui: &mut Ui, theme: &Theme, settings: &mut GuiSettings) -> b
         });
         let delete = &mut settings.delete_archive_after_extract;
         let label = format!("Move the archive to the {TRASH_NAME} after extracting");
-        changed |= checkbox(ui, theme, delete, &label).changed();
+        changed |= check_row(ui, theme, delete, &label).changed();
         let open = &mut settings.open_destination_after_extract;
         let label = "Open destination folder after extraction";
-        changed |= checkbox(ui, theme, open, label).changed();
+        changed |= check_row(ui, theme, open, label).changed();
         changed
     })
 }
