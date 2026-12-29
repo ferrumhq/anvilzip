@@ -4,7 +4,7 @@ AnvilZip is an open-source, security-first archive manager written in Rust for W
 
 ## Status
 
-AnvilZip is an early pre-release (alpha): expect bugs and changes between versions. The binaries are not signed, so Windows shows a SmartScreen warning when you run them. Compare each download with `SHA256SUMS.txt` from the release page.
+AnvilZip is an early pre-release (beta): expect bugs and changes between versions. The binaries are not signed, so Windows shows a SmartScreen warning when you run them. Compare each download with `SHA256SUMS.txt` from the release page.
 
 ## Architecture Principles
 
