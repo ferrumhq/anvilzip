@@ -252,7 +252,7 @@ fn render_linux_notice(ui: &mut Ui, theme: &Theme) {
 }
 
 fn shortcuts_group(ui: &mut Ui, theme: &Theme, draft: &mut IntegrationConfig, applying: bool) {
-    group(ui, theme, "Shortcuts & CLI", |ui| {
+    group(ui, theme, Some("Shortcuts & CLI"), |ui| {
         for (checked, label) in [
             (&mut draft.start_menu_shortcut, "Start Menu shortcut"),
             (&mut draft.desktop_shortcut, "Desktop shortcut"),
@@ -264,7 +264,7 @@ fn shortcuts_group(ui: &mut Ui, theme: &Theme, draft: &mut IntegrationConfig, ap
 }
 
 fn shell_group(ui: &mut Ui, theme: &Theme, draft: &mut IntegrationConfig, applying: bool) {
-    group(ui, theme, "Shell integration", |ui| {
+    group(ui, theme, Some("Shell integration"), |ui| {
         integration_row(
             ui,
             theme,

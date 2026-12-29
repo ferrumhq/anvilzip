@@ -11,7 +11,7 @@ pub(super) fn render_security_group(
     theme: &Theme,
     settings: &mut GuiSettings,
 ) -> bool {
-    group(ui, theme, "Security", |ui| {
+    group(ui, theme, None, |ui| {
         let mut changed = false;
         for (on, label) in [
             (

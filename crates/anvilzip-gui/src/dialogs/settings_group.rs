@@ -13,19 +13,24 @@ const TITLE_INSET: f32 = 10.0;
 const TITLE_PAD: f32 = 6.0;
 /// Space between two groups under one another.
 pub(super) const GROUP_GAP: f32 = 8.0;
+/// Rows with a field, list or button are taller, so two of them do not touch.
+pub(super) const CONTROL_ROW_H: f32 = size::CONTROL_H + 8.0;
 
-/// A frame with its title set into the top line.
+/// A frame, optionally with a title set into its top line.
 pub(super) fn group<R>(
     ui: &mut Ui,
     theme: &Theme,
-    title: &str,
+    title: Option<&str>,
     add: impl FnOnce(&mut Ui) -> R,
 ) -> R {
-    let font = TextStyle::Button.resolve(ui.style());
-    let galley = ui
-        .painter()
-        .layout_no_wrap(title.to_owned(), font, theme.text);
-    ui.add_space((galley.size().y / 2.0).ceil());
+    let title = title.map(|title| {
+        let font = TextStyle::Button.resolve(ui.style());
+        let galley = ui
+            .painter()
+            .layout_no_wrap(title.to_owned(), font, theme.text);
+        ui.add_space((galley.size().y / 2.0).ceil());
+        (title, galley.size())
+    });
 
     let margin = Margin {
         left: 16,
@@ -47,19 +52,18 @@ pub(super) fn group<R>(
             .inner
         });
 
-    let frame = framed.response.rect;
-    let min = pos2(
-        frame.min.x + TITLE_INSET,
-        frame.min.y - galley.size().y / 2.0,
-    );
-    let rect = Rect::from_min_size(min, galley.size());
-    ui.painter()
-        .rect_filled(rect.expand2(vec2(TITLE_PAD, 0.0)), 0.0, theme.flyout);
-    let text = RichText::new(title)
-        .text_style(TextStyle::Button)
-        .color(theme.text);
-    ui.new_child(UiBuilder::new().max_rect(rect))
-        .add(Label::new(text).extend());
+    if let Some((title, galley)) = title {
+        let frame = framed.response.rect;
+        let min = pos2(frame.min.x + TITLE_INSET, frame.min.y - galley.y / 2.0);
+        let rect = Rect::from_min_size(min, galley);
+        ui.painter()
+            .rect_filled(rect.expand2(vec2(TITLE_PAD, 0.0)), 0.0, theme.flyout);
+        let text = RichText::new(title)
+            .text_style(TextStyle::Button)
+            .color(theme.text);
+        ui.new_child(UiBuilder::new().max_rect(rect))
+            .add(Label::new(text).extend());
+    }
     framed.inner
 }
 
@@ -80,9 +84,18 @@ pub(super) fn two_columns<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui, &mut Ui) -> 
 
 /// One line with its content centered vertically.
 pub(super) fn row<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
-    let desired = vec2(ui.available_width(), size::ROW_H);
+    row_of(ui, size::ROW_H, add)
+}
+
+/// A [`row`] of [`CONTROL_ROW_H`].
+pub(super) fn control_row<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    row_of(ui, CONTROL_ROW_H, add)
+}
+
+fn row_of<R>(ui: &mut Ui, height: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let desired = vec2(ui.available_width(), height);
     ui.allocate_ui_with_layout(desired, Layout::left_to_right(Align::Center), |ui| {
-        ui.set_min_height(size::ROW_H);
+        ui.set_min_height(height);
         add(ui)
     })
     .inner
