@@ -38,7 +38,7 @@ pub const FORMAT_ASSOC_GROUPS: &[FormatAssocGroup] = &[
         id: "rar",
         label: ".rar",
         prog_id: "AnvilZip.rar",
-        description: "AnvilZip RAR Archive",
+        description: "RAR Archive",
         extensions: &[".rar"],
         default_selected: true,
     },
