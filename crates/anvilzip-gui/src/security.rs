@@ -1,18 +1,8 @@
 use std::fs;
-use std::path::Path;
 
-use anvilzip_guard::read_motw;
 use anvilzip_sandbox::{Broker, SandboxConfig, SandboxSelfTestReport, SandboxStatus};
 use anvilzip_types::Result;
 use tempfile::TempDir;
-use tracing::warn;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MotwSummary {
-    Present { zone_label: String },
-    Absent,
-    Unsupported,
-}
 
 #[derive(Debug, Clone)]
 pub struct SecurityCheckRow {
@@ -42,43 +32,6 @@ pub const fn platform_sandbox_summary() -> &'static str {
     {
         "OS sandbox (platform-dependent)"
     }
-}
-
-#[must_use]
-pub fn inspect_motw(path: &Path) -> MotwSummary {
-    if !cfg!(windows) {
-        return MotwSummary::Unsupported;
-    }
-    match read_motw(path) {
-        Ok(Some(tag)) => {
-            let zone_label = parse_zone_label(tag.as_str().trim());
-            MotwSummary::Present { zone_label }
-        }
-        Ok(None) => MotwSummary::Absent,
-        Err(err) => {
-            warn!(path = %path.display(), error = %err, "failed to inspect Mark-of-the-Web");
-            MotwSummary::Absent
-        }
-    }
-}
-
-fn parse_zone_label(raw: &str) -> String {
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if let Some((key, val)) = trimmed.split_once('=')
-            && key.trim().eq_ignore_ascii_case("ZoneId")
-        {
-            return match val.trim() {
-                "0" => "Local machine (ZoneId=0)".to_owned(),
-                "1" => "Local intranet (ZoneId=1)".to_owned(),
-                "2" => "Trusted sites (ZoneId=2)".to_owned(),
-                "3" => "Internet (ZoneId=3)".to_owned(),
-                "4" => "Restricted sites (ZoneId=4)".to_owned(),
-                other => format!("ZoneId={other}"),
-            };
-        }
-    }
-    "Zone.Identifier present".to_owned()
 }
 
 pub fn run_security_self_test() -> Result<SecurityVerifyReport> {
@@ -200,26 +153,5 @@ fn check(name: &'static str, passed: bool, detail: &str) -> SecurityCheckRow {
         name,
         passed,
         detail: detail.to_owned(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_windows_zone_identifier_labels() {
-        assert_eq!(
-            parse_zone_label("[ZoneTransfer]\r\nZoneId=3\r\n"),
-            "Internet (ZoneId=3)"
-        );
-        assert_eq!(
-            parse_zone_label("[ZoneTransfer]\nZoneId=1"),
-            "Local intranet (ZoneId=1)"
-        );
-        assert_eq!(
-            parse_zone_label("[ZoneTransfer]\nReferrerUrl=https://example.com"),
-            "Zone.Identifier present"
-        );
     }
 }

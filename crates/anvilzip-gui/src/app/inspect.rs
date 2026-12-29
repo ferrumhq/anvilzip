@@ -9,7 +9,6 @@ use super::{AnvilZipApp, Location};
 use crate::dialogs::{InfoDialogState, InfoTarget};
 use crate::fs_model::{BrowserRow, RowKind};
 use crate::jobs::JobSpec;
-use crate::security::inspect_motw;
 use crate::viewer::{ViewJobSpec, ViewMode, ViewSource};
 
 impl AnvilZipApp {
@@ -120,15 +119,10 @@ impl AnvilZipApp {
                     .filter(|r| self.selected.contains(&r.key) && r.size_known)
                     .map(|r| r.size)
                     .sum();
-                let motw = self
-                    .open_archive
-                    .as_ref()
-                    .map(|oa| inspect_motw(&oa.archive_path));
                 InfoTarget::SelectionSummary {
                     count,
                     total_bytes,
                     in_archive: self.location.is_in_archive(),
-                    motw,
                 }
             }
         };
@@ -163,20 +157,17 @@ impl AnvilZipApp {
                 method: row.method,
                 encrypted: row.encrypted,
                 modified_unix_secs: row.modified_unix_secs,
-                archive_motw: inspect_motw(&oa.archive_path),
             };
         }
         let path = row
             .local_path
             .clone()
             .unwrap_or_else(|| PathBuf::from(&row.name));
-        let motw = inspect_motw(&path);
         InfoTarget::LocalItem {
             path,
             kind: row.kind,
             size: row.size,
             modified_unix_secs: row.modified_unix_secs,
-            motw,
         }
     }
 
@@ -189,7 +180,6 @@ impl AnvilZipApp {
                 archive_bytes,
                 stats: oa.tree.stats().clone(),
                 comment: oa.tree.comment().map(str::to_owned),
-                motw: inspect_motw(&oa.archive_path),
             };
         }
         let dir = match &self.location {
@@ -201,13 +191,11 @@ impl AnvilZipApp {
             Location::LocalDir(d) => d.clone(),
             Location::Archive { archive_path, .. } => archive_path.clone(),
         };
-        let motw = inspect_motw(&dir);
         InfoTarget::LocalItem {
             path: dir,
             kind: RowKind::Folder,
             size: 0,
             modified_unix_secs: None,
-            motw,
         }
     }
 }

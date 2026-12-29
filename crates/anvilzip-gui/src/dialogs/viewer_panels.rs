@@ -1,11 +1,10 @@
 use egui::{
-    Color32, ColorImage, CornerRadius, FontId, Frame, Margin, RichText, ScrollArea, Stroke,
-    TextureHandle, TextureOptions, Ui, vec2,
+    ColorImage, CornerRadius, FontId, Frame, Margin, RichText, ScrollArea, Stroke, TextureHandle,
+    TextureOptions, Ui, vec2,
 };
 
 use crate::fs_model::format_size;
 use crate::icons::Icon;
-use crate::security::MotwSummary;
 use crate::system_icons::{IconKey, SystemIconCache};
 use crate::theme::Theme;
 use crate::viewer::{
@@ -32,7 +31,6 @@ pub fn show_binary_panel(
     theme: &Theme,
     bin: &BinaryPreview,
     total_bytes: u64,
-    motw: &MotwSummary,
     state: &mut BinaryUiState,
 ) {
     Frame::NONE
@@ -53,11 +51,6 @@ pub fn show_binary_panel(
                 );
             });
         });
-
-    if let MotwSummary::Present { zone_label } = motw {
-        ui.add_space(6.0);
-        render_motw_warning(ui, theme, zone_label);
-    }
 
     ui.add_space(8.0);
     Frame::NONE
@@ -87,15 +80,6 @@ pub fn show_binary_panel(
                         ))
                         .size(12.5),
                     );
-                    ui.end_row();
-
-                    ui.label(
-                        RichText::new("Mark-of-the-Web")
-                            .size(12.5)
-                            .color(theme.text_2),
-                    );
-                    let (motw_text, motw_color) = motw_status_line(motw, theme);
-                    ui.label(RichText::new(motw_text).size(12.5).color(motw_color));
                     ui.end_row();
                 });
         });
@@ -210,13 +194,8 @@ pub fn show_image_panel(
     ui: &mut Ui,
     theme: &Theme,
     preview: &ImagePreview,
-    motw: &MotwSummary,
     state: &mut ImageUiState,
 ) {
-    if let MotwSummary::Present { zone_label } = motw {
-        render_motw_warning(ui, theme, zone_label);
-        ui.add_space(8.0);
-    }
     if let Some(image) = state.pending.take() {
         state.texture = Some(ui.ctx().load_texture(
             "viewer_image_preview",
@@ -253,15 +232,9 @@ pub fn show_external_card_panel(
     theme: &Theme,
     card: &ExternalCardPreview,
     total_bytes: u64,
-    motw: &MotwSummary,
     icons: &mut SystemIconCache,
     icon_key: &IconKey,
 ) {
-    if let MotwSummary::Present { zone_label } = motw {
-        render_motw_warning(ui, theme, zone_label);
-        ui.add_space(8.0);
-    }
-
     Frame::NONE
         .fill(theme.panel)
         .stroke(Stroke::new(1.0, theme.line))
@@ -289,15 +262,6 @@ pub fn show_external_card_panel(
                         .size(12.5),
                     );
                     ui.end_row();
-
-                    ui.label(
-                        RichText::new("Mark-of-the-Web")
-                            .size(12.5)
-                            .color(theme.text_2),
-                    );
-                    let (motw_text, motw_color) = motw_status_line(motw, theme);
-                    ui.label(RichText::new(motw_text).size(12.5).color(motw_color));
-                    ui.end_row();
                 });
 
             if let Some(note) = &card.note {
@@ -305,35 +269,4 @@ pub fn show_external_card_panel(
                 ui.add(egui::Label::new(RichText::new(note).size(12.0).color(theme.text_2)).wrap());
             }
         });
-}
-
-pub fn render_motw_warning(ui: &mut Ui, theme: &Theme, zone_label: &str) {
-    let message = if zone_label.starts_with("Internet") {
-        "Mark-of-the-Web: Downloaded from the Internet — exercise caution before running or opening externally."
-            .to_owned()
-    } else {
-        format!("Mark-of-the-Web present ({zone_label}).")
-    };
-    Frame::NONE
-        .fill(theme.panel)
-        .stroke(Stroke::new(1.0, theme.danger))
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(Margin::symmetric(10, 7))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.add(Icon::Warning.image(15.0, theme.danger));
-                ui.add(
-                    egui::Label::new(RichText::new(message).size(12.0).color(theme.danger)).wrap(),
-                );
-            });
-        });
-}
-
-fn motw_status_line(motw: &MotwSummary, theme: &Theme) -> (String, Color32) {
-    match motw {
-        MotwSummary::Present { zone_label } => (format!("Present — {zone_label}"), theme.danger),
-        MotwSummary::Absent => ("Not present".to_owned(), theme.text_2),
-        MotwSummary::Unsupported => ("Not applicable on this OS".to_owned(), theme.text_2),
-    }
 }

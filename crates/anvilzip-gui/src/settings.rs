@@ -108,7 +108,6 @@ pub struct GuiSettings {
     pub default_extract_dir: Option<PathBuf>,
     pub delete_archive_after_extract: bool,
     pub strict_extract_quotas: bool,
-    pub propagate_motw: bool,
     pub allow_degraded_sandbox: bool,
 }
 
@@ -133,7 +132,6 @@ impl Default for GuiSettings {
             default_extract_dir: None,
             delete_archive_after_extract: false,
             strict_extract_quotas: false,
-            propagate_motw: true,
             allow_degraded_sandbox: false,
         }
     }
@@ -232,7 +230,6 @@ mod tests {
             default_extract_dir: Some(PathBuf::from("/tmp/default")),
             delete_archive_after_extract: true,
             strict_extract_quotas: true,
-            propagate_motw: false,
             allow_degraded_sandbox: true,
         };
         custom.save_to(&path).expect("save settings");
@@ -273,5 +270,29 @@ mod tests {
             serde_json::from_str(&tar_json).expect("deserialize tar");
         assert_eq!(parsed_tar, DefaultArchiveFormat::Tar);
         assert_eq!(parsed_tar.to_archive_format(), ArchiveFormat::Tar);
+    }
+
+    #[test]
+    fn retired_keys_in_an_old_file_keep_the_other_settings() {
+        let dir = TempDir::new().expect("temp dir");
+        let path = dir.path().join("gui.json");
+        let old = r#"{
+            "theme_mode": "dark",
+            "scroll_speed": 6,
+            "strict_extract_quotas": true,
+            "propagate_motw": false,
+            "extract_history": ["/tmp/out"]
+        }"#;
+        fs::write(&path, old).expect("write old settings");
+
+        assert_eq!(
+            GuiSettings::load_from(&path),
+            GuiSettings {
+                theme_mode: ThemeMode::Dark,
+                scroll_speed: 6,
+                strict_extract_quotas: true,
+                ..GuiSettings::default()
+            }
+        );
     }
 }

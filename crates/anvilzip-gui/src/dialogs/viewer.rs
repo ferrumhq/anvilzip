@@ -113,17 +113,10 @@ pub fn show_viewer(
                     show_text_panel(ui, ctx, theme, text, state.data.total_bytes, text_ui);
                 }
                 (PreviewPayload::Binary(bin), ViewerUiState::Binary(bin_ui)) => {
-                    show_binary_panel(
-                        ui,
-                        theme,
-                        bin,
-                        state.data.total_bytes,
-                        &state.data.motw,
-                        bin_ui,
-                    );
+                    show_binary_panel(ui, theme, bin, state.data.total_bytes, bin_ui);
                 }
                 (PreviewPayload::Image(image), ViewerUiState::Image(image_ui)) => {
-                    show_image_panel(ui, theme, image, &state.data.motw, image_ui);
+                    show_image_panel(ui, theme, image, image_ui);
                 }
                 (PreviewPayload::ExternalCard(card), ViewerUiState::ExternalCard) => {
                     show_external_card_panel(
@@ -131,7 +124,6 @@ pub fn show_viewer(
                         theme,
                         card,
                         state.data.total_bytes,
-                        &state.data.motw,
                         icons,
                         &icon_key,
                     );

@@ -17,20 +17,10 @@ use crate::ui::controls::{
     disclosure, primary_button, secondary_button, segmented, text_field, toggle,
 };
 
+#[derive(Default)]
 pub struct ExtractSecurityOptions {
     pub strict_quotas: bool,
-    pub propagate_motw: bool,
     pub allow_degraded_sandbox: bool,
-}
-
-impl Default for ExtractSecurityOptions {
-    fn default() -> Self {
-        Self {
-            strict_quotas: false,
-            propagate_motw: true,
-            allow_degraded_sandbox: false,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,7 +88,6 @@ impl ExtractDialogState {
             more_open: false,
             security: ExtractSecurityOptions {
                 strict_quotas: settings.strict_extract_quotas,
-                propagate_motw: settings.propagate_motw,
                 allow_degraded_sandbox: settings.allow_degraded_sandbox,
             },
             error: None,
@@ -154,7 +143,6 @@ impl ExtractDialogState {
             ExtractionPolicy::default()
         };
         policy.conflict_policy = self.conflict_policy;
-        policy.propagate_motw = self.security.propagate_motw;
 
         let (destination, smart_subdir) = if self.create_archive_subdir && self.entries.is_empty() {
             match &self.known_single_root {
@@ -351,12 +339,6 @@ fn render_more_options(ui: &mut Ui, theme: &Theme, state: &mut ExtractDialogStat
     toggle(
         ui,
         theme,
-        &mut security.propagate_motw,
-        "Propagate Mark-of-the-Web",
-    );
-    toggle(
-        ui,
-        theme,
         &mut security.allow_degraded_sandbox,
         "Allow degraded OS sandbox",
     );
@@ -394,6 +376,16 @@ mod tests {
             known_single_root,
             &GuiSettings::default(),
         )
+    }
+
+    #[test]
+    fn every_job_from_the_dialog_propagates_motw() {
+        for strict_quotas in [false, true] {
+            let mut dialog = make_dialog(Vec::new(), KnownArchiveRoot::Unknown);
+            dialog.security.strict_quotas = strict_quotas;
+            let spec = dialog.to_job_spec().expect("job spec");
+            assert!(spec.policy.propagate_motw);
+        }
     }
 
     #[test]
