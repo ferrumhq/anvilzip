@@ -129,10 +129,6 @@ impl AnvilZipApp {
         } else if let Some(mut dialog) = self.extract_dialog.take() {
             match show_extract_content(ui, theme, &mut dialog, layout) {
                 Some(ExtractDialogAction::Start(spec)) => {
-                    if let Some(base) = dialog.base_destination_path() {
-                        self.settings.record_extract_destination(&base);
-                        self.settings.save();
-                    }
                     self.start_job(JobSpec::Extract(*spec), ctx);
                     ctx.request_repaint();
                 }
@@ -241,10 +237,6 @@ impl AnvilZipApp {
         if let Some(mut dialog) = self.extract_dialog.take() {
             match show_extract_dialog(ctx, theme, &mut dialog) {
                 Some(ExtractDialogAction::Start(spec)) => {
-                    if let Some(base) = dialog.base_destination_path() {
-                        self.settings.record_extract_destination(&base);
-                        self.settings.save();
-                    }
                     self.start_job(JobSpec::Extract(*spec), ctx);
                 }
                 Some(ExtractDialogAction::Cancel) => {}

@@ -31,7 +31,6 @@ pub fn menu_separator(ui: &mut Ui) {
 }
 
 struct Row<'a> {
-    icon_column: bool,
     icon: Option<Icon>,
     label: &'a str,
     shortcut: &'a str,
@@ -48,7 +47,6 @@ pub fn menu_row(
     enabled: bool,
 ) -> bool {
     let row = Row {
-        icon_column: true,
         icon,
         label,
         shortcut,
@@ -61,7 +59,6 @@ pub fn menu_row(
 /// One choice of a [`dropdown`], ticked when it is the current one.
 pub fn option_row(ui: &mut Ui, theme: &Theme, label: &str, selected: bool) -> bool {
     let row = Row {
-        icon_column: true,
         icon: selected.then_some(Icon::Check),
         label,
         shortcut: "",
@@ -69,19 +66,6 @@ pub fn option_row(ui: &mut Ui, theme: &Theme, label: &str, selected: bool) -> bo
         selected: Some(selected),
     };
     paint_row(ui, theme, &row).clicked()
-}
-
-/// A menu row holding a path: no icon column, cut off to fit, full text in a tooltip.
-pub fn path_row(ui: &mut Ui, theme: &Theme, path: &str) -> bool {
-    let row = Row {
-        icon_column: false,
-        icon: None,
-        label: path,
-        shortcut: "",
-        enabled: true,
-        selected: None,
-    };
-    paint_row(ui, theme, &row).on_hover_text(path).clicked()
 }
 
 fn paint_row(ui: &mut Ui, theme: &Theme, row: &Row<'_>) -> Response {
@@ -101,11 +85,7 @@ fn paint_row(ui: &mut Ui, theme: &Theme, row: &Row<'_>) -> Response {
     let shortcut_w = shortcut
         .as_ref()
         .map_or(0.0, |galley| galley.size().x + size::CONTROL_PAD);
-    let icon_w = if row.icon_column {
-        size::MENU_ICON + size::CONTROL_PAD
-    } else {
-        0.0
-    };
+    let icon_w = size::MENU_ICON + size::CONTROL_PAD;
 
     // A popup measures itself on its first frame, so the row must report its own width then.
     let width = if ui.is_sizing_pass() {
