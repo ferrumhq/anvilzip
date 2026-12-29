@@ -4,7 +4,6 @@ use egui::{
 };
 
 use crate::fs_model::format_size;
-use crate::icons::Icon;
 use crate::system_icons::{IconKey, SystemIconCache};
 use crate::theme::Theme;
 use crate::viewer::{
@@ -13,7 +12,6 @@ use crate::viewer::{
 
 pub struct BinaryUiState {
     hex_lines: Vec<String>,
-    show_hex: bool,
 }
 
 impl BinaryUiState {
@@ -21,7 +19,6 @@ impl BinaryUiState {
     pub fn new(preview: &BinaryPreview) -> Self {
         Self {
             hex_lines: format_hex_dump_lines(&preview.hex_bytes),
-            show_hex: true,
         }
     }
 }
@@ -33,72 +30,15 @@ pub fn show_binary_panel(
     total_bytes: u64,
     state: &mut BinaryUiState,
 ) {
-    Frame::NONE
-        .fill(theme.footer)
-        .stroke(Stroke::new(1.0, theme.line_strong))
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(Margin::symmetric(10, 6))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.add(Icon::Lock.image(14.0, theme.accent));
-                ui.label(
-                    RichText::new(
-                        "Read-only Binary Inspector — executables and binaries are never launched automatically.",
-                    )
-                    .size(12.0)
-                    .color(theme.text),
-                );
-            });
-        });
-
-    ui.add_space(8.0);
-    Frame::NONE
-        .fill(theme.panel)
-        .stroke(Stroke::new(1.0, theme.line))
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(Margin::symmetric(12, 10))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            egui::Grid::new("binary_inspector_meta")
-                .num_columns(2)
-                .spacing([14.0, 6.0])
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new("Detected format")
-                            .size(12.5)
-                            .color(theme.text_2),
-                    );
-                    ui.label(RichText::new(bin.format_label).size(12.5).strong());
-                    ui.end_row();
-
-                    ui.label(RichText::new("File size").size(12.5).color(theme.text_2));
-                    ui.label(
-                        RichText::new(format!(
-                            "{} ({total_bytes} bytes)",
-                            format_size(total_bytes)
-                        ))
-                        .size(12.5),
-                    );
-                    ui.end_row();
-                });
-        });
-
-    ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        ui.checkbox(&mut state.show_hex, "Hex + ASCII dump");
-        let dump_note = if bin.hex_truncated {
-            format!("First 64 KiB of {}", format_size(total_bytes))
-        } else {
-            format!("{} bytes", bin.hex_bytes.len())
-        };
-        ui.label(RichText::new(dump_note).size(12.0).color(theme.text_2));
-    });
-
-    if state.show_hex {
-        ui.add_space(4.0);
-        render_hex_dump(ui, theme, &state.hex_lines);
-    }
+    let extent = if bin.hex_truncated {
+        format!("First 64 KiB of {}", format_size(total_bytes))
+    } else {
+        format!("{} bytes", bin.hex_bytes.len())
+    };
+    let summary = format!("{}  •  {extent}", bin.format_label);
+    ui.label(RichText::new(summary).size(12.0).color(theme.text_2));
+    ui.add_space(4.0);
+    render_hex_dump(ui, theme, &state.hex_lines);
 }
 
 fn render_hex_dump(ui: &mut Ui, theme: &Theme, hex_lines: &[String]) {
