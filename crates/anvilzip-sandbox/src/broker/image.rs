@@ -88,7 +88,7 @@ fn read_image_stream<R: io::Read>(mut reader: R) -> Result<WorkerOutcome<ImagePr
     }
 }
 
-fn checked_pixel_len(width: u32, height: u32, byte_len: u64) -> Option<usize> {
+pub(super) fn checked_pixel_len(width: u32, height: u32, byte_len: u64) -> Option<usize> {
     let side = 1..=MAX_PREVIEW_EDGE;
     if !side.contains(&width) || !side.contains(&height) {
         return None;
