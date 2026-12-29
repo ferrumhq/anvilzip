@@ -147,7 +147,9 @@ pub fn show_text_panel(
     }
 
     ui.horizontal(|ui| {
-        if ui.checkbox(&mut state.word_wrap, "Word wrap").changed() {
+        let tick = state.word_wrap.then_some(Icon::Check);
+        if secondary_button(ui, theme, "Word wrap", tick).clicked() {
+            state.word_wrap = !state.word_wrap;
             state.wrap_cols = 0;
         }
         let copied = state
