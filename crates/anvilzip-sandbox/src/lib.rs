@@ -1,3 +1,4 @@
+mod audio_preview;
 pub mod broker;
 pub mod cancel;
 pub mod drag_out;
