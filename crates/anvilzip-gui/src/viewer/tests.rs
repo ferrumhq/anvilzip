@@ -31,19 +31,19 @@ fn make_elf_header(class: u8, e_type: u16) -> Vec<u8> {
 #[test]
 fn classifies_text_and_handles_bom_and_rejects_nul_or_invalid_utf8() {
     let (plain, truncated, shown) =
-        decode_utf8_prefix(b"hello\nworld\n", 12).expect("valid UTF-8 text");
+        decode_text_prefix(b"hello\nworld\n", 12).expect("valid UTF-8 text");
     assert_eq!(plain, "hello\nworld\n");
     assert!(!truncated);
     assert_eq!(shown, 12);
 
     let bom_bytes = b"\xEF\xBB\xBFfn main() {}";
     let (clean, truncated, _) =
-        decode_utf8_prefix(bom_bytes, bom_bytes.len() as u64).expect("BOM UTF-8");
+        decode_text_prefix(bom_bytes, bom_bytes.len() as u64).expect("BOM UTF-8");
     assert_eq!(clean, "fn main() {}");
     assert!(!truncated);
 
-    assert!(decode_utf8_prefix(b"abc\0def", 7).is_none());
-    assert!(decode_utf8_prefix(&[0xFF, 0xFE, 0xFD], 3).is_none());
+    assert!(decode_text_prefix(b"abc\0def", 7).is_none());
+    assert!(decode_text_prefix(&[0xFF, 0xFE, 0xFD], 3).is_none());
 }
 
 #[test]
@@ -56,11 +56,78 @@ fn truncates_utf8_text_above_2mib_without_splitting_multibyte_chars() {
     assert_eq!(prefix.len(), MAX_INLINE_TEXT_BYTES);
 
     let total = (MAX_INLINE_TEXT_BYTES + 1024) as u64;
-    let (text, truncated, shown) = decode_utf8_prefix(&prefix, total)
+    let (text, truncated, shown) = decode_text_prefix(&prefix, total)
         .expect("truncated UTF-8 must trim trailing partial char");
     assert!(truncated);
     assert_eq!(shown, MAX_INLINE_TEXT_BYTES - 2);
     assert_eq!(text.len(), MAX_INLINE_TEXT_BYTES - 2);
+}
+
+fn utf16_bytes(text: &str, big_endian: bool) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for unit in std::iter::once(0xFEFF).chain(text.encode_utf16()) {
+        bytes.extend_from_slice(&if big_endian {
+            unit.to_be_bytes()
+        } else {
+            unit.to_le_bytes()
+        });
+    }
+    bytes
+}
+
+#[test]
+fn decodes_utf16_with_either_byte_order_mark() {
+    for big_endian in [false, true] {
+        let bytes = utf16_bytes("Привет 🔥\r\n", big_endian);
+        let total = bytes.len() as u64;
+        let (text, truncated, shown) =
+            decode_text_prefix(&bytes, total).expect("UTF-16 with a byte order mark");
+        assert_eq!(text, "Привет 🔥\r\n");
+        assert!(!truncated);
+        assert_eq!(shown, bytes.len());
+    }
+}
+
+#[test]
+fn trims_a_cut_utf16_prefix_to_whole_characters() {
+    let bytes = utf16_bytes("ab🔥", false);
+    // Cut in the middle of the low surrogate: the odd byte and the lone high one are dropped.
+    let prefix = &bytes[..bytes.len() - 1];
+    let (text, truncated, shown) =
+        decode_text_prefix(prefix, bytes.len() as u64).expect("truncated UTF-16");
+    assert_eq!(text, "ab");
+    assert!(truncated);
+    assert_eq!(shown, 6);
+    assert!(decode_text_prefix(prefix, prefix.len() as u64).is_none());
+}
+
+#[test]
+fn rejects_unpaired_surrogates_nul_and_utf32() {
+    let cases: [&[u8]; 5] = [
+        &[0xFF, 0xFE, 0x00, 0xD8, 0x41, 0x00],
+        &[0xFF, 0xFE, 0x00, 0xDC],
+        &[0xFF, 0xFE, 0x41, 0x00, 0x00, 0x00],
+        &[0xFF, 0xFE, 0x00, 0x00, 0x41, 0x00, 0x00, 0x00],
+        &[0x00, 0x00, 0xFE, 0xFF, 0x00, 0x00, 0x00, 0x41],
+    ];
+    for bytes in cases {
+        assert!(
+            decode_text_prefix(bytes, bytes.len() as u64).is_none(),
+            "{bytes:02X?}"
+        );
+    }
+}
+
+#[test]
+fn classifies_a_utf16_ini_file_as_text() {
+    let bytes = [
+        0xFF, 0xFE, 0x0D, 0x00, 0x0A, 0x00, 0x20, 0x00, 0x20, 0x00, 0x20, 0x00, 0x20, 0x00, 0x20,
+        0x00, 0x0D, 0x00, 0x0A, 0x00,
+    ];
+    assert_eq!(
+        classify_preview_kind("ntuser.ini", 20, &bytes),
+        PreviewKind::Text
+    );
 }
 
 #[test]

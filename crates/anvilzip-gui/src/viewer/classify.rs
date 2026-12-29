@@ -115,7 +115,7 @@ pub fn classify_preview_kind(file_name: &str, total_bytes: u64, prefix: &[u8]) -
         };
     }
 
-    if decode_utf8_prefix(prefix, total_bytes).is_some() {
+    if decode_text_prefix(prefix, total_bytes).is_some() {
         PreviewKind::Text
     } else {
         PreviewKind::Binary {
@@ -145,7 +145,7 @@ fn classify_image(
     total_bytes: u64,
 ) -> Option<PreviewKind> {
     if ext_in(ext, &["svg"]) {
-        return Some(if decode_utf8_prefix(prefix, total_bytes).is_some() {
+        return Some(if decode_text_prefix(prefix, total_bytes).is_some() {
             PreviewKind::Text
         } else {
             PreviewKind::Binary {
@@ -175,12 +175,45 @@ fn classify_image(
     Some(PreviewKind::Image { format_label })
 }
 
+/// Decodes UTF-8, or UTF-16 when a byte order mark announces it. Returns the text without
+/// the mark, whether `bytes` is only a prefix of the file, and the number of bytes used.
+/// `None` means the content is not text.
 #[must_use]
-pub fn decode_utf8_prefix(bytes: &[u8], total_bytes: u64) -> Option<(String, bool, usize)> {
+pub fn decode_text_prefix(bytes: &[u8], total_bytes: u64) -> Option<(String, bool, usize)> {
+    let truncated = total_bytes > bytes.len() as u64;
+    match bytes {
+        // UTF-32 marks; the little-endian one also begins with the UTF-16 LE mark.
+        [0xFF, 0xFE, 0, 0, ..] | [0, 0, 0xFE, 0xFF, ..] => None,
+        [0xFF, 0xFE, body @ ..] => decode_utf16_body(body, u16::from_le_bytes, truncated),
+        [0xFE, 0xFF, body @ ..] => decode_utf16_body(body, u16::from_be_bytes, truncated),
+        _ => decode_utf8_body(bytes, truncated),
+    }
+}
+
+fn decode_utf16_body(
+    body: &[u8],
+    read_unit: fn([u8; 2]) -> u16,
+    truncated: bool,
+) -> Option<(String, bool, usize)> {
+    if !truncated && !body.len().is_multiple_of(2) {
+        return None;
+    }
+    let (pairs, _) = body.as_chunks::<2>();
+    let mut units: Vec<u16> = pairs.iter().map(|&pair| read_unit(pair)).collect();
+    if truncated && matches!(units.last(), Some(0xD800..=0xDBFF)) {
+        units.pop();
+    }
+    let used = 2 + units.len() * 2;
+    let text = char::decode_utf16(units)
+        .map(|unit| unit.ok().filter(|&c| c != '\0'))
+        .collect::<Option<String>>()?;
+    Some((text, truncated, used))
+}
+
+fn decode_utf8_body(bytes: &[u8], truncated: bool) -> Option<(String, bool, usize)> {
     if bytes.contains(&0) {
         return None;
     }
-    let truncated = total_bytes > bytes.len() as u64;
     match std::str::from_utf8(bytes) {
         Ok(text) => {
             let clean = text.strip_prefix('\u{FEFF}').unwrap_or(text);
