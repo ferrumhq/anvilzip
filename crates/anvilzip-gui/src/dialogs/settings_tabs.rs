@@ -150,8 +150,16 @@ fn appearance_group(
         let size = vec2(CONTROL_WIDTH, size::CONTROL_H);
         // A slider mirrors itself in the right-to-left row without a layout of its own.
         ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
-            ui.add(Slider::new(&mut settings.scroll_speed, 1..=8).suffix("x"))
-                .changed()
+            // The default rail takes the control fill, which vanishes into a light window.
+            // These visuals stay inside this child ui.
+            let visuals = ui.visuals_mut();
+            visuals.widgets.inactive.bg_fill = theme.text_off;
+            visuals.widgets.inactive.fg_stroke = Stroke::new(size::STROKE, theme.text_2);
+            visuals.selection.bg_fill = theme.accent;
+            let slider = Slider::new(&mut settings.scroll_speed, 1..=8)
+                .suffix("x")
+                .trailing_fill(true);
+            ui.add(slider).changed()
         })
         .inner
     });
