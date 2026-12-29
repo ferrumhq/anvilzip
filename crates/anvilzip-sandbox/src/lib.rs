@@ -23,8 +23,8 @@ pub use drag_out::{
 };
 pub use integration::{
     CONTEXT_MENU_ITEMS, ContextMenuItemSpec, FORMAT_ASSOC_GROUPS, FormatAssocGroup,
-    IntegrationApplyReport, IntegrationConfig, apply_integration, integration_supported,
-    query_integration_state, remove_all_integration,
+    IntegrationApplyReport, IntegrationConfig, UnownedExtension, apply_integration,
+    integration_supported, query_integration_state, remove_all_integration, unowned_extensions,
 };
 pub use ipc::{
     ExtractSummary, ExtractionPolicyDto, SandboxSelfTestReport, SandboxStatus, WorkerErrorKind,

@@ -226,6 +226,31 @@ pub struct IntegrationConfig {
     pub add_to_path: bool,
     pub context_menu_enabled: bool,
     pub context_menu_items: BTreeSet<String>,
+    /// Extensions of the selected formats whose current registration is left alone. `AnvilZip`
+    /// is still registered for them, so it stays available under "Open with".
+    pub kept_extensions: BTreeSet<&'static str>,
+}
+
+/// An extension that `AnvilZip` does not open by default.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnownedExtension {
+    pub extension: &'static str,
+    /// The other app set up for it, if there is one.
+    pub holder: Option<String>,
+}
+
+/// Lists the extensions of `formats` that `AnvilZip` does not open by default.
+#[must_use]
+#[cfg_attr(not(windows), allow(unused_variables))]
+pub fn unowned_extensions(formats: &BTreeSet<String>) -> Vec<UnownedExtension> {
+    #[cfg(windows)]
+    {
+        windows::unowned_extensions(formats)
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
 }
 
 impl IntegrationConfig {
@@ -251,6 +276,7 @@ impl IntegrationConfig {
                 .filter(|item| item.default_enabled)
                 .map(|item| item.id.to_owned())
                 .collect(),
+            kept_extensions: BTreeSet::new(),
         }
     }
 

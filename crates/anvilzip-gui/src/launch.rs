@@ -16,7 +16,14 @@ const MAX_ARGS_FILE_BYTES: u64 = 8 * 1024 * 1024;
 pub enum StartupMode {
     SandboxWorker,
     ViewerWatch,
-    ApplyIntegration(IntegrationConfig),
+    ApplyIntegration {
+        config: IntegrationConfig,
+        keep_foreign: bool,
+    },
+    ListUnownedTypes {
+        formats: BTreeSet<String>,
+        output: PathBuf,
+    },
     RemoveIntegration,
     Cli,
     Gui(GuiLaunchAction),
@@ -127,7 +134,10 @@ pub fn parse_startup_mode(args: &[OsString]) -> std::result::Result<StartupMode,
 
     if let Some(flag) = first.to_str() {
         if flag == "--apply-integration" {
-            return parse_apply_integration_args(&args[2..]).map(StartupMode::ApplyIntegration);
+            return parse_apply_integration_args(&args[2..]);
+        }
+        if flag == "--list-unowned-types" {
+            return parse_list_unowned_types_args(&args[2..]);
         }
         if flag == "--remove-integration" {
             return parse_no_args(flag, &args[2..]).map(|()| StartupMode::RemoveIntegration);
@@ -259,9 +269,31 @@ pub fn parse_args_file(path: &Path) -> std::result::Result<GuiLaunchAction, Stri
     }
 }
 
-fn parse_apply_integration_args(
-    rest: &[OsString],
-) -> std::result::Result<IntegrationConfig, String> {
+fn parse_formats(value: &str) -> std::result::Result<BTreeSet<String>, String> {
+    let mut formats = parse_csv_selection("--formats", value, |id| {
+        id == LEGACY_CONTAINERS_ID || FORMAT_ASSOC_GROUPS.iter().any(|group| group.id == id)
+    })?;
+    if formats.remove(LEGACY_CONTAINERS_ID) {
+        let containers = FORMAT_ASSOC_GROUPS.iter().filter(|group| group.extra);
+        formats.extend(containers.map(|group| group.id.to_owned()));
+    }
+    Ok(formats)
+}
+
+fn parse_list_unowned_types_args(rest: &[OsString]) -> std::result::Result<StartupMode, String> {
+    let [formats, output] = rest else {
+        return Err("`--list-unowned-types` requires <FORMATS> <OUTPUT_FILE>".to_owned());
+    };
+    let formats = formats
+        .to_str()
+        .ok_or_else(|| "`--list-unowned-types` formats must be valid UTF-8".to_owned())?;
+    Ok(StartupMode::ListUnownedTypes {
+        formats: parse_formats(formats)?,
+        output: PathBuf::from(output),
+    })
+}
+
+fn parse_apply_integration_args(rest: &[OsString]) -> std::result::Result<StartupMode, String> {
     if rest.is_empty() {
         return Err(
             "`--apply-integration` requires `--defaults` or at least one option (--formats, --desktop-shortcut, --start-menu-shortcut, --add-to-path, --context-menu)"
@@ -271,6 +303,7 @@ fn parse_apply_integration_args(
 
     let mut use_defaults = false;
     let mut has_explicit = false;
+    let mut keep_foreign = false;
     let mut config = IntegrationConfig::empty();
     let mut i = 0usize;
 
@@ -281,6 +314,10 @@ fn parse_apply_integration_args(
         match arg {
             "--defaults" => {
                 use_defaults = true;
+                i += 1;
+            }
+            "--keep-foreign-defaults" => {
+                keep_foreign = true;
                 i += 1;
             }
             "--desktop-shortcut" => {
@@ -301,15 +338,7 @@ fn parse_apply_integration_args(
             "--formats" => {
                 has_explicit = true;
                 let value = next_utf8_value("--formats", rest, i)?;
-                let mut formats = parse_csv_selection("--formats", value, |id| {
-                    id == LEGACY_CONTAINERS_ID
-                        || FORMAT_ASSOC_GROUPS.iter().any(|group| group.id == id)
-                })?;
-                if formats.remove(LEGACY_CONTAINERS_ID) {
-                    let containers = FORMAT_ASSOC_GROUPS.iter().filter(|group| group.extra);
-                    formats.extend(containers.map(|group| group.id.to_owned()));
-                }
-                config.associated_formats = formats;
+                config.associated_formats = parse_formats(value)?;
                 i += 2;
             }
             "--context-menu" => {
@@ -334,9 +363,12 @@ fn parse_apply_integration_args(
         );
     }
     if use_defaults {
-        return Ok(IntegrationConfig::recommended_defaults());
+        config = IntegrationConfig::recommended_defaults();
     }
-    Ok(config)
+    Ok(StartupMode::ApplyIntegration {
+        config,
+        keep_foreign,
+    })
 }
 
 fn next_utf8_value<'a>(
@@ -729,13 +761,18 @@ mod tests {
         assert!(parse_args_file(&bad_utf8).is_err());
     }
 
+    fn applying(config: IntegrationConfig) -> StartupMode {
+        StartupMode::ApplyIntegration {
+            config,
+            keep_foreign: false,
+        }
+    }
+
     #[test]
     fn apply_integration_parses_defaults_and_explicit_options() {
         assert_eq!(
             parse_startup_mode(&os_args(&["anvilzip", "--apply-integration", "--defaults"])),
-            Ok(StartupMode::ApplyIntegration(
-                IntegrationConfig::recommended_defaults()
-            ))
+            Ok(applying(IntegrationConfig::recommended_defaults()))
         );
 
         let all_explicit = parse_startup_mode(&os_args(&[
@@ -759,7 +796,7 @@ mod tests {
         for item in CONTEXT_MENU_ITEMS {
             expected.context_menu_items.insert(item.id.to_owned());
         }
-        assert_eq!(all_explicit, StartupMode::ApplyIntegration(expected));
+        assert_eq!(all_explicit, applying(expected));
 
         let disabled = parse_startup_mode(&os_args(&[
             "anvilzip",
@@ -770,16 +807,44 @@ mod tests {
             "none",
         ]))
         .expect("valid explicit none");
+        assert_eq!(disabled, applying(IntegrationConfig::empty()));
+    }
+
+    #[test]
+    fn installer_commands_parse_keep_and_list() {
         assert_eq!(
-            disabled,
-            StartupMode::ApplyIntegration(IntegrationConfig::empty())
+            parse_startup_mode(&os_args(&[
+                "anvilzip",
+                "--apply-integration",
+                "--defaults",
+                "--keep-foreign-defaults",
+            ])),
+            Ok(StartupMode::ApplyIntegration {
+                config: IntegrationConfig::recommended_defaults(),
+                keep_foreign: true,
+            })
+        );
+        assert_eq!(
+            parse_startup_mode(&os_args(&[
+                "anvilzip",
+                "--list-unowned-types",
+                "zip,7z",
+                "out.txt",
+            ])),
+            Ok(StartupMode::ListUnownedTypes {
+                formats: ["7z", "zip"].map(str::to_owned).into(),
+                output: PathBuf::from("out.txt"),
+            })
+        );
+        assert!(
+            parse_startup_mode(&os_args(&["anvilzip", "--list-unowned-types", "zip"])).is_err()
         );
     }
 
     #[test]
     fn apply_integration_expands_the_old_containers_id() {
         let args = os_args(&["anvilzip", "--apply-integration", "--formats", "containers"]);
-        let Ok(StartupMode::ApplyIntegration(config)) = parse_startup_mode(&args) else {
+        let Ok(StartupMode::ApplyIntegration { config, .. }) = parse_startup_mode(&args) else {
             panic!("`containers` must stay accepted");
         };
         assert_eq!(config.associated_formats.len(), 17);

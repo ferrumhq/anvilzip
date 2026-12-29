@@ -22,6 +22,8 @@ GUI & shell actions (unified `anvilzip` binary):
   anvilzip --args-file <FILE>               Load a shell action from a NUL-delimited args file
   anvilzip --setup-integration              Open Settings -> Integration to configure Explorer & shortcuts
   anvilzip --apply-integration [OPTIONS]    Apply per-user Windows integration headlessly (--defaults or explicit flags)
+  anvilzip --list-unowned-types <FORMATS> <FILE>
+                                            Write the types AnvilZip does not open by default
   anvilzip --remove-integration             Remove per-user Windows associations, shortcuts, and PATH entry";
 
 #[derive(Debug, Parser)]
