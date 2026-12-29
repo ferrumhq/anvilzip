@@ -18,6 +18,11 @@ pub fn modal_max_height(ctx: &Context) -> f32 {
     ctx.content_rect().height() - 2.0 * f32::from(DIALOG_MARGIN) - MODAL_CLEARANCE
 }
 
+/// Content width of a modal that wants `wanted` over the current window.
+pub fn modal_width(ctx: &Context, wanted: f32) -> f32 {
+    wanted.min(ctx.content_rect().width() - 2.0 * f32::from(DIALOG_MARGIN) - MODAL_CLEARANCE)
+}
+
 /// The quiet line above the footer buttons.
 #[derive(Clone, Copy)]
 pub enum FooterNote<'a> {

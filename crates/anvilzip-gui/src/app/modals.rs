@@ -111,6 +111,8 @@ impl AnvilZipApp {
         layout: &mut DialogLayout,
     ) {
         if let Some(mut dialog) = self.add_dialog.take() {
+            // The comment editor takes `Esc` only while drawn, after the window has read it.
+            let editing_comment = dialog.is_editing_comment();
             match show_add_content(ui, theme, &mut dialog, layout) {
                 Some(AddDialogAction::Start(spec)) => {
                     self.start_job(JobSpec::Pack(spec), ctx);
@@ -119,7 +121,7 @@ impl AnvilZipApp {
                 Some(AddDialogAction::Cancel) => {
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
-                None if escape_pressed => {
+                None if escape_pressed && !editing_comment => {
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
                 None => {
