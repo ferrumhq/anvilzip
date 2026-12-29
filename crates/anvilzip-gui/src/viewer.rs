@@ -20,12 +20,11 @@ mod tests;
 pub mod text_model;
 
 const IMAGE_PREVIEW_MAX_EDGE: u32 = 2048;
+const AUDIO_COVER_MAX_EDGE: u32 = 1024;
 
-#[cfg(test)]
-pub use classify::ExternalCategory;
 pub use classify::{
-    HEX_DUMP_HEADER, MAX_HEX_DUMP_BYTES, MAX_INLINE_TEXT_BYTES, PROBE_BYTES, PreviewKind,
-    classify_preview_kind, decode_text_prefix, format_hex_dump_lines,
+    ExternalCategory, HEX_DUMP_HEADER, MAX_HEX_DUMP_BYTES, MAX_INLINE_TEXT_BYTES, PROBE_BYTES,
+    PreviewKind, classify_preview_kind, decode_text_prefix, format_hex_dump_lines,
 };
 pub use external::{VIEWER_WATCH_FLAG, run_viewer_watch_stdio};
 use external::{launch_external_and_watch, shred_on_error};
@@ -112,11 +111,20 @@ pub struct ImagePreview {
     pub pixels: ImagePreviewPixels,
 }
 
+/// A music file: whatever tags the sandboxed worker could read. They are untrusted text.
+pub struct AudioCardPreview {
+    pub format_label: &'static str,
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub cover: Option<ImagePreviewPixels>,
+}
+
 pub enum PreviewPayload {
     Text(TextPreview),
     Binary(BinaryPreview),
     Image(ImagePreview),
     ExternalCard(ExternalCardPreview),
+    Audio(AudioCardPreview),
 }
 
 pub struct PreviewData {
@@ -285,6 +293,11 @@ pub(crate) fn load_preview_from_path(
         }
         PreviewKind::Image { format_label } => build_image_preview(path, format_label, cancel)?,
         PreviewKind::ExternalCard {
+            category: ExternalCategory::Audio,
+            format_label,
+            ..
+        } => build_audio_preview(path, format_label, cancel)?,
+        PreviewKind::ExternalCard {
             category: _,
             format_label,
             note,
@@ -334,6 +347,30 @@ fn build_image_preview(
             }))
         }
     }
+}
+
+/// A sandbox or tag reader failure leaves the card without tags; nothing is parsed here.
+fn build_audio_preview(
+    path: &Path,
+    format_label: &'static str,
+    cancel: Option<&CancelHandle>,
+) -> Result<PreviewPayload> {
+    let broker = Broker::new(SandboxConfig::default());
+    let (title, artist, cover) = match broker.read_audio_preview(path, AUDIO_COVER_MAX_EDGE, cancel)
+    {
+        Ok(audio) => (audio.title, audio.artist, audio.cover),
+        Err(err) if cancel.is_some_and(CancelHandle::is_cancelled) => return Err(err),
+        Err(err) => {
+            warn!(error = %err, "sandboxed audio tag read failed");
+            (None, None, None)
+        }
+    };
+    Ok(PreviewPayload::Audio(AudioCardPreview {
+        format_label,
+        title,
+        artist,
+        cover,
+    }))
 }
 
 fn read_up_to(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
