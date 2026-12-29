@@ -149,26 +149,32 @@ jobs:
     name: Build Linux
     needs: verify
     runs-on: ubuntu-latest
+    # The binaries need a glibc at least as new as the one they are built against, so the build
+    # runs on the oldest release the packages support.
+    container: ubuntu:22.04
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 30
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Linux packaging and GUI dependencies
         env:
           APPIMAGETOOL_SHA256: ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
           APPIMAGE_RUNTIME_SHA256: 2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libxkbcommon-dev libwayland-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev zstd dpkg-dev curl ca-certificates
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential file git pkg-config libxkbcommon-dev libwayland-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev zstd dpkg-dev curl ca-certificates
           curl -fsSL --retry 3 https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage -o /tmp/appimagetool
           echo "${APPIMAGETOOL_SHA256}  /tmp/appimagetool" | sha256sum -c -
-          sudo install -m 0755 /tmp/appimagetool /usr/local/bin/appimagetool
+          install -m 0755 /tmp/appimagetool /usr/local/bin/appimagetool
           rm -f /tmp/appimagetool
           runtime="${RUNNER_TEMP}/appimage-runtime-x86_64"
           curl -fsSL --retry 3 https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64 -o "${runtime}"
           echo "${APPIMAGE_RUNTIME_SHA256}  ${runtime}" | sha256sum -c -
           echo "APPIMAGE_RUNTIME_FILE=${runtime}" >> "${GITHUB_ENV}"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable

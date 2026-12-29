@@ -46,7 +46,7 @@ AnvilZip is an early pre-release (beta): expect bugs and changes between version
 ## Installation & Usage
 
 - **Windows:** Install via `AnvilZip-Setup-x64.exe` (includes per-format archive associations, a cascading Explorer `AnvilZip` context menu on all files and folders, and optional `PATH` registration for `anvilzip` and `anvilzip-cli`) or run the standalone portable `AnvilZip-Portable-x64.exe`.
-- **Linux:** Install the `.deb` package (`anvilzip_<version>_amd64.deb`), run the `AppImage` (`AnvilZip-<version>-x86_64.AppImage`), or unpack the portable `anvilzip-<version>-linux-x64.tar.zst` tarball.
+- **Linux:** Install the `.deb` package (`anvilzip_<version>_amd64.deb`), run the `AppImage` (`AnvilZip-<version>-x86_64.AppImage`), or unpack the portable `anvilzip-<version>-linux-x64.tar.zst` tarball. The Linux packages need glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Linux Mint 21, or later).
 
 ### Single-Binary Entry Points (`anvilzip`)
 
