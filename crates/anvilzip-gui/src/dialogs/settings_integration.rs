@@ -6,18 +6,20 @@ use anvilzip_sandbox::{
     apply_integration, integration_supported, query_integration_state, remove_all_integration,
 };
 use egui::{
-    Align, Context, CornerRadius, Frame, Grid, Label, Layout, Margin, Response, RichText,
-    ScrollArea, Stroke, TextWrapMode, Ui,
+    Align, Context, CornerRadius, Frame, Grid, Label, Layout, Margin, Response, RichText, Stroke,
+    Ui,
 };
 use tracing::warn;
 
+use super::settings_group::{group, row, two_columns};
 use crate::icons::Icon;
-use crate::theme::Theme;
-use crate::ui::controls::{primary_button, secondary_button};
+use crate::theme::{Theme, size};
+use crate::ui::controls::{checkbox, compact_button, primary_button, secondary_button};
 use crate::ui::throttled_spinner;
 
-/// Height of both tabs; a shorter window scrolls the body above the footer.
-pub(super) const TAB_HEIGHT: f32 = 400.0;
+const FORMAT_COLUMNS: usize = 4;
+const FORMAT_GAP: f32 = 6.0;
+const MENU_INDENT: i8 = 22;
 const APPLYING: &str = "Applying changes...";
 
 struct IntegrationApplyOutcome {
@@ -175,10 +177,7 @@ pub(super) fn render_integration_tab(ui: &mut Ui, theme: &Theme, state: &mut Int
 
     state.ensure_loaded();
     let applying = matches!(state.op, IntegrationOpState::Applying(_));
-    ScrollArea::vertical()
-        .id_salt("integration_tab_body")
-        .auto_shrink([false, false])
-        .show(ui, |ui| render_integration_body(ui, theme, state, applying));
+    render_integration_body(ui, theme, state, applying);
 }
 
 fn render_integration_body(
@@ -195,7 +194,6 @@ fn render_integration_body(
             .size(12.5)
             .color(theme.text_2),
         );
-        ui.add_space(8.0);
     }
 
     if let Some(err) = &state.load_error {
@@ -203,12 +201,13 @@ fn render_integration_body(
             ui.add(Icon::Warning.image(14.0, theme.danger));
             ui.add(Label::new(RichText::new(err).size(12.0).color(theme.danger)).wrap());
         });
-        ui.add_space(6.0);
     }
 
-    ui.columns(2, |columns| {
-        render_formats_column(&mut columns[0], theme, &mut state.draft, applying);
-        render_shell_column(&mut columns[1], theme, &mut state.draft, applying);
+    let draft = &mut state.draft;
+    two_columns(ui, |left, right| {
+        formats_group(left, theme, draft, applying);
+        shortcuts_group(left, theme, draft, applying);
+        shell_group(right, theme, draft, applying);
     });
 }
 
@@ -248,57 +247,43 @@ fn render_linux_notice(ui: &mut Ui, theme: &Theme) {
         });
 }
 
-fn render_formats_column(
-    ui: &mut Ui,
-    theme: &Theme,
-    draft: &mut IntegrationConfig,
-    applying: bool,
-) {
-    ui.label(
-        RichText::new("Associate AnvilZip with")
-            .strong()
-            .color(theme.text),
-    );
-    ui.add_space(6.0);
-
-    ui.horizontal(|ui| {
-        ui.add_enabled_ui(!applying, |ui| {
-            let select = secondary_button(ui, theme, "Select All", None);
-            if select.on_disabled_hover_text(APPLYING).clicked() {
-                draft.select_all_formats();
-            }
-            let clear = secondary_button(ui, theme, "Clear All", None);
-            if clear.on_disabled_hover_text(APPLYING).clicked() {
-                draft.clear_all_formats();
-            }
-        });
-    });
-    ui.add_space(6.0);
-
-    let (pairs, tail) = FORMAT_ASSOC_GROUPS.as_chunks::<2>();
-    Grid::new("integration_format_grid")
-        .num_columns(2)
-        .spacing([20.0, 6.0])
-        .show(ui, |ui| {
-            for [left, right] in pairs {
-                render_format_checkbox(ui, theme, draft, left, true, applying);
-                render_format_checkbox(ui, theme, draft, right, true, applying);
-                ui.end_row();
-            }
+fn formats_group(ui: &mut Ui, theme: &Theme, draft: &mut IntegrationConfig, applying: bool) {
+    group(ui, theme, "Associate AnvilZip with", |ui| {
+        row(ui, |ui| {
+            ui.add_enabled_ui(!applying, |ui| {
+                let select = compact_button(ui, theme, "Select All");
+                if select.on_disabled_hover_text(APPLYING).clicked() {
+                    draft.select_all_formats();
+                }
+                let clear = compact_button(ui, theme, "Clear All");
+                if clear.on_disabled_hover_text(APPLYING).clicked() {
+                    draft.clear_all_formats();
+                }
+            });
         });
 
-    if !tail.is_empty() {
-        ui.add_space(6.0);
-        for group in tail {
-            render_format_checkbox(ui, theme, draft, group, false, applying);
+        let (rows, tail) = FORMAT_ASSOC_GROUPS.as_chunks::<FORMAT_COLUMNS>();
+        Grid::new("integration_format_grid")
+            .num_columns(FORMAT_COLUMNS)
+            .min_row_height(size::ROW_COMPACT_H)
+            .spacing([FORMAT_GAP, 0.0])
+            .show(ui, |ui| {
+                for formats in rows {
+                    for format in formats {
+                        render_format_checkbox(ui, theme, draft, format, true, applying);
+                    }
+                    ui.end_row();
+                }
+            });
+        for format in tail {
+            render_format_checkbox(ui, theme, draft, format, false, applying);
         }
-    }
 
-    ui.add_space(10.0);
-    let note = RichText::new("Applies per-user in HKCU without admin rights.")
-        .size(11.5)
-        .color(theme.text_2);
-    ui.add(Label::new(note).wrap());
+        let note = RichText::new("Applies per-user in HKCU without admin rights.")
+            .size(11.5)
+            .color(theme.text_2);
+        ui.add(Label::new(note).wrap());
+    });
 }
 
 fn render_format_checkbox(
@@ -327,58 +312,49 @@ fn render_format_checkbox(
     }
 }
 
-fn render_shell_column(ui: &mut Ui, theme: &Theme, draft: &mut IntegrationConfig, applying: bool) {
-    ui.label(RichText::new("Shortcuts & CLI").strong().color(theme.text));
-    ui.add_space(6.0);
-    integration_checkbox(
-        ui,
-        theme,
-        !applying,
-        &mut draft.start_menu_shortcut,
-        "Start Menu shortcut",
-    );
-    integration_checkbox(
-        ui,
-        theme,
-        !applying,
-        &mut draft.desktop_shortcut,
-        "Desktop shortcut",
-    );
-    integration_checkbox(
-        ui,
-        theme,
-        !applying,
-        &mut draft.add_to_path,
-        "Add AnvilZip to user PATH",
-    );
-
-    ui.add_space(10.0);
-    ui.label(
-        RichText::new("Shell integration")
-            .strong()
-            .color(theme.text),
-    );
-    ui.add_space(4.0);
-    integration_checkbox(
-        ui,
-        theme,
-        !applying,
-        &mut draft.context_menu_enabled,
-        "Integrate into context menu",
-    );
-    ui.add_space(2.0);
-    ui.indent("integration_context_menu_items", |ui| {
-        let items_enabled = !applying && draft.context_menu_enabled;
-        for item in CONTEXT_MENU_ITEMS {
-            let mut checked = draft.context_menu_items.contains(item.id);
-            if integration_checkbox(ui, theme, items_enabled, &mut checked, item.label).changed() {
-                if checked {
-                    draft.context_menu_items.insert(item.id.to_owned());
-                } else {
-                    draft.context_menu_items.remove(item.id);
-                }
-            }
+fn shortcuts_group(ui: &mut Ui, theme: &Theme, draft: &mut IntegrationConfig, applying: bool) {
+    group(ui, theme, "Shortcuts & CLI", |ui| {
+        for (checked, label) in [
+            (&mut draft.start_menu_shortcut, "Start Menu shortcut"),
+            (&mut draft.desktop_shortcut, "Desktop shortcut"),
+            (&mut draft.add_to_path, "Add AnvilZip to user PATH"),
+        ] {
+            integration_checkbox(ui, theme, !applying, checked, label);
         }
+    });
+}
+
+fn shell_group(ui: &mut Ui, theme: &Theme, draft: &mut IntegrationConfig, applying: bool) {
+    group(ui, theme, "Shell integration", |ui| {
+        integration_checkbox(
+            ui,
+            theme,
+            !applying,
+            &mut draft.context_menu_enabled,
+            "Integrate into context menu",
+        );
+        let items_enabled = !applying && draft.context_menu_enabled;
+        let indent = Margin {
+            left: MENU_INDENT,
+            ..Margin::ZERO
+        };
+        Frame::NONE.inner_margin(indent).show(ui, |ui| {
+            ui.columns(2, |columns| {
+                for (index, item) in CONTEXT_MENU_ITEMS.iter().enumerate() {
+                    let ui = &mut columns[index % 2];
+                    let mut checked = draft.context_menu_items.contains(item.id);
+                    let response =
+                        integration_checkbox(ui, theme, items_enabled, &mut checked, item.label);
+                    if response.changed() {
+                        if checked {
+                            draft.context_menu_items.insert(item.id.to_owned());
+                        } else {
+                            draft.context_menu_items.remove(item.id);
+                        }
+                    }
+                }
+            });
+        });
     });
 }
 
@@ -453,38 +429,7 @@ fn integration_checkbox(
     checked: &mut bool,
     label: &str,
 ) -> Response {
-    let label_color = if enabled { theme.text } else { theme.text_off };
-    ui.scope(|ui| {
-        ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
-        let widgets = &mut ui.visuals_mut().widgets;
-        if *checked {
-            widgets.inactive.bg_fill = theme.accent;
-            widgets.inactive.bg_stroke = Stroke::new(1.0, theme.accent);
-            widgets.inactive.fg_stroke = Stroke::new(2.0, theme.on_accent);
-            widgets.hovered.bg_fill = theme.accent_hover;
-            widgets.hovered.bg_stroke = Stroke::new(1.0, theme.accent_hover);
-            widgets.hovered.fg_stroke = Stroke::new(2.0, theme.on_accent);
-            widgets.active.bg_fill = theme.accent_press;
-            widgets.active.bg_stroke = Stroke::new(1.0, theme.accent_press);
-            widgets.active.fg_stroke = Stroke::new(2.0, theme.on_accent);
-            let muted = theme.accent.gamma_multiply(0.45);
-            widgets.noninteractive.bg_fill = muted;
-            widgets.noninteractive.bg_stroke = Stroke::new(1.0, muted);
-            widgets.noninteractive.fg_stroke = Stroke::new(2.0, theme.on_accent);
-        } else {
-            let border = theme.text_2.gamma_multiply(0.7);
-            widgets.inactive.bg_fill = theme.control;
-            widgets.inactive.bg_stroke = Stroke::new(1.0, border);
-            widgets.hovered.bg_stroke = Stroke::new(1.0, theme.accent);
-            widgets.noninteractive.bg_fill = theme.control;
-            widgets.noninteractive.bg_stroke = Stroke::new(1.0, theme.line_strong);
-        }
-        ui.add_enabled(
-            enabled,
-            egui::Checkbox::new(checked, RichText::new(label).color(label_color)),
-        )
-    })
-    .inner
+    ui.add_enabled(enabled, |ui: &mut Ui| checkbox(ui, theme, checked, label))
 }
 
 #[cfg(test)]
@@ -496,8 +441,14 @@ mod tests {
     use crate::theme::LIGHT;
 
     #[test]
-    fn integration_tab_fits_the_settings_window() {
-        const WIDTH: f32 = 520.0;
+    fn integration_tab_fits_both_widths() {
+        // Content widths over a 1120 px and a 720 px main window.
+        for width in [758.0, 670.0] {
+            assert_fits(width);
+        }
+    }
+
+    fn assert_fits(limit: f32) {
         let mut state = IntegrationTabState {
             live: IntegrationConfig::recommended_defaults(),
             op: IntegrationOpState::Failed("registry access denied ".repeat(20)),
@@ -514,8 +465,8 @@ mod tests {
             };
             let mut output = ctx.run_ui(input, |ui| {
                 CentralPanel::default().show(ui, |ui| {
-                    ui.allocate_ui(vec2(WIDTH, 800.0), |ui| {
-                        ui.set_width(WIDTH);
+                    ui.allocate_ui(vec2(limit, 800.0), |ui| {
+                        ui.set_width(limit);
                         render_integration_body(ui, &LIGHT, &mut state, false);
                         modal_footer_right(ui, |ui| {
                             secondary_button(ui, &LIGHT, "Close", None);
@@ -527,6 +478,6 @@ mod tests {
             });
             output.textures_delta.clear();
         }
-        assert!(width <= WIDTH + 0.5, "{width}");
+        assert!(width <= limit + 0.5, "{width} > {limit}");
     }
 }

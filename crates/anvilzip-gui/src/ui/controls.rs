@@ -4,7 +4,7 @@ use egui::text::{LayoutJob, TextWrapping};
 use egui::text_edit::TextEditOutput;
 use egui::{
     Align2, ComboBox, CornerRadius, Margin, Rect, Response, Role, Sense, Separator, Stroke,
-    StrokeKind, TextEdit, TextStyle, Ui, Vec2, WidgetInfo, pos2, vec2,
+    StrokeKind, TextEdit, TextStyle, TextWrapMode, Ui, Vec2, WidgetInfo, pos2, vec2,
 };
 
 use crate::icons::Icon;
@@ -350,6 +350,75 @@ pub fn toggle(ui: &mut Ui, theme: &Theme, on: &mut bool, label: &str) -> Respons
     response
 }
 
+/// A box left of its label, which wraps or extends as the caller's `wrap_mode` says.
+pub fn checkbox(ui: &mut Ui, theme: &Theme, on: &mut bool, label: &str) -> Response {
+    let enabled = ui.is_enabled();
+    let ink = if enabled { theme.text } else { theme.text_off };
+    let side = size::CHECKBOX;
+    let text_x = side + size::BUTTON_GAP;
+    let font = TextStyle::Body.resolve(ui.style());
+    let room = (ui.available_width() - text_x).max(0.0);
+    let mut job = LayoutJob::simple_singleline(label.to_owned(), font, ink);
+    job.wrap = match ui.wrap_mode() {
+        TextWrapMode::Extend => TextWrapping::no_max_width(),
+        TextWrapMode::Wrap => TextWrapping::wrap_at_width(room),
+        TextWrapMode::Truncate => TextWrapping::truncate_at_width(room),
+    };
+    // The disabled colors are explicit, so egui's extra fade is switched off.
+    let mut painter = ui.painter().clone();
+    painter.set_opacity(1.0);
+    let galley = painter.layout_job(job);
+    let desired = vec2(
+        text_x + galley.size().x,
+        galley.size().y.max(size::ROW_COMPACT_H),
+    );
+    let (rect, mut response) = ui.allocate_exact_size(desired, Sense::click());
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    let checked = *on;
+    response.widget_info(|| WidgetInfo::selected(Role::CheckBox, enabled, checked, label));
+
+    let min = pos2(rect.min.x, rect.center().y - side / 2.0);
+    let mark = Rect::from_min_size(min, Vec2::splat(side));
+    let radius = CornerRadius::same(size::RADIUS_CHECKBOX);
+    let down = response.is_pointer_button_down_on();
+    let over = response.hovered();
+    let (fill, border) = match (enabled, checked) {
+        (false, true) => (theme.text_off, None),
+        (false, false) => (theme.control, Some(theme.text_off)),
+        (true, true) if down => (theme.accent_press, None),
+        (true, true) if over => (theme.accent_hover, None),
+        (true, true) => (theme.accent, None),
+        (true, false) if over => (theme.control, Some(theme.accent)),
+        (true, false) => (theme.control, Some(theme.text_2)),
+    };
+    painter.rect_filled(mark, radius, fill);
+    if let Some(color) = border {
+        let stroke = Stroke::new(size::STROKE, color);
+        painter.rect_stroke(mark, radius, stroke, StrokeKind::Inside);
+    }
+    if checked {
+        // The window surface stands out against the grey box in both themes.
+        let tick = if enabled {
+            theme.on_accent
+        } else {
+            theme.flyout
+        };
+        let points = [(0.22, 0.52), (0.42, 0.72), (0.78, 0.30)]
+            .map(|(x, y)| mark.min + vec2(side * x, side * y));
+        painter.line(points.to_vec(), Stroke::new(2.0, tick));
+    }
+
+    let pos = pos2(rect.min.x + text_x, rect.center().y - galley.size().y / 2.0);
+    painter.galley(pos, galley, ink);
+    if response.has_focus() {
+        paint_focus(ui, theme, rect, StrokeKind::Outside);
+    }
+    response
+}
+
 /// A chevron and a label that show or hide the section below.
 pub fn disclosure(ui: &mut Ui, theme: &Theme, open: &mut bool, label: &str) -> Response {
     let font = TextStyle::Button.resolve(ui.style());
@@ -454,6 +523,12 @@ pub fn secondary_button(
     button(ui, theme, ButtonKind::Secondary, label, trailing, true)
 }
 
+/// The quiet button set into a compact settings row.
+pub fn compact_button(ui: &mut Ui, theme: &Theme, label: &str) -> Response {
+    let height = size::CONTROL_COMPACT_H;
+    sized_button(ui, theme, ButtonKind::Secondary, label, None, true, height)
+}
+
 /// The filled button that confirms a deletion.
 pub fn danger_button(ui: &mut Ui, theme: &Theme, label: &str) -> Response {
     button(ui, theme, ButtonKind::Danger, label, None, true)
@@ -480,6 +555,19 @@ fn button(
     trailing: Option<Icon>,
     enabled: bool,
 ) -> Response {
+    let height = size::CONTROL_H;
+    sized_button(ui, theme, kind, label, trailing, enabled, height)
+}
+
+fn sized_button(
+    ui: &mut Ui,
+    theme: &Theme,
+    kind: ButtonKind,
+    label: &str,
+    trailing: Option<Icon>,
+    enabled: bool,
+    height: f32,
+) -> Response {
     let enabled = enabled && ui.is_enabled();
     let ink = match (enabled, kind) {
         (false, _) => theme.text_off,
@@ -498,7 +586,7 @@ fn button(
     } else {
         Sense::hover()
     };
-    let (rect, response) = ui.allocate_exact_size(vec2(width, size::CONTROL_H), sense);
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height), sense);
     response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label));
 
     let down = response.is_pointer_button_down_on();
