@@ -49,7 +49,7 @@ impl StandalonePhase {
     #[must_use]
     pub const fn inner_size(self) -> [f32; 2] {
         match self {
-            Self::Add => [560.0, 440.0],
+            Self::Add => [800.0, 500.0],
             Self::Extract => [560.0, 420.0],
             Self::Progress => [480.0, 220.0],
             Self::Password => [420.0, 225.0],
@@ -418,7 +418,7 @@ mod tests {
 
     #[test]
     fn standalone_phase_sizes_and_launch_mapping_match_spec() {
-        assert_eq!(StandalonePhase::Add.inner_size(), [560.0, 440.0]);
+        assert_eq!(StandalonePhase::Add.inner_size(), [800.0, 500.0]);
         assert_eq!(StandalonePhase::Extract.inner_size(), [560.0, 420.0]);
         assert_eq!(StandalonePhase::Progress.inner_size(), [480.0, 220.0]);
         assert_eq!(StandalonePhase::Password.inner_size(), [420.0, 225.0]);
@@ -832,7 +832,7 @@ mod tests {
 
         let add = GuiLaunchAction::AddInputs(vec![PathBuf::from("a.txt")]);
         assert!(add.is_standalone_shell());
-        assert_eq!(add.initial_window_size(), [560.0, 440.0]);
+        assert_eq!(add.initial_window_size(), [800.0, 500.0]);
         assert_eq!(add.min_window_size(), [380.0, 180.0]);
         assert_eq!(
             add.initial_window_title(),

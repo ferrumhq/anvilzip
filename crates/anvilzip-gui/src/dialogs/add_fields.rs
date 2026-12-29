@@ -3,15 +3,18 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use anvilzip_types::ArchiveFormat;
-use egui::{RichText, TextEdit, Ui};
+use egui::{Align, Layout, RichText, TextEdit, Ui, vec2};
 
 use super::add::{AddDialogState, CompressionPreset, is_tar_family};
+use super::add_options::{render_codec, render_switches};
+use super::settings_group::two_columns;
 use crate::file_ops::unique_archive_output_path;
 use crate::fs_model::display_clean_path;
-use crate::theme::Theme;
+use crate::theme::{Theme, size};
 use crate::ui::controls::{dropdown, option_row, password_row, segmented, text_field};
 
-const LEVEL_WIDTH: f32 = 240.0;
+/// Shared by the captions of a column, so that their fields line up.
+const LABEL_WIDTH: f32 = 100.0;
 
 /// The caption above a field.
 pub(super) fn field_label(ui: &mut Ui, theme: &Theme, text: &str) {
@@ -24,10 +27,34 @@ pub(super) fn field_note(ui: &mut Ui, theme: &Theme, text: &str) {
     ui.add(egui::Label::new(RichText::new(text).size(12.0).color(theme.text_2)).wrap());
 }
 
+/// A field with its caption to the left, on the same line.
+pub(super) fn labeled_row<R>(
+    ui: &mut Ui,
+    theme: &Theme,
+    label: &str,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    ui.horizontal(|ui| {
+        let cell = vec2(LABEL_WIDTH, size::CONTROL_H);
+        ui.allocate_ui_with_layout(cell, Layout::left_to_right(Align::Center), |ui| {
+            ui.set_min_size(cell);
+            ui.label(RichText::new(label).color(theme.text_2));
+        });
+        add(ui)
+    })
+    .inner
+}
+
+/// The format across the full width, then the codec fields beside the switches.
 pub(super) fn render_main_fields(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState) {
     render_format(ui, theme, state);
-    render_level(ui, theme, state);
-    render_password(ui, theme, state);
+    ui.add_space(12.0);
+    two_columns(ui, |left, right| {
+        render_level(left, theme, state);
+        render_codec(left, theme, state);
+        render_password(left, theme, state);
+        render_switches(right, theme, state);
+    });
 }
 
 fn render_format(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState) {
@@ -47,34 +74,36 @@ fn render_format(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState) {
 }
 
 fn render_level(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState) {
-    field_label(ui, theme, "Compression level");
     let level_enabled = state.format != ArchiveFormat::Tar;
-    let level = ui.add_enabled_ui(level_enabled, |ui| {
-        let choices: &[CompressionPreset] = match state.format {
-            ArchiveFormat::Tar => &[CompressionPreset::Store],
-            ArchiveFormat::TarZst
-            | ArchiveFormat::TarGz
-            | ArchiveFormat::TarXz
-            | ArchiveFormat::TarBz2 => &[
-                CompressionPreset::Fast,
-                CompressionPreset::Normal,
-                CompressionPreset::Maximum,
-            ],
-            _ => &[
-                CompressionPreset::Store,
-                CompressionPreset::Fast,
-                CompressionPreset::Normal,
-                CompressionPreset::Maximum,
-            ],
-        };
-        let current = state.preset.label();
-        let salt = "add_compression_level";
-        dropdown(ui, theme, salt, current, LEVEL_WIDTH, |ui| {
-            for &preset in choices {
-                if option_row(ui, theme, preset.label(), state.preset == preset) {
-                    state.set_preset(preset);
+    let level = labeled_row(ui, theme, "Level", |ui| {
+        ui.add_enabled_ui(level_enabled, |ui| {
+            let choices: &[CompressionPreset] = match state.format {
+                ArchiveFormat::Tar => &[CompressionPreset::Store],
+                ArchiveFormat::TarZst
+                | ArchiveFormat::TarGz
+                | ArchiveFormat::TarXz
+                | ArchiveFormat::TarBz2 => &[
+                    CompressionPreset::Fast,
+                    CompressionPreset::Normal,
+                    CompressionPreset::Maximum,
+                ],
+                _ => &[
+                    CompressionPreset::Store,
+                    CompressionPreset::Fast,
+                    CompressionPreset::Normal,
+                    CompressionPreset::Maximum,
+                ],
+            };
+            let current = state.preset.label();
+            let salt = "add_compression_level";
+            let width = ui.available_width();
+            dropdown(ui, theme, salt, current, width, |ui| {
+                for &preset in choices {
+                    if option_row(ui, theme, preset.label(), state.preset == preset) {
+                        state.set_preset(preset);
+                    }
                 }
-            }
+            })
         })
     });
     if !level_enabled {
@@ -85,9 +114,10 @@ fn render_level(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState) {
 }
 
 fn render_password(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState) {
-    field_label(ui, theme, "Password");
     let reveal = &mut state.reveal_password;
-    let field = password_row(ui, theme, &mut state.password, reveal, "Optional");
+    let field = labeled_row(ui, theme, "Password", |ui| {
+        password_row(ui, theme, &mut state.password, reveal, "Optional")
+    });
     if field.changed() {
         state.error = None;
     }
@@ -98,7 +128,8 @@ fn render_password(ui: &mut Ui, theme: &Theme, state: &mut AddDialogState) {
         .password(!state.reveal_password)
         .desired_width(field.rect.width())
         .hint_text("Confirm password");
-    if text_field(ui, theme, confirm).response.changed() {
+    let confirmed = labeled_row(ui, theme, "", |ui| text_field(ui, theme, confirm));
+    if confirmed.response.changed() {
         state.error = None;
     }
     render_envelope_note(ui, theme, state);
