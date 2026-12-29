@@ -12,10 +12,9 @@ use crate::fs_model::{archive_stem, display_clean_path};
 use crate::icons::Icon;
 use crate::jobs::ExtractJobSpec;
 use crate::settings::GuiSettings;
-use crate::theme::{Theme, size};
+use crate::theme::Theme;
 use crate::ui::controls::{
-    disclosure, menu_row, menu_separator, path_row, primary_button, secondary_button, segmented,
-    text_field, toggle,
+    disclosure, primary_button, secondary_button, segmented, text_field, toggle,
 };
 
 pub struct ExtractSecurityOptions {
@@ -49,8 +48,6 @@ pub struct ExtractDialogState {
     pub expected_bytes: Option<u64>,
     pub password: Option<Zeroizing<String>>,
     pub known_single_root: KnownArchiveRoot,
-    pub history: Vec<String>,
-    quick_places: Vec<(&'static str, PathBuf)>,
     pub destination: String,
     pub create_archive_subdir: bool,
     pub conflict_policy: ConflictPolicy,
@@ -63,7 +60,6 @@ pub struct ExtractDialogState {
 
 impl ExtractDialogState {
     #[must_use]
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         archive_path: PathBuf,
         format: Option<ArchiveFormat>,
@@ -71,7 +67,6 @@ impl ExtractDialogState {
         expected_bytes: Option<u64>,
         password: Option<Zeroizing<String>>,
         known_single_root: KnownArchiveRoot,
-        history: &[String],
         settings: &GuiSettings,
     ) -> Self {
         let parent = archive_path
@@ -79,19 +74,6 @@ impl ExtractDialogState {
             .filter(|p| !p.as_os_str().is_empty())
             .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
         let create_archive_subdir = entries.is_empty();
-        let mut quick_places: Vec<(&'static str, PathBuf)> = Vec::new();
-        for (label, maybe_dir) in [
-            ("Archive folder", Some(parent.clone())),
-            ("Desktop", dirs::desktop_dir()),
-            ("Downloads", dirs::download_dir()),
-        ] {
-            if let Some(dir) = maybe_dir.filter(|p| p.is_dir())
-                && !quick_places.iter().any(|(_, known)| *known == dir)
-            {
-                quick_places.push((label, dir));
-            }
-        }
-
         let offered_dir = match &settings.default_extract_dir {
             Some(dir) if dir.is_dir() => dir.clone(),
             Some(dir) => {
@@ -108,8 +90,6 @@ impl ExtractDialogState {
             expected_bytes,
             password,
             known_single_root,
-            history: history.to_vec(),
-            quick_places,
             destination: display_clean_path(&offered_dir),
             create_archive_subdir,
             conflict_policy: settings.default_conflict_policy.to_guard_policy(),
@@ -296,8 +276,8 @@ pub fn show_extract_content(
 }
 
 fn render_destination_picker(ui: &mut Ui, theme: &Theme, state: &mut ExtractDialogState) -> bool {
-    /// Room kept beside the field for `Browse...` and `Recent`.
-    const BUTTONS_WIDTH: f32 = 186.0;
+    /// Room kept beside the field for `Browse...`.
+    const BUTTONS_WIDTH: f32 = 94.0;
 
     field_label(ui, theme, "Destination folder");
     let mut submitted_enter = false;
@@ -317,7 +297,6 @@ fn render_destination_picker(ui: &mut Ui, theme: &Theme, state: &mut ExtractDial
         if secondary_button(ui, theme, "Browse...", None).clicked() {
             browse_destination(state);
         }
-        render_recent_menu(ui, theme, state);
     });
     submitted_enter
 }
@@ -337,35 +316,6 @@ fn browse_destination(state: &mut ExtractDialogState) {
         state.destination = display_clean_path(&dir);
         state.error = None;
     }
-}
-
-fn render_recent_menu(ui: &mut Ui, theme: &Theme, state: &mut ExtractDialogState) {
-    let recent = secondary_button(ui, theme, "Recent", Some(Icon::ChevronDown));
-    egui::Popup::menu(&recent)
-        .gap(f32::from(size::MENU_PAD))
-        .show(|ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            let mut picked = None;
-            for (label, dir) in &state.quick_places {
-                if menu_row(ui, theme, None, label, "", true) {
-                    picked = Some(display_clean_path(dir));
-                    ui.close();
-                }
-            }
-            if !state.history.is_empty() {
-                menu_separator(ui);
-                for entry in &state.history {
-                    if path_row(ui, theme, entry) {
-                        picked = Some(entry.clone());
-                        ui.close();
-                    }
-                }
-            }
-            if let Some(path) = picked {
-                state.destination = path;
-                state.error = None;
-            }
-        });
 }
 
 /// The smart subfolder switch and the single line saying where the files will land.
@@ -442,7 +392,6 @@ mod tests {
             None,
             None,
             known_single_root,
-            &["/prev/out".to_owned()],
             &GuiSettings::default(),
         )
     }
@@ -458,7 +407,6 @@ mod tests {
                 None,
                 None,
                 KnownArchiveRoot::Unknown,
-                &[],
                 &GuiSettings {
                     default_extract_dir: Some(folder),
                     ..GuiSettings::default()

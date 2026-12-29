@@ -355,7 +355,6 @@ impl AnvilZipApp {
             target.expected_bytes,
             target.password,
             target.known_single_root,
-            &self.settings.extract_history,
             &self.settings,
         ));
     }
