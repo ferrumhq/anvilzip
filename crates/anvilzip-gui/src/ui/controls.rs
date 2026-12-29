@@ -93,7 +93,7 @@ fn paint_row(ui: &mut Ui, theme: &Theme, row: &Row<'_>) -> Response {
             .painter()
             .layout_no_wrap(row.label.to_owned(), font.clone(), ink);
         let natural = 2.0 * size::CONTROL_PAD + icon_w + label.size().x + shortcut_w;
-        natural.min(ui.available_width()).min(size::ROW_MAX_W)
+        natural.min(size::ROW_MAX_W)
     } else {
         ui.available_width()
     };
@@ -628,4 +628,60 @@ pub fn text_field(ui: &mut Ui, theme: &Theme, edit: TextEdit<'_>) -> TextEditOut
         paint_focus(ui, theme, output.response.rect, StrokeKind::Inside);
     }
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput, Rect, vec2};
+
+    use super::*;
+    use crate::theme::LIGHT;
+
+    #[test]
+    fn dropdown_menu_is_wide_enough_for_its_longest_row() {
+        let ctx = Context::default();
+        LIGHT.apply_to_ctx(&ctx, false);
+        let mut button = Rect::NOTHING;
+        let mut row = (0.0_f32, 0.0_f32);
+        let mut run = |events: Vec<Event>| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 400.0))),
+                events,
+                ..RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                // Narrower than its longest choice, like the theme list in `Settings`.
+                button = dropdown(ui, &LIGHT, "theme", "System", 40.0, |ui| {
+                    let font = TextStyle::Button.resolve(ui.style());
+                    let label = ui
+                        .painter()
+                        .layout_no_wrap("System".to_owned(), font, LIGHT.text);
+                    let needed = 3.0 * size::CONTROL_PAD + size::MENU_ICON + label.size().x;
+                    option_row(ui, &LIGHT, "System", true);
+                    row = (ui.min_rect().width(), needed);
+                })
+                .rect;
+            });
+            output.textures_delta.clear();
+            button
+        };
+        let center = run(Vec::new()).center();
+        for pressed in [true, false] {
+            run(vec![
+                Event::PointerMoved(center),
+                Event::PointerButton {
+                    pos: center,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+        }
+        for _ in 0..3 {
+            run(Vec::new());
+        }
+        let (width, needed) = row;
+        assert!(needed > 0.0, "the menu never opened");
+        assert!(width + 0.5 >= needed, "menu {width} < row {needed}");
+    }
 }
