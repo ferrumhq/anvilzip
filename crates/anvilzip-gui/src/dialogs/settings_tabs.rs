@@ -6,7 +6,7 @@ use egui::{
 };
 
 use super::add_fields::field_note;
-use super::settings_group::{GROUP_GAP, check_row, group, row};
+use super::settings_group::{CONTROL_ROW_H, GROUP_GAP, check_row, control_row, group, row};
 use crate::fs_model::display_clean_path;
 use crate::pack::max_pack_threads;
 use crate::settings::{
@@ -31,8 +31,8 @@ pub(super) fn render_archives(ui: &mut Ui, theme: &Theme, settings: &mut GuiSett
 
 /// A label in a fixed column with its control right after it.
 fn labeled<R>(ui: &mut Ui, theme: &Theme, label: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
-    row(ui, |ui| {
-        let column = vec2(LABEL_W, size::ROW_H);
+    control_row(ui, |ui| {
+        let column = vec2(LABEL_W, CONTROL_ROW_H);
         ui.allocate_ui_with_layout(column, Layout::left_to_right(Align::Center), |ui| {
             ui.set_min_width(LABEL_W);
             ui.add(Label::new(RichText::new(label).color(theme.text)).truncate());
@@ -103,7 +103,7 @@ pub(super) fn render_appearance(
     settings: &mut GuiSettings,
     system_accent: Option<Color32>,
 ) -> bool {
-    group(ui, theme, "Appearance", |ui| {
+    group(ui, theme, None, |ui| {
         let mut changed = labeled(ui, theme, "Theme", |ui| {
             choice(
                 ui,
@@ -143,7 +143,7 @@ pub(super) fn render_appearance(
 }
 
 pub(super) fn render_files(ui: &mut Ui, theme: &Theme, settings: &mut GuiSettings) -> bool {
-    group(ui, theme, "Files", |ui| {
+    group(ui, theme, None, |ui| {
         let mut changed = false;
         for (on, label) in [
             (
@@ -175,7 +175,7 @@ pub(super) fn render_files(ui: &mut Ui, theme: &Theme, settings: &mut GuiSetting
 }
 
 fn archiving_group(ui: &mut Ui, theme: &Theme, settings: &mut GuiSettings) -> bool {
-    group(ui, theme, "Archiving", |ui| {
+    group(ui, theme, Some("Archiving"), |ui| {
         let mut changed = labeled(ui, theme, "Default archive format", |ui| {
             choice(
                 ui,
@@ -219,7 +219,7 @@ fn archiving_group(ui: &mut Ui, theme: &Theme, settings: &mut GuiSettings) -> bo
 }
 
 fn extraction_group(ui: &mut Ui, theme: &Theme, settings: &mut GuiSettings) -> bool {
-    group(ui, theme, "Extraction", |ui| {
+    group(ui, theme, Some("Extraction"), |ui| {
         row(ui, |ui| {
             ui.label(RichText::new("Default destination folder").color(theme.text));
         });
@@ -249,7 +249,7 @@ fn extraction_group(ui: &mut Ui, theme: &Theme, settings: &mut GuiSettings) -> b
 }
 
 fn default_folder_row(ui: &mut Ui, theme: &Theme, settings: &mut GuiSettings) -> bool {
-    row(ui, |ui| {
+    control_row(ui, |ui| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let mut changed = false;
             let has_dir = settings.default_extract_dir.is_some();

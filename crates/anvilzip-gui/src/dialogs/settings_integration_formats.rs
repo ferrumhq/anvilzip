@@ -18,7 +18,7 @@ pub(super) fn formats_group(
     others_open: &mut bool,
     applying: bool,
 ) {
-    group(ui, theme, "Associate AnvilZip with", |ui| {
+    group(ui, theme, Some("Associate AnvilZip with"), |ui| {
         row(ui, |ui| {
             ui.add_enabled_ui(!applying, |ui| {
                 let select = compact_button(ui, theme, "Select All");
