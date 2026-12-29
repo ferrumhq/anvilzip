@@ -20,7 +20,9 @@ mod theme;
 mod ui;
 mod viewer;
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
+use std::path::Path;
 use std::process::ExitCode;
 
 use egui::ViewportBuilder;
@@ -50,7 +52,28 @@ fn main() -> ExitCode {
                 }
             };
         }
-        Ok(StartupMode::ApplyIntegration(config)) => {
+        Ok(StartupMode::ListUnownedTypes { formats, output }) => {
+            return match write_unowned_types(&formats, &output) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    warn!(error = %err, "failed to list default apps");
+                    eprintln!("failed to list default apps: {err}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        Ok(StartupMode::ApplyIntegration {
+            mut config,
+            keep_foreign,
+        }) => {
+            if keep_foreign {
+                config.kept_extensions =
+                    anvilzip_sandbox::unowned_extensions(&config.associated_formats)
+                        .into_iter()
+                        .filter(|found| found.holder.is_some())
+                        .map(|found| found.extension)
+                        .collect();
+            }
             return match std::env::current_exe() {
                 Ok(exe) => match anvilzip_sandbox::apply_integration(&exe, &config) {
                     Ok(_report) => ExitCode::SUCCESS,
@@ -146,4 +169,18 @@ fn run_gui(launch_action: launch::GuiLaunchAction) -> ExitCode {
     }
 
     ExitCode::SUCCESS
+}
+
+/// Writes one `extension<TAB>holder` line per type `AnvilZip` does not open, for the installer.
+/// The holder is empty when no other app is set up. The byte order mark makes the file UTF-8.
+fn write_unowned_types(formats: &BTreeSet<String>, output: &Path) -> std::io::Result<()> {
+    let mut report = String::from('\u{feff}');
+    for found in anvilzip_sandbox::unowned_extensions(formats) {
+        report.push_str(found.extension);
+        report.push('\t');
+        let holder = found.holder.unwrap_or_default();
+        report.extend(holder.chars().filter(|c| !c.is_control()));
+        report.push_str("\r\n");
+    }
+    std::fs::write(output, report)
 }

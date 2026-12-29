@@ -29,6 +29,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 use windows_sys::core::{BOOL, GUID, HRESULT, PCWSTR, PWSTR};
 
+mod defaults;
+
+pub use defaults::unowned_extensions;
+
 use super::{
     CONTEXT_MENU_ITEMS, FORMAT_ASSOC_GROUPS, IntegrationApplyReport, IntegrationConfig,
     add_dir_to_path_value, archive_applies_to_aqs, path_contains_dir, remove_dir_from_path_value,
@@ -642,7 +646,9 @@ fn apply_file_associations(
             for ext in group.extensions {
                 let ext_path = scoped_key(base_subkey, &format!(r"Software\Classes\{ext}"));
                 let ext_key = create_key(&ext_path)?;
-                claim_extension(&ext_key, group.prog_id)?;
+                if !config.kept_extensions.contains(ext) {
+                    claim_extension(&ext_key, group.prog_id)?;
+                }
 
                 let owp_key = create_key(&format!(r"{ext_path}\OpenWithProgids"))?;
                 set_string_value(&owp_key, Some(group.prog_id), "", REG_SZ)?;
@@ -1130,6 +1136,32 @@ mod tests {
         apply(&IntegrationConfig::empty());
         assert_eq!(read(None).as_deref(), Some("Later.zip"));
         assert_eq!(read(Some("AnvilZipPreviousProgId")), None);
+    }
+
+    #[test]
+    fn windows_kept_extensions_are_registered_without_taking_the_default() {
+        let reg = ScopedTestReg::new();
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let shortcuts = temp_shortcuts(temp.path());
+        let exe_path = temp.path().join("anvilzip.exe");
+        let mut config = IntegrationConfig::empty();
+        config.associated_formats.insert("zip".to_owned());
+        config.kept_extensions.insert(".zip");
+
+        apply_integration_in(&reg.base_subkey, &shortcuts, &exe_path, &config, false)
+            .expect("apply");
+
+        let default_of = |ext: &str| {
+            let path = scoped_key(&reg.base_subkey, &format!(r"Software\Classes\{ext}"));
+            let key = open_key(&path, KEY_QUERY_VALUE)
+                .expect("open")
+                .expect("extension key");
+            query_string_value(&key, None).expect("query")
+        };
+        assert_eq!(default_of(".zip"), None);
+        assert_eq!(default_of(".zipx").as_deref(), Some("AnvilZip.zip"));
+        let open_with = scoped_key(&reg.base_subkey, r"Software\Classes\.zip\OpenWithProgids");
+        assert!(open_key(&open_with, KEY_READ).expect("open").is_some());
     }
 
     #[test]
