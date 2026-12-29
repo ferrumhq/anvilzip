@@ -33,7 +33,7 @@ RestartApplications=no
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
-WizardSizePercent=125,120
+WizardSizePercent=125,130
 OutputBaseFilename=AnvilZip-Setup-x64
 
 [Languages]
@@ -50,20 +50,21 @@ Filename: "{app}\anvilzip.exe"; Parameters: "--remove-integration"; Flags: runhi
 
 [Code]
 const
-  FORMAT_COUNT = 8;
-  EXTRA_COUNT = 17;
+  FORMAT_COUNT = 25;
+  DEFAULT_FORMAT_COUNT = 8;
+  FORMAT_COLUMNS = 3;
   MENU_COUNT = 7;
+  REPOSITORY_URL = 'https://github.com/ferrumhq/anvilzip';
+  // `AnvilZip` is the value name the integration engine writes under RegisteredApplications.
+  DEFAULT_APPS_URI = 'ms-settings:defaultapps?registeredAppUser=AnvilZip';
 
 var
   IsUpgrade: Boolean;
   IntegrationPage: TWizardPage;
   FinishPage: TWizardPage;
-  FormatIds: array[0..7] of String;
-  FormatLabels: array[0..7] of String;
-  FormatDefaults: array[0..7] of Boolean;
-  FormatChecks: array[0..7] of TNewCheckBox;
-  ExtraIds: array[0..16] of String;
-  ExtraSelected: array[0..16] of Boolean;
+  FormatIds: array[0..24] of String;
+  FormatLabels: array[0..24] of String;
+  FormatChecks: array[0..24] of TNewCheckBox;
   MenuIds: array[0..6] of String;
   MenuLabels: array[0..6] of String;
   MenuSelected: array[0..6] of Boolean;
@@ -72,7 +73,10 @@ var
   AddToPathCheck: TNewCheckBox;
   ContextMenuCheck: TNewCheckBox;
   ContextMenuItemsButton: TNewButton;
-  FinishPathLabel: TNewStaticText;
+  FinishTextLabel: TNewStaticText;
+  DefaultAppsButton: TNewButton;
+  // Selected types Windows will not hand over without the user's confirmation.
+  PendingTypes: String;
 
 function HasCmdSwitch(const Switch: String): Boolean;
 var
@@ -114,41 +118,39 @@ begin
   Header.Font.Style := [fsBold];
 end;
 
-procedure InitFormatData;
+procedure SetFormat(Index: Integer; const Id, Caption: String);
 begin
-  FormatIds[0] := 'zip';        FormatLabels[0] := 'ZIP';             FormatDefaults[0] := True;
-  FormatIds[1] := '7z';         FormatLabels[1] := '7Z';              FormatDefaults[1] := True;
-  FormatIds[2] := 'rar';        FormatLabels[2] := 'RAR';             FormatDefaults[2] := True;
-  FormatIds[3] := 'tar_zst';    FormatLabels[3] := 'TAR.ZST / ZST';   FormatDefaults[3] := True;
-  FormatIds[4] := 'tar_gz';     FormatLabels[4] := 'TAR.GZ / GZ';     FormatDefaults[4] := True;
-  FormatIds[5] := 'tar_xz';     FormatLabels[5] := 'TAR.XZ / XZ';     FormatDefaults[5] := True;
-  FormatIds[6] := 'tar_bz2';    FormatLabels[6] := 'TAR.BZ2 / BZ2';   FormatDefaults[6] := True;
-  FormatIds[7] := 'tar';        FormatLabels[7] := 'TAR';             FormatDefaults[7] := True;
+  FormatIds[Index] := Id;
+  FormatLabels[Index] := Caption;
 end;
 
-procedure InitExtraFormatData;
-var
-  I: Integer;
+procedure InitFormatData;
 begin
-  ExtraIds[0] := 'jar';
-  ExtraIds[1] := 'war';
-  ExtraIds[2] := 'ear';
-  ExtraIds[3] := 'apk';
-  ExtraIds[4] := 'aab';
-  ExtraIds[5] := 'ipa';
-  ExtraIds[6] := 'xpi';
-  ExtraIds[7] := 'crx';
-  ExtraIds[8] := 'whl';
-  ExtraIds[9] := 'nupkg';
-  ExtraIds[10] := 'vsix';
-  ExtraIds[11] := 'cbz';
-  ExtraIds[12] := 'cb7';
-  ExtraIds[13] := 'cbr';
-  ExtraIds[14] := 'pk3';
-  ExtraIds[15] := 'pk4';
-  ExtraIds[16] := 'love';
-  for I := 0 to EXTRA_COUNT - 1 do
-    ExtraSelected[I] := False;
+  SetFormat(0, 'zip', 'ZIP');
+  SetFormat(1, '7z', '7Z');
+  SetFormat(2, 'rar', 'RAR');
+  SetFormat(3, 'tar', 'TAR');
+  SetFormat(4, 'tar_gz', 'GZ');
+  SetFormat(5, 'tar_bz2', 'BZ2');
+  SetFormat(6, 'tar_xz', 'XZ');
+  SetFormat(7, 'tar_zst', 'ZST');
+  SetFormat(8, 'jar', 'JAR');
+  SetFormat(9, 'war', 'WAR');
+  SetFormat(10, 'ear', 'EAR');
+  SetFormat(11, 'apk', 'APK');
+  SetFormat(12, 'aab', 'AAB');
+  SetFormat(13, 'ipa', 'IPA');
+  SetFormat(14, 'xpi', 'XPI');
+  SetFormat(15, 'crx', 'CRX');
+  SetFormat(16, 'whl', 'WHL');
+  SetFormat(17, 'nupkg', 'NUPKG');
+  SetFormat(18, 'vsix', 'VSIX');
+  SetFormat(19, 'cbz', 'CBZ');
+  SetFormat(20, 'cb7', 'CB7');
+  SetFormat(21, 'cbr', 'CBR');
+  SetFormat(22, 'pk3', 'PK3');
+  SetFormat(23, 'pk4', 'PK4');
+  SetFormat(24, 'love', 'LOVE');
 end;
 
 procedure InitContextMenuData;
@@ -171,20 +173,10 @@ begin
   for I := 0 to FORMAT_COUNT - 1 do
   begin
     if not FormatChecks[I].Checked then
-    begin
-      AllChecked := False;
-      Break;
-    end;
-  end;
-  for I := 0 to EXTRA_COUNT - 1 do
-  begin
-    if not ExtraSelected[I] then
       AllChecked := False;
   end;
   for I := 0 to FORMAT_COUNT - 1 do
     FormatChecks[I].Checked := not AllChecked;
-  for I := 0 to EXTRA_COUNT - 1 do
-    ExtraSelected[I] := not AllChecked;
 end;
 
 procedure ContextMenuEnabledClick(Sender: TObject);
@@ -264,106 +256,29 @@ begin
   end;
 end;
 
-procedure ShowOtherFormatsDialog(Sender: TObject);
-var
-  Form: TSetupForm;
-  HintLabel: TNewStaticText;
-  DialogChecks: array[0..16] of TNewCheckBox;
-  OkButton, CancelButton: TNewButton;
-  ColW, I: Integer;
-begin
-#if VER >= 0x06060000
-  Form := CreateCustomForm(300, 232, False, False);
-#else
-  Form := CreateCustomForm;
-  Form.ClientWidth := ScaleX(300);
-  Form.ClientHeight := ScaleY(232);
-#endif
-  try
-    Form.Caption := 'Other formats';
-
-    HintLabel := TNewStaticText.Create(Form);
-    HintLabel.Parent := Form;
-    HintLabel.Caption := 'Select more file types to open with AnvilZip:';
-    HintLabel.Left := ScaleX(14);
-    HintLabel.Top := ScaleY(12);
-
-    ColW := (Form.ClientWidth - ScaleX(36)) div 3;
-    for I := 0 to EXTRA_COUNT - 1 do
-    begin
-      DialogChecks[I] := TNewCheckBox.Create(Form);
-      DialogChecks[I].Parent := Form;
-      DialogChecks[I].Caption := '.' + ExtraIds[I];
-      DialogChecks[I].Checked := ExtraSelected[I];
-      DialogChecks[I].Left := ScaleX(18) + (I mod 3) * ColW;
-      DialogChecks[I].Top := ScaleY(38 + (I div 3) * 24);
-      DialogChecks[I].Width := ColW;
-      DialogChecks[I].Height := ScaleY(19);
-    end;
-
-    OkButton := TNewButton.Create(Form);
-    OkButton.Parent := Form;
-    OkButton.Caption := 'OK';
-    OkButton.ModalResult := mrOk;
-    OkButton.Default := True;
-    OkButton.Width := ScaleX(75);
-    OkButton.Height := ScaleY(24);
-    OkButton.Top := Form.ClientHeight - ScaleY(36);
-    OkButton.Left := Form.ClientWidth - ScaleX(170);
-
-    CancelButton := TNewButton.Create(Form);
-    CancelButton.Parent := Form;
-    CancelButton.Caption := 'Cancel';
-    CancelButton.ModalResult := mrCancel;
-    CancelButton.Cancel := True;
-    CancelButton.Width := ScaleX(75);
-    CancelButton.Height := ScaleY(24);
-    CancelButton.Top := OkButton.Top;
-    CancelButton.Left := Form.ClientWidth - ScaleX(88);
-
-#if VER >= 0x06060000
-    Form.FlipAndCenterIfNeeded(True, WizardForm, False);
-#else
-    Form.FlipSizeAndCenterIfNeeded(True, WizardForm, False);
-#endif
-
-    if Form.ShowModal = mrOk then
-    begin
-      for I := 0 to EXTRA_COUNT - 1 do
-        ExtraSelected[I] := DialogChecks[I].Checked;
-    end;
-  finally
-    Form.Free;
-  end;
-end;
-
-function BuildApplyIntegrationParams: String;
+function SelectedFormats: String;
 var
   I: Integer;
-  FormatsCsv, MenuCsv: String;
 begin
-  FormatsCsv := '';
+  Result := '';
   for I := 0 to FORMAT_COUNT - 1 do
   begin
     if FormatChecks[I].Checked then
     begin
-      if FormatsCsv <> '' then
-        FormatsCsv := FormatsCsv + ',';
-      FormatsCsv := FormatsCsv + FormatIds[I];
+      if Result <> '' then
+        Result := Result + ',';
+      Result := Result + FormatIds[I];
     end;
   end;
-  for I := 0 to EXTRA_COUNT - 1 do
-  begin
-    if ExtraSelected[I] then
-    begin
-      if FormatsCsv <> '' then
-        FormatsCsv := FormatsCsv + ',';
-      FormatsCsv := FormatsCsv + ExtraIds[I];
-    end;
-  end;
-  if FormatsCsv = '' then
-    FormatsCsv := 'none';
+  if Result = '' then
+    Result := 'none';
+end;
 
+function BuildApplyIntegrationParams(KeepOtherApps: Boolean): String;
+var
+  I: Integer;
+  MenuCsv: String;
+begin
   MenuCsv := '';
   if ContextMenuCheck.Checked then
   begin
@@ -380,7 +295,9 @@ begin
   if MenuCsv = '' then
     MenuCsv := 'none';
 
-  Result := '--apply-integration --formats ' + FormatsCsv;
+  Result := '--apply-integration --formats ' + SelectedFormats;
+  if KeepOtherApps then
+    Result := Result + ' --keep-foreign-defaults';
   if DesktopCheck.Checked then
     Result := Result + ' --desktop-shortcut';
   if StartMenuCheck.Checked then
@@ -390,11 +307,159 @@ begin
   Result := Result + ' --context-menu ' + MenuCsv;
 end;
 
+function RunAnvilZip(const Params: String; var ResultCode: Integer): Boolean;
+begin
+  ResultCode := -1;
+  Result :=
+    ExecAsOriginalUser(
+      ExpandConstant('{app}\anvilzip.exe'),
+      Params,
+      '',
+      SW_HIDE,
+      ewWaitUntilTerminated,
+      ResultCode
+    ) and (ResultCode = 0);
+end;
+
+// Each report line is `extension<TAB>app`, one per selected type AnvilZip does not open. The app
+// is empty when no other app is set up for the type.
+function ListUnownedTypes(var Lines: TArrayOfString): Boolean;
+var
+  ReportPath: String;
+  ResultCode: Integer;
+begin
+  ReportPath := ExpandConstant('{tmp}\unowned-types.txt');
+  DeleteFile(ReportPath);
+  Result :=
+    RunAnvilZip('--list-unowned-types ' + SelectedFormats + ' "' + ReportPath + '"', ResultCode)
+    and LoadStringsFromFile(ReportPath, Lines);
+end;
+
+function ParseUnownedType(const Line: String; var Extension, AppName: String): Boolean;
+var
+  Separator: Integer;
+begin
+  Separator := Pos(#9, Line);
+  Result := Separator > 0;
+  if Result then
+  begin
+    Extension := Copy(Line, 1, Separator - 1);
+    AppName := Copy(Line, Separator + 1, Length(Line));
+  end;
+end;
+
+function AppendItem(const List, Item: String): String;
+begin
+  if List = '' then
+    Result := Item
+  else
+    Result := List + ', ' + Item;
+end;
+
+// One `app: extensions` line for every app that is set up for a selected type.
+function SummarizeHolders(const Lines: TArrayOfString): String;
+var
+  I, J, Count: Integer;
+  Extension, AppName: String;
+  Apps, Extensions: TArrayOfString;
+begin
+  Count := 0;
+  SetArrayLength(Apps, GetArrayLength(Lines));
+  SetArrayLength(Extensions, GetArrayLength(Lines));
+  for I := 0 to GetArrayLength(Lines) - 1 do
+  begin
+    if ParseUnownedType(Lines[I], Extension, AppName) and (AppName <> '') then
+    begin
+      J := 0;
+      while (J < Count) and (CompareText(Apps[J], AppName) <> 0) do
+        J := J + 1;
+      if J = Count then
+      begin
+        Apps[J] := AppName;
+        Extensions[J] := '';
+        Count := Count + 1;
+      end;
+      Extensions[J] := AppendItem(Extensions[J], Extension);
+    end;
+  end;
+
+  Result := '';
+  for J := 0 to Count - 1 do
+    Result := Result + Apps[J] + ':  ' + Extensions[J] + #13#10;
+end;
+
+// Other apps keep their types unless the user agrees to replace them.
+function AskToKeepOtherApps: Boolean;
+var
+  Lines: TArrayOfString;
+  Summary: String;
+begin
+  Result := False;
+  if SelectedFormats = 'none' then
+    Exit;
+
+  if not ListUnownedTypes(Lines) then
+  begin
+    MsgBox(
+      'Setup could not check which apps are set up for these types, so it leaves them unchanged.',
+      mbInformation,
+      MB_OK
+    );
+    Result := True;
+    Exit;
+  end;
+
+  Summary := SummarizeHolders(Lines);
+  if Summary = '' then
+    Exit;
+
+  Result := MsgBox(
+    'Other apps are already set up for some of the selected types:' + #13#10#13#10 +
+    Summary + #13#10 +
+    'Replace them with AnvilZip?' + #13#10#13#10 +
+    'No keeps those apps. Everything else you selected still applies.',
+    mbConfirmation,
+    MB_YESNO or MB_DEFBUTTON2
+  ) <> IDYES;
+end;
+
+// The types still not opened by AnvilZip once integration is applied, shortened for one screen.
+function ListPendingTypes(KeptOtherApps: Boolean): String;
+var
+  Lines: TArrayOfString;
+  I, Count, Shown: Integer;
+  Extension, AppName: String;
+begin
+  Result := '';
+  if (SelectedFormats = 'none') or not ListUnownedTypes(Lines) then
+    Exit;
+
+  Count := 0;
+  Shown := 0;
+  for I := 0 to GetArrayLength(Lines) - 1 do
+  begin
+    if ParseUnownedType(Lines[I], Extension, AppName) then
+    begin
+      if not (KeptOtherApps and (AppName <> '')) then
+      begin
+        Count := Count + 1;
+        if Shown < 8 then
+        begin
+          Result := AppendItem(Result, Extension);
+          Shown := Shown + 1;
+        end;
+      end;
+    end;
+  end;
+  if Count > Shown then
+    Result := Result + ' and ' + IntToStr(Count - Shown) + ' more';
+end;
+
 procedure CreateIntegrationPage;
 var
   SurfaceW, SurfaceH, Gap, LeftW, RightLeft, RightW: Integer;
-  InfoH, InfoTop, MainH, ColGap, ColW, ShellTop, I, Col, Row: Integer;
-  ToggleAllButton, OtherFormatsButton: TNewButton;
+  InfoH, InfoTop, MainH, ColW, RowH, Rows, ShellTop, I: Integer;
+  ToggleAllButton: TNewButton;
   InfoBevel: TBevel;
   InfoLabel: TNewStaticText;
 begin
@@ -410,36 +475,26 @@ begin
   LeftW := (SurfaceW - Gap) * 49 div 100;
   RightLeft := LeftW + Gap;
   RightW := SurfaceW - RightLeft;
-  InfoH := ScaleY(46);
+  InfoH := ScaleY(76);
   InfoTop := SurfaceH - InfoH;
   MainH := InfoTop - ScaleY(8);
 
   CreateGroupFrame(IntegrationPage.Surface, 'Associate AnvilZip with', 0, 0, LeftW, MainH);
 
-  ColGap := ScaleX(8);
-  ColW := (LeftW - ScaleX(24) - ColGap) div 2;
+  ColW := (LeftW - ScaleX(16)) div FORMAT_COLUMNS;
+  Rows := (FORMAT_COUNT + FORMAT_COLUMNS - 1) div FORMAT_COLUMNS;
+  RowH := (MainH - ScaleY(62)) div Rows;
   for I := 0 to FORMAT_COUNT - 1 do
   begin
     FormatChecks[I] := TNewCheckBox.Create(WizardForm);
     FormatChecks[I].Parent := IntegrationPage.Surface;
     FormatChecks[I].Caption := FormatLabels[I];
-    FormatChecks[I].Checked := FormatDefaults[I];
+    FormatChecks[I].Checked := I < DEFAULT_FORMAT_COUNT;
+    FormatChecks[I].Left := ScaleX(10) + (I div Rows) * ColW;
+    FormatChecks[I].Top := ScaleY(22) + (I mod Rows) * RowH;
+    FormatChecks[I].Width := ColW - ScaleX(4);
     FormatChecks[I].Height := ScaleY(19);
-    Col := I mod 2;
-    Row := I div 2;
-    FormatChecks[I].Left := ScaleX(12) + Col * (ColW + ColGap);
-    FormatChecks[I].Top := ScaleY(24 + Row * 25);
-    FormatChecks[I].Width := ColW;
   end;
-
-  OtherFormatsButton := TNewButton.Create(WizardForm);
-  OtherFormatsButton.Parent := IntegrationPage.Surface;
-  OtherFormatsButton.Caption := 'Other formats...';
-  OtherFormatsButton.Left := ScaleX(12);
-  OtherFormatsButton.Top := ScaleY(24 + 4 * 25);
-  OtherFormatsButton.Width := ScaleX(120);
-  OtherFormatsButton.Height := ScaleY(23);
-  OtherFormatsButton.OnClick := @ShowOtherFormatsDialog;
 
   ToggleAllButton := TNewButton.Create(WizardForm);
   ToggleAllButton.Parent := IntegrationPage.Surface;
@@ -525,53 +580,88 @@ begin
   InfoLabel.Width := SurfaceW - ScaleX(20);
   InfoLabel.Height := InfoH - ScaleY(14);
   InfoLabel.Caption :=
-    'Applies per-user in HKCU without admin rights. You can change these options anytime in AnvilZip -> Settings -> Integration.';
+    'These options integrate AnvilZip with Windows for your account, without admin rights. ' +
+    'Select the archive types AnvilZip opens by default; if another app opens one of them now, ' +
+    'Setup asks before changing anything. "Interface" adds shortcuts, "Shell integration" adds ' +
+    'commands to the Explorer context menu. All of this can be changed later in ' +
+    'Settings -> Integration.';
+end;
+
+procedure OpenTarget(const Target, Params: String);
+var
+  ErrorCode: Integer;
+begin
+  if not ShellExecAsOriginalUser('open', Target, Params, '', SW_SHOWNORMAL, ewNoWait, ErrorCode) then
+    MsgBox(SysErrorMessage(ErrorCode), mbError, MB_OK);
 end;
 
 procedure LaunchAppClick(Sender: TObject);
-var
-  ErrorCode: Integer;
 begin
-  ShellExecAsOriginalUser(
-    'open',
-    ExpandConstant('{app}\anvilzip.exe'),
-    '',
-    ExpandConstant('{app}'),
-    SW_SHOWNORMAL,
-    ewNoWait,
-    ErrorCode
-  );
+  OpenTarget(ExpandConstant('{app}\anvilzip.exe'), '');
   WizardForm.NextButton.OnClick(WizardForm.NextButton);
 end;
 
-procedure OpenFolderClick(Sender: TObject);
-var
-  ErrorCode: Integer;
+procedure WhatsNewClick(Sender: TObject);
 begin
-  ShellExecAsOriginalUser('open', ExpandConstant('{app}'), '', '', SW_SHOWNORMAL, ewNoWait, ErrorCode);
+  OpenTarget(REPOSITORY_URL + '/releases', '');
+end;
+
+procedure HelpClick(Sender: TObject);
+begin
+  OpenTarget(REPOSITORY_URL + '#readme', '');
+end;
+
+procedure LicenseClick(Sender: TObject);
+begin
+  OpenTarget(ExpandConstant('{sys}\notepad.exe'), ExpandConstant('"{app}\LICENSE-MIT"'));
+end;
+
+procedure OpenFolderClick(Sender: TObject);
+begin
+  OpenTarget(ExpandConstant('{app}'), '');
 end;
 
 procedure OpenGitHubClick(Sender: TObject);
-var
-  ErrorCode: Integer;
 begin
-  ShellExecAsOriginalUser(
-    'open',
-    'https://github.com/ferrumhq/anvilzip',
-    '',
-    '',
-    SW_SHOWNORMAL,
-    ewNoWait,
-    ErrorCode
-  );
+  OpenTarget(REPOSITORY_URL, '');
+end;
+
+procedure DefaultAppsClick(Sender: TObject);
+begin
+  OpenTarget(DEFAULT_APPS_URI, '');
+end;
+
+procedure AddFrame(Top, Height: Integer);
+var
+  Bevel: TBevel;
+begin
+  Bevel := TBevel.Create(WizardForm);
+  Bevel.Parent := FinishPage.Surface;
+  Bevel.Left := 0;
+  Bevel.Top := Top;
+  Bevel.Width := FinishPage.SurfaceWidth;
+  Bevel.Height := Height;
+  Bevel.Shape := bsFrame;
+end;
+
+function AddFinishButton(const Caption: String; Column, Top: Integer): TNewButton;
+var
+  Gap: Integer;
+begin
+  Gap := ScaleX(6);
+  Result := TNewButton.Create(WizardForm);
+  Result.Parent := FinishPage.Surface;
+  Result.Caption := Caption;
+  Result.Width := (FinishPage.SurfaceWidth - 2 * Gap) div 3;
+  Result.Left := Column * (Result.Width + Gap);
+  Result.Top := Top;
+  Result.Height := ScaleY(26);
 end;
 
 procedure CreateFinishPage;
 var
-  SurfaceW, CardH, BtnTop: Integer;
-  CardBevel: TBevel;
-  Win11HintLabel, SettingsNoteLabel: TNewStaticText;
-  LaunchBtn, FolderBtn, GitHubBtn: TNewButton;
+  TextH, DefaultsTop, GridTop, ThanksTop, ThanksH: Integer;
+  ThanksLabel: TNewStaticText;
 begin
   FinishPage := CreateCustomPage(
     IntegrationPage.ID,
@@ -579,77 +669,56 @@ begin
     'AnvilZip has been installed on your computer.'
   );
 
-  SurfaceW := FinishPage.SurfaceWidth;
-  CardH := ScaleY(172);
+  ThanksH := ScaleY(44);
+  ThanksTop := FinishPage.SurfaceHeight - ThanksH;
+  GridTop := ThanksTop - ScaleY(68);
+  DefaultsTop := GridTop - ScaleY(34);
+  TextH := DefaultsTop - ScaleY(8);
 
-  CardBevel := TBevel.Create(WizardForm);
-  CardBevel.Parent := FinishPage.Surface;
-  CardBevel.Left := 0;
-  CardBevel.Top := ScaleY(4);
-  CardBevel.Width := SurfaceW;
-  CardBevel.Height := CardH;
-  CardBevel.Shape := bsFrame;
+  AddFrame(0, TextH);
+  FinishTextLabel := TNewStaticText.Create(WizardForm);
+  FinishTextLabel.Parent := FinishPage.Surface;
+  FinishTextLabel.AutoSize := False;
+  FinishTextLabel.WordWrap := True;
+  FinishTextLabel.Left := ScaleX(14);
+  FinishTextLabel.Top := ScaleY(12);
+  FinishTextLabel.Width := FinishPage.SurfaceWidth - ScaleX(28);
+  FinishTextLabel.Height := TextH - ScaleY(18);
 
-  FinishPathLabel := TNewStaticText.Create(WizardForm);
-  FinishPathLabel.Parent := FinishPage.Surface;
-  FinishPathLabel.AutoSize := False;
-  FinishPathLabel.WordWrap := True;
-  FinishPathLabel.Font.Style := [fsBold];
-  FinishPathLabel.Left := ScaleX(14);
-  FinishPathLabel.Top := ScaleY(18);
-  FinishPathLabel.Width := SurfaceW - ScaleX(28);
-  FinishPathLabel.Height := ScaleY(42);
+  DefaultAppsButton := AddFinishButton('Set defaults in Windows...', 1, DefaultsTop);
+  DefaultAppsButton.OnClick := @DefaultAppsClick;
 
-  Win11HintLabel := TNewStaticText.Create(WizardForm);
-  Win11HintLabel.Parent := FinishPage.Surface;
-  Win11HintLabel.AutoSize := False;
-  Win11HintLabel.WordWrap := True;
-  Win11HintLabel.Left := ScaleX(14);
-  Win11HintLabel.Top := ScaleY(72);
-  Win11HintLabel.Width := SurfaceW - ScaleX(28);
-  Win11HintLabel.Height := ScaleY(44);
-  Win11HintLabel.Caption :=
-    'On Windows 11, right-click an archive and choose Open with -> Choose another app -> Always to finalize default file associations.';
+  AddFinishButton('What''s new', 0, GridTop).OnClick := @WhatsNewClick;
+  AddFinishButton('Run AnvilZip', 1, GridTop).OnClick := @LaunchAppClick;
+  AddFinishButton('Help', 2, GridTop).OnClick := @HelpClick;
+  AddFinishButton('License', 0, GridTop + ScaleY(32)).OnClick := @LicenseClick;
+  AddFinishButton('Open folder', 1, GridTop + ScaleY(32)).OnClick := @OpenFolderClick;
+  AddFinishButton('GitHub', 2, GridTop + ScaleY(32)).OnClick := @OpenGitHubClick;
 
-  SettingsNoteLabel := TNewStaticText.Create(WizardForm);
-  SettingsNoteLabel.Parent := FinishPage.Surface;
-  SettingsNoteLabel.AutoSize := False;
-  SettingsNoteLabel.WordWrap := True;
-  SettingsNoteLabel.Left := ScaleX(14);
-  SettingsNoteLabel.Top := ScaleY(128);
-  SettingsNoteLabel.Width := SurfaceW - ScaleX(28);
-  SettingsNoteLabel.Height := ScaleY(34);
-  SettingsNoteLabel.Caption :=
-    'You can adjust integration settings anytime in Settings -> Integration.';
+  AddFrame(ThanksTop, ThanksH);
+  ThanksLabel := TNewStaticText.Create(WizardForm);
+  ThanksLabel.Parent := FinishPage.Surface;
+  ThanksLabel.Caption := 'Thank you for choosing AnvilZip!';
+  ThanksLabel.Font.Style := [fsBold];
+  ThanksLabel.Left := (FinishPage.SurfaceWidth - ThanksLabel.Width) div 2;
+  ThanksLabel.Top := ThanksTop + (ThanksH - ThanksLabel.Height) div 2;
+end;
 
-  BtnTop := CardH + ScaleY(20);
-
-  LaunchBtn := TNewButton.Create(WizardForm);
-  LaunchBtn.Parent := FinishPage.Surface;
-  LaunchBtn.Caption := 'Launch AnvilZip';
-  LaunchBtn.Left := 0;
-  LaunchBtn.Top := BtnTop;
-  LaunchBtn.Width := ScaleX(126);
-  LaunchBtn.Height := ScaleY(28);
-  LaunchBtn.OnClick := @LaunchAppClick;
-
-  FolderBtn := TNewButton.Create(WizardForm);
-  FolderBtn.Parent := FinishPage.Surface;
-  FolderBtn.Caption := 'Open folder';
-  FolderBtn.Left := LaunchBtn.Left + LaunchBtn.Width + ScaleX(10);
-  FolderBtn.Top := BtnTop;
-  FolderBtn.Width := ScaleX(110);
-  FolderBtn.Height := ScaleY(28);
-  FolderBtn.OnClick := @OpenFolderClick;
-
-  GitHubBtn := TNewButton.Create(WizardForm);
-  GitHubBtn.Parent := FinishPage.Surface;
-  GitHubBtn.Caption := 'GitHub';
-  GitHubBtn.Left := FolderBtn.Left + FolderBtn.Width + ScaleX(10);
-  GitHubBtn.Top := BtnTop;
-  GitHubBtn.Width := ScaleX(96);
-  GitHubBtn.Height := ScaleY(28);
-  GitHubBtn.OnClick := @OpenGitHubClick;
+procedure ShowFinishText;
+var
+  Text: String;
+begin
+  Text := 'AnvilZip has been installed to:' + #13#10 + ExpandConstant('{app}') + #13#10#13#10;
+  if PendingTypes <> '' then
+    Text := Text +
+      'Windows lets only you choose the default app for ' + PendingTypes + '. Press ' +
+      '"Set defaults in Windows..." and pick AnvilZip, or pick it with "Always" the next time ' +
+      'you open such a file.' + #13#10#13#10;
+  Text := Text +
+    'To change these options later, start AnvilZip and open Settings -> Integration.' + #13#10#13#10 +
+    'AnvilZip is free and open source, licensed under MIT OR Apache-2.0.';
+  FinishTextLabel.Caption := Text;
+  DefaultAppsButton.Visible := PendingTypes <> '';
 end;
 
 procedure ConfigureSelectDirPage;
@@ -697,7 +766,6 @@ end;
 procedure InitializeWizard;
 begin
   InitFormatData;
-  InitExtraFormatData;
   InitContextMenuData;
   ConfigureSelectDirPage;
   CreateIntegrationPage;
@@ -747,8 +815,7 @@ begin
   end
   else if CurPageID = FinishPage.ID then
   begin
-    FinishPathLabel.Caption :=
-      'AnvilZip has been successfully installed to:' + #13#10 + ExpandConstant('{app}');
+    ShowFinishText;
     WizardForm.NextButton.Caption := 'Done';
     WizardForm.BackButton.Visible := False;
     WizardForm.CancelButton.Visible := False;
@@ -757,32 +824,22 @@ end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
 var
-  Params: String;
+  KeepOtherApps: Boolean;
   ResultCode: Integer;
-  ExecOk: Boolean;
 begin
   Result := True;
   if CurPageID = IntegrationPage.ID then
   begin
-    Params := BuildApplyIntegrationParams;
-    ExecOk := ExecAsOriginalUser(
-      ExpandConstant('{app}\anvilzip.exe'),
-      Params,
-      '',
-      SW_HIDE,
-      ewWaitUntilTerminated,
-      ResultCode
-    );
-    if (not ExecOk) or (ResultCode <> 0) then
-    begin
-      if MsgBox(
-        'AnvilZip could not apply Windows integration (exit code ' + IntToStr(ResultCode) + ').' + #13#10 +
-        'Click Yes to retry, or No to continue without applying integration.',
-        mbError,
-        MB_YESNO
-      ) = IDYES then
-        Result := False;
-    end;
+    KeepOtherApps := AskToKeepOtherApps;
+    if RunAnvilZip(BuildApplyIntegrationParams(KeepOtherApps), ResultCode) then
+      PendingTypes := ListPendingTypes(KeepOtherApps)
+    else if MsgBox(
+      'AnvilZip could not apply Windows integration (exit code ' + IntToStr(ResultCode) + ').' + #13#10 +
+      'Click Yes to retry, or No to continue without applying integration.',
+      mbError,
+      MB_YESNO
+    ) = IDYES then
+      Result := False;
   end;
 end;
 
@@ -794,14 +851,9 @@ begin
   begin
     if not IsUpgrade and not HasCmdSwitch('/NOINTEGRATION') then
     begin
-      ExecAsOriginalUser(
-        ExpandConstant('{app}\anvilzip.exe'),
-        '--apply-integration --defaults',
-        '',
-        SW_HIDE,
-        ewWaitUntilTerminated,
-        ResultCode
-      );
+      // Nobody can be asked here, so types other apps open stay with them.
+      if not RunAnvilZip('--apply-integration --defaults --keep-foreign-defaults', ResultCode) then
+        Log('AnvilZip integration failed with exit code ' + IntToStr(ResultCode));
     end;
   end;
 end;
