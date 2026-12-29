@@ -2,25 +2,24 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 
 use anvilzip_sandbox::{
-    CONTEXT_MENU_ITEMS, FORMAT_ASSOC_GROUPS, FormatAssocGroup, IntegrationConfig,
-    apply_integration, integration_supported, query_integration_state, remove_all_integration,
+    CONTEXT_MENU_ITEMS, IntegrationConfig, apply_integration, integration_supported,
+    query_integration_state, remove_all_integration,
 };
 use egui::{
-    Align, Context, CornerRadius, Frame, Grid, Label, Layout, Margin, Response, RichText, Stroke,
+    Align, Context, CornerRadius, Frame, Label, Layout, Margin, Response, RichText, Stroke,
     TextWrapMode, Ui,
 };
 use tracing::warn;
 
 use super::settings_group::{GROUP_GAP, group, row, two_columns};
+use super::settings_integration_formats::formats_group;
 use crate::icons::Icon;
-use crate::theme::{Theme, size};
-use crate::ui::controls::{checkbox, compact_button, primary_button, secondary_button};
+use crate::theme::Theme;
+use crate::ui::controls::{checkbox, primary_button, secondary_button};
 use crate::ui::throttled_spinner;
 
-const FORMAT_COLUMNS: usize = 3;
-const FORMAT_GAP: f32 = 6.0;
 const MENU_INDENT: i8 = 22;
-const APPLYING: &str = "Applying changes...";
+pub(super) const APPLYING: &str = "Applying changes...";
 
 struct IntegrationApplyOutcome {
     applied_config: IntegrationConfig,
@@ -41,6 +40,7 @@ pub(super) struct IntegrationTabState {
     draft: IntegrationConfig,
     op: IntegrationOpState,
     load_error: Option<String>,
+    other_formats_open: bool,
 }
 
 impl Default for IntegrationTabState {
@@ -52,6 +52,7 @@ impl Default for IntegrationTabState {
             draft: IntegrationConfig::empty(),
             op: IntegrationOpState::Idle,
             load_error: None,
+            other_formats_open: false,
         }
     }
 }
@@ -69,6 +70,7 @@ impl IntegrationTabState {
 
     pub(super) fn on_dialog_closed(&mut self) {
         self.setup_mode = false;
+        self.other_formats_open = false;
         if !matches!(self.op, IntegrationOpState::Applying(_)) {
             self.loaded = false;
             self.op = IntegrationOpState::Idle;
@@ -204,8 +206,9 @@ fn render_integration_body(
     }
 
     let draft = &mut state.draft;
+    let others_open = &mut state.other_formats_open;
     two_columns(ui, |left, right| {
-        formats_group(left, theme, draft, applying);
+        formats_group(left, theme, draft, others_open, applying);
         left.add_space(GROUP_GAP);
         shortcuts_group(left, theme, draft, applying);
         shell_group(right, theme, draft, applying);
@@ -246,73 +249,6 @@ fn render_linux_notice(ui: &mut Ui, theme: &Theme) {
                 });
             });
         });
-}
-
-fn formats_group(ui: &mut Ui, theme: &Theme, draft: &mut IntegrationConfig, applying: bool) {
-    group(ui, theme, "Associate AnvilZip with", |ui| {
-        row(ui, |ui| {
-            ui.add_enabled_ui(!applying, |ui| {
-                let select = compact_button(ui, theme, "Select All");
-                if select.on_disabled_hover_text(APPLYING).clicked() {
-                    draft.select_all_formats();
-                }
-                let clear = compact_button(ui, theme, "Clear All");
-                if clear.on_disabled_hover_text(APPLYING).clicked() {
-                    draft.clear_all_formats();
-                }
-            });
-        });
-
-        // The last group keeps its full label on a line of its own.
-        if let Some((last, grid)) = FORMAT_ASSOC_GROUPS.split_last() {
-            Grid::new("integration_format_grid")
-                .num_columns(FORMAT_COLUMNS)
-                .min_row_height(size::ROW_H)
-                .spacing([FORMAT_GAP, 0.0])
-                .show(ui, |ui| {
-                    for formats in grid.chunks(FORMAT_COLUMNS) {
-                        for format in formats {
-                            render_format_checkbox(ui, theme, draft, format, true, applying);
-                        }
-                        ui.end_row();
-                    }
-                });
-            row(ui, |ui| {
-                render_format_checkbox(ui, theme, draft, last, false, applying);
-            });
-        }
-
-        let note = RichText::new("Applies per-user in HKCU without admin rights.")
-            .size(11.5)
-            .color(theme.text_2);
-        ui.add(Label::new(note).wrap());
-    });
-}
-
-fn render_format_checkbox(
-    ui: &mut Ui,
-    theme: &Theme,
-    draft: &mut IntegrationConfig,
-    group: &FormatAssocGroup,
-    compact: bool,
-    applying: bool,
-) {
-    let mut checked = draft.associated_formats.contains(group.id);
-    let label = if compact {
-        group.label.split(" / ").next().unwrap_or(group.label)
-    } else {
-        group.label
-    };
-    let tooltip = format!("{} ({})", group.description, group.extensions.join(", "));
-    let resp =
-        integration_checkbox(ui, theme, !applying, &mut checked, label).on_hover_text(tooltip);
-    if resp.changed() {
-        if checked {
-            draft.associated_formats.insert(group.id.to_owned());
-        } else {
-            draft.associated_formats.remove(group.id);
-        }
-    }
 }
 
 fn shortcuts_group(ui: &mut Ui, theme: &Theme, draft: &mut IntegrationConfig, applying: bool) {
@@ -435,7 +371,7 @@ fn integration_row(
     })
 }
 
-fn integration_checkbox(
+pub(super) fn integration_checkbox(
     ui: &mut Ui,
     theme: &Theme,
     enabled: bool,

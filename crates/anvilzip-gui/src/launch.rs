@@ -4,6 +4,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use anvilzip_sandbox::integration::LEGACY_CONTAINERS_ID;
 use anvilzip_sandbox::{CONTEXT_MENU_ITEMS, FORMAT_ASSOC_GROUPS, IntegrationConfig};
 
 use crate::viewer::VIEWER_WATCH_FLAG;
@@ -300,9 +301,15 @@ fn parse_apply_integration_args(
             "--formats" => {
                 has_explicit = true;
                 let value = next_utf8_value("--formats", rest, i)?;
-                config.associated_formats = parse_csv_selection("--formats", value, |id| {
-                    FORMAT_ASSOC_GROUPS.iter().any(|group| group.id == id)
+                let mut formats = parse_csv_selection("--formats", value, |id| {
+                    id == LEGACY_CONTAINERS_ID
+                        || FORMAT_ASSOC_GROUPS.iter().any(|group| group.id == id)
                 })?;
+                if formats.remove(LEGACY_CONTAINERS_ID) {
+                    let containers = FORMAT_ASSOC_GROUPS.iter().filter(|group| group.extra);
+                    formats.extend(containers.map(|group| group.id.to_owned()));
+                }
+                config.associated_formats = formats;
                 i += 2;
             }
             "--context-menu" => {
@@ -767,6 +774,18 @@ mod tests {
             disabled,
             StartupMode::ApplyIntegration(IntegrationConfig::empty())
         );
+    }
+
+    #[test]
+    fn apply_integration_expands_the_old_containers_id() {
+        let args = os_args(&["anvilzip", "--apply-integration", "--formats", "containers"]);
+        let Ok(StartupMode::ApplyIntegration(config)) = parse_startup_mode(&args) else {
+            panic!("`containers` must stay accepted");
+        };
+        assert_eq!(config.associated_formats.len(), 17);
+        assert!(config.associated_formats.contains("jar"));
+        assert!(config.associated_formats.contains("love"));
+        assert!(!config.associated_formats.contains(LEGACY_CONTAINERS_ID));
     }
 
     #[test]

@@ -14,6 +14,8 @@ pub struct FormatAssocGroup {
     pub prog_id: &'static str,
     pub description: &'static str,
     pub extensions: &'static [&'static str],
+    /// Listed under "Other formats" instead of in the main grid.
+    pub extra: bool,
     pub default_selected: bool,
 }
 
@@ -24,6 +26,7 @@ pub const FORMAT_ASSOC_GROUPS: &[FormatAssocGroup] = &[
         prog_id: "AnvilZip.zip",
         description: "AnvilZip ZIP Archive",
         extensions: &[".zip", ".zipx"],
+        extra: false,
         default_selected: true,
     },
     FormatAssocGroup {
@@ -32,6 +35,7 @@ pub const FORMAT_ASSOC_GROUPS: &[FormatAssocGroup] = &[
         prog_id: "AnvilZip.7z",
         description: "AnvilZip 7Z Archive",
         extensions: &[".7z"],
+        extra: false,
         default_selected: true,
     },
     FormatAssocGroup {
@@ -40,6 +44,7 @@ pub const FORMAT_ASSOC_GROUPS: &[FormatAssocGroup] = &[
         prog_id: "AnvilZip.rar",
         description: "RAR Archive",
         extensions: &[".rar"],
+        extra: false,
         default_selected: true,
     },
     FormatAssocGroup {
@@ -48,6 +53,7 @@ pub const FORMAT_ASSOC_GROUPS: &[FormatAssocGroup] = &[
         prog_id: "AnvilZip.tarzst",
         description: "AnvilZip Zstandard Archive",
         extensions: &[".tzst", ".zst"],
+        extra: false,
         default_selected: true,
     },
     FormatAssocGroup {
@@ -56,6 +62,7 @@ pub const FORMAT_ASSOC_GROUPS: &[FormatAssocGroup] = &[
         prog_id: "AnvilZip.targz",
         description: "AnvilZip Gzip Archive",
         extensions: &[".tgz", ".gz"],
+        extra: false,
         default_selected: true,
     },
     FormatAssocGroup {
@@ -64,6 +71,7 @@ pub const FORMAT_ASSOC_GROUPS: &[FormatAssocGroup] = &[
         prog_id: "AnvilZip.tarxz",
         description: "AnvilZip XZ Archive",
         extensions: &[".txz", ".xz"],
+        extra: false,
         default_selected: true,
     },
     FormatAssocGroup {
@@ -72,6 +80,7 @@ pub const FORMAT_ASSOC_GROUPS: &[FormatAssocGroup] = &[
         prog_id: "AnvilZip.tarbz2",
         description: "AnvilZip BZip2 Archive",
         extensions: &[".tbz2", ".tbz", ".bz2", ".tz2"],
+        extra: false,
         default_selected: true,
     },
     FormatAssocGroup {
@@ -80,20 +89,47 @@ pub const FORMAT_ASSOC_GROUPS: &[FormatAssocGroup] = &[
         prog_id: "AnvilZip.tar",
         description: "AnvilZip TAR Archive",
         extensions: &[".tar"],
+        extra: false,
         default_selected: true,
     },
+    container("jar", ".jar", &[".jar"]),
+    container("war", ".war", &[".war"]),
+    container("ear", ".ear", &[".ear"]),
+    container("apk", ".apk", &[".apk"]),
+    container("aab", ".aab", &[".aab"]),
+    container("ipa", ".ipa", &[".ipa"]),
+    container("xpi", ".xpi", &[".xpi"]),
+    container("crx", ".crx", &[".crx"]),
+    container("whl", ".whl", &[".whl"]),
+    container("nupkg", ".nupkg", &[".nupkg"]),
+    container("vsix", ".vsix", &[".vsix"]),
+    container("cbz", ".cbz", &[".cbz"]),
+    container("cb7", ".cb7", &[".cb7"]),
+    container("cbr", ".cbr", &[".cbr"]),
+    container("pk3", ".pk3", &[".pk3"]),
+    container("pk4", ".pk4", &[".pk4"]),
+    container("love", ".love", &[".love"]),
+];
+
+/// Id that selected every container at once in `v0.1.0-beta.1`; `--formats` still accepts it.
+pub const LEGACY_CONTAINERS_ID: &str = "containers";
+
+/// The containers share one `ProgID`, so an association made by `v0.1.0-beta.1` reads back as is.
+const fn container(
+    id: &'static str,
+    label: &'static str,
+    extensions: &'static [&'static str],
+) -> FormatAssocGroup {
     FormatAssocGroup {
-        id: "containers",
-        label: ".jar / .apk / .whl / .cbz / ...",
+        id,
+        label,
         prog_id: "AnvilZip.container",
         description: "AnvilZip Container Archive",
-        extensions: &[
-            ".jar", ".war", ".ear", ".apk", ".aab", ".ipa", ".xpi", ".crx", ".whl", ".nupkg",
-            ".vsix", ".cbz", ".cb7", ".cbr", ".pk3", ".pk4", ".love",
-        ],
+        extensions,
+        extra: true,
         default_selected: false,
-    },
-];
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(clippy::struct_excessive_bools)]
@@ -454,18 +490,41 @@ mod tests {
         let mut exts = HashSet::new();
         for g in FORMAT_ASSOC_GROUPS {
             assert!(group_ids.insert(g.id), "duplicate group id {}", g.id);
-            assert!(
-                prog_ids.insert(g.prog_id),
-                "duplicate prog_id {}",
-                g.prog_id
-            );
+            if !g.extra {
+                assert!(
+                    prog_ids.insert(g.prog_id),
+                    "duplicate prog_id {}",
+                    g.prog_id
+                );
+            }
             assert!(!g.extensions.is_empty(), "empty extensions for {}", g.id);
             for ext in g.extensions {
                 assert!(ext.starts_with('.'), "extension must start with dot: {ext}");
                 assert!(exts.insert(*ext), "duplicate extension {ext}");
             }
         }
-        assert_eq!(FORMAT_ASSOC_GROUPS.len(), 9);
+        assert_eq!(FORMAT_ASSOC_GROUPS.len(), 25);
+
+        let containers: Vec<&FormatAssocGroup> =
+            FORMAT_ASSOC_GROUPS.iter().filter(|g| g.extra).collect();
+        assert_eq!(
+            containers
+                .iter()
+                .flat_map(|g| g.extensions.iter().copied())
+                .collect::<Vec<_>>(),
+            [
+                ".jar", ".war", ".ear", ".apk", ".aab", ".ipa", ".xpi", ".crx", ".whl", ".nupkg",
+                ".vsix", ".cbz", ".cb7", ".cbr", ".pk3", ".pk4", ".love",
+            ]
+        );
+        for g in containers {
+            assert_eq!(g.extensions, [format!(".{}", g.id)]);
+            assert_eq!(g.label, g.extensions[0]);
+            assert_eq!(g.prog_id, "AnvilZip.container");
+            assert_eq!(g.description, "AnvilZip Container Archive");
+            assert!(!g.default_selected);
+        }
+        assert!(!prog_ids.contains("AnvilZip.container"));
 
         let mut menu_ids = HashSet::new();
         let mut subkeys = HashSet::new();
@@ -490,7 +549,7 @@ mod tests {
         let mut cfg = IntegrationConfig::recommended_defaults();
         assert!(cfg.is_any_enabled());
         assert!(cfg.associated_formats.contains("zip"));
-        assert!(!cfg.associated_formats.contains("containers"));
+        assert!(!cfg.associated_formats.contains("jar"));
         assert!(cfg.context_menu_enabled);
         assert!(cfg.context_menu_items.contains("open"));
         assert!(!cfg.context_menu_items.contains("test"));
