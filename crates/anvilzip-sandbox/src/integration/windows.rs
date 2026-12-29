@@ -650,7 +650,12 @@ fn apply_file_associations(
                 set_string_value(&cap_assoc_key, Some(ext), group.prog_id, REG_SZ)?;
             }
         } else {
-            delete_tree_if_present(&prog_path)?;
+            let prog_id_in_use = FORMAT_ASSOC_GROUPS.iter().any(|other| {
+                other.prog_id == group.prog_id && config.associated_formats.contains(other.id)
+            });
+            if !prog_id_in_use {
+                delete_tree_if_present(&prog_path)?;
+            }
             for ext in group.extensions {
                 let ext_path = scoped_key(base_subkey, &format!(r"Software\Classes\{ext}"));
                 delete_value_if_present(
@@ -898,7 +903,7 @@ mod tests {
         let exe_path = exe_dir.join("anvilzip.exe");
         fs::write(&exe_path, b"stub").expect("write stub exe");
 
-        // Seed a foreign association on .cbz (in `containers` group) to verify we never clobber it.
+        // Seed a foreign association on .cbz (one of the extra formats) to verify we never clobber it.
         let foreign_key = create_key(&scoped_key(&reg.base_subkey, r"Software\Classes\.cbz"))
             .expect("create foreign .cbz key");
         set_string_value(&foreign_key, None, "OtherComicReader.cbz", REG_SZ)
@@ -1125,5 +1130,71 @@ mod tests {
         apply(&IntegrationConfig::empty());
         assert_eq!(read(None).as_deref(), Some("Later.zip"));
         assert_eq!(read(Some("AnvilZipPreviousProgId")), None);
+    }
+
+    #[test]
+    fn windows_containers_are_selected_one_by_one_and_share_a_prog_id() {
+        let reg = ScopedTestReg::new();
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let shortcuts = temp_shortcuts(temp.path());
+        let exe_path = temp.path().join("anvilzip.exe");
+        fs::write(&exe_path, b"stub").expect("write stub exe");
+        let apply = |ids: &[&str]| {
+            let mut config = IntegrationConfig::empty();
+            config.associated_formats = ids.iter().map(|id| (*id).to_owned()).collect();
+            apply_integration_in(&reg.base_subkey, &shortcuts, &exe_path, &config, false)
+                .expect("apply");
+            let queried =
+                query_integration_state_in(&reg.base_subkey, &shortcuts, &exe_path).expect("query");
+            assert_eq!(queried.associated_formats, config.associated_formats);
+        };
+        let exists = |name: &str| {
+            let path = scoped_key(&reg.base_subkey, &format!(r"Software\Classes\{name}"));
+            open_key(&path, KEY_READ).expect("open key").is_some()
+        };
+
+        apply(&["jar"]);
+        assert!(exists(".jar") && exists("AnvilZip.container"));
+        assert!(!exists(".apk"));
+
+        // A switched-off neighbour before or after the enabled one must keep the shared key.
+        apply(&["apk"]);
+        assert!(exists("AnvilZip.container"));
+        apply(&["jar"]);
+        assert!(exists("AnvilZip.container"));
+
+        apply(&[]);
+        assert!(!exists("AnvilZip.container"));
+    }
+
+    #[test]
+    fn windows_containers_registered_by_beta_1_read_back_one_by_one() {
+        let reg = ScopedTestReg::new();
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let shortcuts = temp_shortcuts(temp.path());
+        let exe_path = temp.path().join("anvilzip.exe");
+        fs::write(&exe_path, b"stub").expect("write stub exe");
+        let class = |name: &str| {
+            let path = scoped_key(&reg.base_subkey, &format!(r"Software\Classes\{name}"));
+            create_key(&path).expect("create class key")
+        };
+
+        let _prog_key = class("AnvilZip.container");
+        for ext in [
+            ".jar", ".war", ".ear", ".apk", ".aab", ".ipa", ".xpi", ".crx", ".whl", ".nupkg",
+            ".vsix", ".cbz", ".cb7", ".cbr", ".pk3", ".pk4", ".love",
+        ] {
+            set_string_value(&class(ext), None, "AnvilZip.container", REG_SZ).expect("seed ext");
+        }
+
+        let queried = query_integration_state_in(&reg.base_subkey, &shortcuts, &exe_path)
+            .expect("query beta.1 state");
+        let containers: std::collections::BTreeSet<String> = FORMAT_ASSOC_GROUPS
+            .iter()
+            .filter(|group| group.extra)
+            .map(|group| group.id.to_owned())
+            .collect();
+        assert_eq!(containers.len(), 17);
+        assert_eq!(queried.associated_formats, containers);
     }
 }
