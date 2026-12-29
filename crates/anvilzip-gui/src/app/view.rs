@@ -564,6 +564,7 @@ impl eframe::App for AnvilZipApp {
         self.poll_active_job(&ctx);
         self.sync_window_title(&ctx);
         let (theme, dark) = self.resolve_theme(&ctx);
+        self.redraw_frame_after_theme_change(&ctx);
         if self.standalone_shell {
             self.show_standalone_surface(ui, &ctx, &theme);
             return;

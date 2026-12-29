@@ -3,7 +3,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
-use anvilzip_sandbox::{SecureTempDir, SystemVolume, list_system_volumes, spawn_stale_temp_sweep};
+use anvilzip_sandbox::{
+    SecureTempDir, SystemVolume, list_system_volumes, redraw_own_window_frames,
+    spawn_stale_temp_sweep,
+};
 use anvilzip_types::ArchiveFormat;
 use egui::Context;
 use zeroize::Zeroizing;
@@ -33,6 +36,8 @@ use crate::theme::{SystemThemeObserver, Theme};
 use crate::ui::table::InlineRenameState;
 use crate::ui::table_dnd::TableDragState;
 use crate::ui::table_marquee::TableMarqueeState;
+
+const FRAME_REDRAW_DELAY: u8 = 2;
 
 struct OpenArchive {
     archive_path: PathBuf,
@@ -89,6 +94,8 @@ pub struct AnvilZipApp {
     settings_dialog: SettingsDialogState,
     banner_error: Option<String>,
     last_window_title: String,
+    /// Frames left until the title bar is redrawn after a theme change.
+    frame_redraw_delay: Option<u8>,
 }
 
 impl AnvilZipApp {
@@ -158,6 +165,7 @@ impl AnvilZipApp {
             settings_dialog: SettingsDialogState::default(),
             banner_error: None,
             last_window_title: initial_title,
+            frame_redraw_delay: None,
         };
 
         app.resolve_theme(&cc.egui_ctx);
@@ -521,8 +529,25 @@ impl AnvilZipApp {
         if self.last_theme != Some(resolved) {
             resolved.0.apply_to_ctx(ctx, resolved.1);
             self.last_theme = Some(resolved);
+            self.frame_redraw_delay = Some(FRAME_REDRAW_DELAY);
         }
         resolved
+    }
+
+    /// The native theme command runs after this frame is painted, and the window is first shown
+    /// after its first frame, so the title bar can only be redrawn a couple of frames later.
+    pub(super) fn redraw_frame_after_theme_change(&mut self, ctx: &Context) {
+        match self.frame_redraw_delay {
+            Some(0) => {
+                self.frame_redraw_delay = None;
+                redraw_own_window_frames();
+            }
+            Some(left) => {
+                self.frame_redraw_delay = Some(left - 1);
+                ctx.request_repaint();
+            }
+            None => {}
+        }
     }
 
     pub(super) fn load_computer_root(&mut self, select_child: Option<&str>, _ctx: &Context) {
