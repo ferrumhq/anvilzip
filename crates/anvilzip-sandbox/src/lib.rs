@@ -31,7 +31,7 @@ pub use ipc::{
 };
 pub use secure_temp::{SecureTempDir, SecureTempFile, ViewerWatchOptions, spawn_stale_temp_sweep};
 pub use volumes::{SystemVolume, VolumeKind, list_system_volumes};
-pub use window_frame::redraw_own_window_frames;
+pub use window_frame::apply_own_caption_theme;
 pub use worker::run_worker_stdio;
 
 /// CLI flag passed by [`Broker`] when spawning the current executable as an isolated worker.
