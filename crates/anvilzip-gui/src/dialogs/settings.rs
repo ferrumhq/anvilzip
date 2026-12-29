@@ -1,16 +1,11 @@
-use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::thread;
-
 use anvilzip_sandbox::integration_supported;
 use egui::{Align, Color32, Context, Layout, Ui, vec2};
-use tracing::warn;
 
 use super::layout::{DIALOG_MARGIN, FooterNote, dialog_title, show_modal};
 use super::settings_integration::{
     IntegrationTabState, render_footer_actions, render_integration_tab,
 };
 use super::settings_tabs::render_general_tab;
-use crate::security::{SecurityVerifyReport, run_security_self_test};
 use crate::settings::GuiSettings;
 use crate::theme::{Theme, size};
 use crate::ui::controls::{secondary_button, segmented};
@@ -34,18 +29,9 @@ enum SettingsTab {
     Integration,
 }
 
-pub(super) enum SecurityCheckState {
-    Idle,
-    Running(Receiver<anvilzip_types::Result<SecurityVerifyReport>>),
-    Done(SecurityVerifyReport),
-    Failed(String),
-}
-
 pub struct SettingsDialogState {
     pub open: bool,
     tab: SettingsTab,
-    security: SecurityCheckState,
-    pub(super) verify_open: bool,
     integration: IntegrationTabState,
 }
 
@@ -54,8 +40,6 @@ impl Default for SettingsDialogState {
         Self {
             open: false,
             tab: SettingsTab::General,
-            security: SecurityCheckState::Idle,
-            verify_open: false,
             integration: IntegrationTabState::default(),
         }
     }
@@ -70,54 +54,11 @@ impl SettingsDialogState {
 
     fn close(&mut self) {
         self.open = false;
-        self.verify_open = false;
         self.integration.on_dialog_closed();
     }
 
     pub fn poll_integration(&mut self) {
         self.integration.poll();
-    }
-
-    pub(super) const fn security(&self) -> &SecurityCheckState {
-        &self.security
-    }
-
-    pub fn poll_security(&mut self) {
-        let outcome = match &self.security {
-            SecurityCheckState::Running(rx) => match rx.try_recv() {
-                Ok(res) => Some(res),
-                Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => {
-                    self.security = SecurityCheckState::Failed(
-                        "security self-test thread disconnected unexpectedly".to_owned(),
-                    );
-                    None
-                }
-            },
-            _ => None,
-        };
-        if let Some(result) = outcome {
-            self.security = match result {
-                Ok(report) => SecurityCheckState::Done(report),
-                Err(err) => SecurityCheckState::Failed(err.to_string()),
-            };
-        }
-    }
-
-    pub(super) fn start_verify(&mut self, ctx: &Context) {
-        if matches!(self.security, SecurityCheckState::Running(_)) {
-            return;
-        }
-        let (tx, rx) = mpsc::channel();
-        let repaint = ctx.clone();
-        thread::spawn(move || {
-            let result = run_security_self_test();
-            if tx.send(result).is_err() {
-                warn!("dropped verify-security result because Settings dialog closed");
-            }
-            repaint.request_repaint();
-        });
-        self.security = SecurityCheckState::Running(rx);
     }
 }
 
@@ -131,7 +72,6 @@ pub fn show_settings_dialog(
     if !state.open {
         return false;
     }
-    state.poll_security();
     state.poll_integration();
 
     let mut changed = false;
@@ -144,7 +84,6 @@ pub fn show_settings_dialog(
         let tab_strip = |ui: &mut Ui| {
             if let Some(tab) = segmented(ui, theme, state.tab, &tabs) {
                 state.tab = tab;
-                state.verify_open = false;
             }
         };
         dialog_title(ui, |_| {}, "Settings", tab_strip);
@@ -155,8 +94,7 @@ pub fn show_settings_dialog(
                 ui.set_min_size(size);
                 match state.tab {
                     SettingsTab::General => {
-                        changed |=
-                            render_general_tab(ui, ctx, theme, settings, system_accent, state);
+                        changed |= render_general_tab(ui, theme, settings, system_accent);
                     }
                     SettingsTab::Integration => {
                         render_integration_tab(ui, theme, &mut state.integration);
@@ -235,7 +173,6 @@ mod tests {
     #[test]
     fn general_tab_fits_both_widths() {
         for limit in WIDTHS {
-            let mut state = SettingsDialogState::default();
             let mut settings = worst_case_settings();
             let ctx = Context::default();
             LIGHT.apply_to_ctx(&ctx, false);
@@ -245,7 +182,7 @@ mod tests {
                     CentralPanel::default().show(ui, |ui| {
                         ui.allocate_ui(vec2(limit, 800.0), |ui| {
                             ui.set_width(limit);
-                            render_general_tab(ui, &ctx, &LIGHT, &mut settings, None, &mut state);
+                            render_general_tab(ui, &LIGHT, &mut settings, None);
                             width = ui.min_rect().width();
                         });
                     });
@@ -280,33 +217,26 @@ mod tests {
     }
 
     #[test]
-    fn escape_closes_the_verify_popup_before_the_dialog() {
+    fn escape_closes_the_dialog() {
         let screen = vec2(1120.0, 720.0);
-        let escape = || {
-            vec![Event::Key {
-                key: Key::Escape,
-                physical_key: None,
-                pressed: true,
-                repeat: false,
-                modifiers: Modifiers::NONE,
-            }]
-        };
         let ctx = Context::default();
         LIGHT.apply_to_ctx(&ctx, false);
         let mut settings = GuiSettings::default();
         let mut state = SettingsDialogState {
             open: true,
-            security: SecurityCheckState::Failed("probe failed".to_owned()),
-            verify_open: true,
             ..SettingsDialogState::default()
         };
         for _ in 0..3 {
             dialog_frame(&ctx, screen, Vec::new(), &mut settings, &mut state);
         }
-        dialog_frame(&ctx, screen, escape(), &mut settings, &mut state);
-        assert!(state.open && !state.verify_open);
-        dialog_frame(&ctx, screen, Vec::new(), &mut settings, &mut state);
-        dialog_frame(&ctx, screen, escape(), &mut settings, &mut state);
+        let escape = Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        dialog_frame(&ctx, screen, vec![escape], &mut settings, &mut state);
         assert!(!state.open);
     }
 }

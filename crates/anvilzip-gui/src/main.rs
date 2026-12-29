@@ -13,7 +13,6 @@ mod jobs;
 mod launch;
 mod mutate;
 mod pack;
-mod security;
 mod settings;
 mod shell_coalesce;
 mod system_icons;
