@@ -43,20 +43,22 @@ fn main() {
         println!("cargo::rustc-link-arg-bin=anvilzip=/DELAYLOAD:{dll}");
     }
 
-    embed_windows_icon();
+    embed_windows_resources();
 }
 
-fn embed_windows_icon() {
+fn embed_windows_resources() {
     let Some(manifest_dir) = env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from) else {
-        println!("cargo::warning=CARGO_MANIFEST_DIR is unset; skipping Win32 icon resource");
+        println!("cargo::warning=CARGO_MANIFEST_DIR is unset; skipping Win32 resources");
         return;
     };
     let Some(out_dir) = env::var_os("OUT_DIR").map(PathBuf::from) else {
-        println!("cargo::warning=OUT_DIR is unset; skipping Win32 icon resource");
+        println!("cargo::warning=OUT_DIR is unset; skipping Win32 resources");
         return;
     };
     let Some(rc_exe) = find_rc_exe() else {
-        println!("cargo::warning=rc.exe not found in PATH or Windows Kits; skipping Win32 icon");
+        println!(
+            "cargo::warning=rc.exe not found in PATH or Windows Kits; skipping Win32 resources"
+        );
         return;
     };
 
@@ -72,7 +74,7 @@ fn embed_windows_icon() {
         );
         return;
     }
-    if let Err(err) = fs::write(&rc_path, "1 ICON \"anvilzip.ico\"\r\n") {
+    if let Err(err) = fs::write(&rc_path, resource_script()) {
         println!("cargo::warning=failed to write anvilzip.rc: {err}");
         return;
     }
@@ -107,6 +109,43 @@ fn embed_windows_icon() {
     }
 
     println!("cargo::rustc-link-arg-bin=anvilzip={}", res_path.display());
+}
+
+/// Windows names the app in "Open with" and "Default apps" by `FileDescription`; without the
+/// version block it shows the file name.
+fn resource_script() -> String {
+    let number = |key: &str| env::var(key).unwrap_or_else(|_| "0".to_owned());
+    let major = number("CARGO_PKG_VERSION_MAJOR");
+    let minor = number("CARGO_PKG_VERSION_MINOR");
+    let patch = number("CARGO_PKG_VERSION_PATCH");
+    let version = env::var("CARGO_PKG_VERSION").unwrap_or_default();
+    format!(
+        r#"1 ICON "anvilzip.ico"
+1 VERSIONINFO
+FILEVERSION {major},{minor},{patch},0
+PRODUCTVERSION {major},{minor},{patch},0
+FILEOS 0x40004
+FILETYPE 0x1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904b0"
+    BEGIN
+      VALUE "CompanyName", "FerrumHQ"
+      VALUE "FileDescription", "AnvilZip"
+      VALUE "FileVersion", "{version}"
+      VALUE "OriginalFilename", "anvilzip.exe"
+      VALUE "ProductName", "AnvilZip"
+      VALUE "ProductVersion", "{version}"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END
+"#
+    )
 }
 
 fn find_rc_exe() -> Option<PathBuf> {
