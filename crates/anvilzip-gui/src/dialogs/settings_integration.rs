@@ -7,17 +7,17 @@ use anvilzip_sandbox::{
 };
 use egui::{
     Align, Context, CornerRadius, Frame, Grid, Label, Layout, Margin, Response, RichText, Stroke,
-    Ui,
+    TextWrapMode, Ui,
 };
 use tracing::warn;
 
-use super::settings_group::{group, row, two_columns};
+use super::settings_group::{GROUP_GAP, group, row, two_columns};
 use crate::icons::Icon;
 use crate::theme::{Theme, size};
 use crate::ui::controls::{checkbox, compact_button, primary_button, secondary_button};
 use crate::ui::throttled_spinner;
 
-const FORMAT_COLUMNS: usize = 4;
+const FORMAT_COLUMNS: usize = 3;
 const FORMAT_GAP: f32 = 6.0;
 const MENU_INDENT: i8 = 22;
 const APPLYING: &str = "Applying changes...";
@@ -206,6 +206,7 @@ fn render_integration_body(
     let draft = &mut state.draft;
     two_columns(ui, |left, right| {
         formats_group(left, theme, draft, applying);
+        left.add_space(GROUP_GAP);
         shortcuts_group(left, theme, draft, applying);
         shell_group(right, theme, draft, applying);
     });
@@ -262,21 +263,23 @@ fn formats_group(ui: &mut Ui, theme: &Theme, draft: &mut IntegrationConfig, appl
             });
         });
 
-        let (rows, tail) = FORMAT_ASSOC_GROUPS.as_chunks::<FORMAT_COLUMNS>();
-        Grid::new("integration_format_grid")
-            .num_columns(FORMAT_COLUMNS)
-            .min_row_height(size::ROW_COMPACT_H)
-            .spacing([FORMAT_GAP, 0.0])
-            .show(ui, |ui| {
-                for formats in rows {
-                    for format in formats {
-                        render_format_checkbox(ui, theme, draft, format, true, applying);
+        // The last group keeps its full label on a line of its own.
+        if let Some((last, grid)) = FORMAT_ASSOC_GROUPS.split_last() {
+            Grid::new("integration_format_grid")
+                .num_columns(FORMAT_COLUMNS)
+                .min_row_height(size::ROW_H)
+                .spacing([FORMAT_GAP, 0.0])
+                .show(ui, |ui| {
+                    for formats in grid.chunks(FORMAT_COLUMNS) {
+                        for format in formats {
+                            render_format_checkbox(ui, theme, draft, format, true, applying);
+                        }
+                        ui.end_row();
                     }
-                    ui.end_row();
-                }
+                });
+            row(ui, |ui| {
+                render_format_checkbox(ui, theme, draft, last, false, applying);
             });
-        for format in tail {
-            render_format_checkbox(ui, theme, draft, format, false, applying);
         }
 
         let note = RichText::new("Applies per-user in HKCU without admin rights.")
@@ -319,14 +322,14 @@ fn shortcuts_group(ui: &mut Ui, theme: &Theme, draft: &mut IntegrationConfig, ap
             (&mut draft.desktop_shortcut, "Desktop shortcut"),
             (&mut draft.add_to_path, "Add AnvilZip to user PATH"),
         ] {
-            integration_checkbox(ui, theme, !applying, checked, label);
+            integration_row(ui, theme, !applying, checked, label);
         }
     });
 }
 
 fn shell_group(ui: &mut Ui, theme: &Theme, draft: &mut IntegrationConfig, applying: bool) {
     group(ui, theme, "Shell integration", |ui| {
-        integration_checkbox(
+        integration_row(
             ui,
             theme,
             !applying,
@@ -339,21 +342,17 @@ fn shell_group(ui: &mut Ui, theme: &Theme, draft: &mut IntegrationConfig, applyi
             ..Margin::ZERO
         };
         Frame::NONE.inner_margin(indent).show(ui, |ui| {
-            ui.columns(2, |columns| {
-                for (index, item) in CONTEXT_MENU_ITEMS.iter().enumerate() {
-                    let ui = &mut columns[index % 2];
-                    let mut checked = draft.context_menu_items.contains(item.id);
-                    let response =
-                        integration_checkbox(ui, theme, items_enabled, &mut checked, item.label);
-                    if response.changed() {
-                        if checked {
-                            draft.context_menu_items.insert(item.id.to_owned());
-                        } else {
-                            draft.context_menu_items.remove(item.id);
-                        }
+            for item in CONTEXT_MENU_ITEMS {
+                let mut checked = draft.context_menu_items.contains(item.id);
+                let response = integration_row(ui, theme, items_enabled, &mut checked, item.label);
+                if response.changed() {
+                    if checked {
+                        draft.context_menu_items.insert(item.id.to_owned());
+                    } else {
+                        draft.context_menu_items.remove(item.id);
                     }
                 }
-            });
+            }
         });
     });
 }
@@ -422,6 +421,20 @@ fn render_action_status(ui: &mut Ui, theme: &Theme, op: &IntegrationOpState, dir
     ui.add(Label::new(status).truncate()).on_hover_text(text);
 }
 
+/// A checkbox on a line of its own; a long label wraps.
+fn integration_row(
+    ui: &mut Ui,
+    theme: &Theme,
+    enabled: bool,
+    checked: &mut bool,
+    label: &str,
+) -> Response {
+    row(ui, |ui| {
+        ui.style_mut().wrap_mode = Some(TextWrapMode::Wrap);
+        integration_checkbox(ui, theme, enabled, checked, label)
+    })
+}
+
 fn integration_checkbox(
     ui: &mut Ui,
     theme: &Theme,
@@ -441,9 +454,9 @@ mod tests {
     use crate::theme::LIGHT;
 
     #[test]
-    fn integration_tab_fits_both_widths() {
-        // Content widths over a 1120 px and a 720 px main window.
-        for width in [758.0, 670.0] {
+    fn integration_section_fits_both_widths() {
+        // Section widths over a 1120 px and a 720 px main window.
+        for width in [592.0, 504.0] {
             assert_fits(width);
         }
     }
@@ -458,6 +471,7 @@ mod tests {
         let ctx = Context::default();
         LIGHT.apply_to_ctx(&ctx, false);
         let mut width = 0.0;
+        let mut height = 0.0;
         for _ in 0..3 {
             let input = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 900.0))),
@@ -468,6 +482,7 @@ mod tests {
                     ui.allocate_ui(vec2(limit, 800.0), |ui| {
                         ui.set_width(limit);
                         render_integration_body(ui, &LIGHT, &mut state, false);
+                        height = ui.min_rect().height();
                         modal_footer_right(ui, |ui| {
                             secondary_button(ui, &LIGHT, "Close", None);
                             render_footer_actions(ui, &ctx, &LIGHT, &mut state);
@@ -479,5 +494,7 @@ mod tests {
             output.textures_delta.clear();
         }
         assert!(width <= limit + 0.5, "{width} > {limit}");
+        // The height every `Settings` section has.
+        assert!(height <= 410.0, "{height} too tall at {limit}");
     }
 }

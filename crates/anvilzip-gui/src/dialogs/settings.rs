@@ -5,16 +5,20 @@ use super::layout::{DIALOG_MARGIN, FooterNote, dialog_title, show_modal};
 use super::settings_integration::{
     IntegrationTabState, render_footer_actions, render_integration_tab,
 };
-use super::settings_tabs::render_general_tab;
+use super::settings_nav::{SettingsSection, section_list};
+use super::settings_security::render_security_group;
+use super::settings_tabs::{render_appearance, render_archives, render_files};
 use crate::settings::GuiSettings;
 use crate::theme::{Theme, size};
-use crate::ui::controls::{secondary_button, segmented};
+use crate::ui::controls::secondary_button;
 
 /// Widest the window grows; a narrower main window gets a narrower dialog.
 const MAX_WINDOW_W: f32 = 800.0;
 const WINDOW_CLEARANCE: f32 = 8.0;
-/// Both tabs take at least this height, so switching does not resize the window.
+/// Every section takes this height, so switching does not resize the window.
 const TAB_HEIGHT: f32 = 410.0;
+const NAV_W: f32 = 150.0;
+const NAV_GAP: f32 = 16.0;
 
 /// Content width inside the modal's margin and border.
 fn content_width(ctx: &Context) -> f32 {
@@ -22,16 +26,9 @@ fn content_width(ctx: &Context) -> f32 {
     MAX_WINDOW_W.min(ctx.content_rect().width() - WINDOW_CLEARANCE) - frame
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-enum SettingsTab {
-    #[default]
-    General,
-    Integration,
-}
-
 pub struct SettingsDialogState {
     pub open: bool,
-    tab: SettingsTab,
+    section: SettingsSection,
     integration: IntegrationTabState,
 }
 
@@ -39,7 +36,7 @@ impl Default for SettingsDialogState {
     fn default() -> Self {
         Self {
             open: false,
-            tab: SettingsTab::General,
+            section: SettingsSection::Appearance,
             integration: IntegrationTabState::default(),
         }
     }
@@ -48,7 +45,7 @@ impl Default for SettingsDialogState {
 impl SettingsDialogState {
     pub fn open_integration_setup(&mut self) {
         self.open = true;
-        self.tab = SettingsTab::Integration;
+        self.section = SettingsSection::Integration;
         self.integration.open_setup_mode();
     }
 
@@ -77,29 +74,21 @@ pub fn show_settings_dialog(
     let mut changed = false;
     let width = content_width(ctx);
     let close = show_modal(ctx, theme, "settings_dialog", width, |ui, layout| {
-        let tabs = [
-            (SettingsTab::General, "General"),
-            (SettingsTab::Integration, "Integration"),
-        ];
-        let tab_strip = |ui: &mut Ui| {
-            if let Some(tab) = segmented(ui, theme, state.tab, &tabs) {
-                state.tab = tab;
-            }
-        };
-        dialog_title(ui, |_| {}, "Settings", tab_strip);
+        dialog_title(ui, |_| {}, "Settings", |_| {});
 
         layout.body(ui, |ui| {
             let size = vec2(ui.available_width(), TAB_HEIGHT);
-            ui.allocate_ui_with_layout(size, Layout::top_down(Align::Min), |ui| {
+            ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Min), |ui| {
                 ui.set_min_size(size);
-                match state.tab {
-                    SettingsTab::General => {
-                        changed |= render_general_tab(ui, theme, settings, system_accent);
-                    }
-                    SettingsTab::Integration => {
-                        render_integration_tab(ui, theme, &mut state.integration);
-                    }
-                }
+                let spacing = ui.spacing().item_spacing.x;
+                ui.spacing_mut().item_spacing.x = NAV_GAP;
+                column(ui, NAV_W, |ui| {
+                    section_list(ui, theme, &mut state.section);
+                });
+                column(ui, size.x - NAV_W - NAV_GAP, |ui| {
+                    ui.spacing_mut().item_spacing = vec2(spacing, 0.0);
+                    changed |= render_section(ui, theme, settings, system_accent, state);
+                });
             });
         });
 
@@ -107,7 +96,7 @@ pub fn show_settings_dialog(
             if secondary_button(ui, theme, "Close", None).clicked() {
                 state.close();
             }
-            if state.tab == SettingsTab::Integration && integration_supported() {
+            if state.section == SettingsSection::Integration && integration_supported() {
                 render_footer_actions(ui, ctx, theme, &mut state.integration);
             }
         });
@@ -119,6 +108,36 @@ pub fn show_settings_dialog(
     changed
 }
 
+fn column(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui)) {
+    ui.allocate_ui_with_layout(
+        vec2(width, TAB_HEIGHT),
+        Layout::top_down(Align::Min),
+        |ui| {
+            ui.set_width(width);
+            add(ui);
+        },
+    );
+}
+
+fn render_section(
+    ui: &mut Ui,
+    theme: &Theme,
+    settings: &mut GuiSettings,
+    system_accent: Option<Color32>,
+    state: &mut SettingsDialogState,
+) -> bool {
+    match state.section {
+        SettingsSection::Appearance => render_appearance(ui, theme, settings, system_accent),
+        SettingsSection::Files => render_files(ui, theme, settings),
+        SettingsSection::Archives => render_archives(ui, theme, settings),
+        SettingsSection::Security => render_security_group(ui, theme, settings),
+        SettingsSection::Integration => {
+            render_integration_tab(ui, theme, &mut state.integration);
+            false
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use egui::{CentralPanel, Event, Id, Key, Modifiers, Pos2, RawInput, Rect, Vec2};
@@ -126,8 +145,8 @@ mod tests {
     use super::*;
     use crate::theme::LIGHT;
 
-    /// Content widths over a 1120 px and a 720 px main window.
-    const WIDTHS: [f32; 2] = [758.0, 670.0];
+    /// Section widths over a 1120 px and a 720 px main window.
+    const WIDTHS: [f32; 2] = [592.0, 504.0];
 
     fn worst_case_settings() -> GuiSettings {
         GuiSettings {
@@ -171,49 +190,69 @@ mod tests {
     }
 
     #[test]
-    fn general_tab_fits_both_widths() {
-        for limit in WIDTHS {
-            let mut settings = worst_case_settings();
-            let ctx = Context::default();
-            LIGHT.apply_to_ctx(&ctx, false);
-            let mut width = 0.0;
-            for _ in 0..3 {
-                frame(&ctx, vec2(900.0, 900.0), Vec::new(), |ui| {
-                    CentralPanel::default().show(ui, |ui| {
-                        ui.allocate_ui(vec2(limit, 800.0), |ui| {
-                            ui.set_width(limit);
-                            render_general_tab(ui, &LIGHT, &mut settings, None);
-                            width = ui.min_rect().width();
+    fn every_section_fits_both_widths() {
+        for (section, label) in SettingsSection::ALL {
+            for limit in WIDTHS {
+                let mut state = SettingsDialogState {
+                    section,
+                    ..SettingsDialogState::default()
+                };
+                let mut settings = worst_case_settings();
+                let ctx = Context::default();
+                LIGHT.apply_to_ctx(&ctx, false);
+                let mut used = Vec2::ZERO;
+                for _ in 0..3 {
+                    frame(&ctx, vec2(900.0, 900.0), Vec::new(), |ui| {
+                        CentralPanel::default().show(ui, |ui| {
+                            column(ui, limit, |ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                render_section(ui, &LIGHT, &mut settings, None, &mut state);
+                                used = ui.min_rect().size();
+                            });
                         });
                     });
-                });
+                }
+                assert!(
+                    used.x <= limit + 0.5,
+                    "{label}: {used:?} wider than {limit}"
+                );
+                assert!(used.y <= TAB_HEIGHT + 0.5, "{label}: {used:?} too tall");
             }
-            assert!(width <= limit + 0.5, "{width} > {limit}");
         }
     }
 
     #[test]
-    fn both_tabs_share_a_window_that_fits_the_main_window() {
+    fn sections_share_a_window_that_fits_the_main_window() {
         for (screen, max) in [
             (vec2(1120.0, 720.0), vec2(800.0, 560.0)),
             (vec2(720.0, 460.0), vec2(720.0, 460.0)),
         ] {
-            let mut general = SettingsDialogState {
-                open: true,
-                ..SettingsDialogState::default()
-            };
-            let mut integration = SettingsDialogState::default();
-            integration.open_integration_setup();
-            let sizes = [&mut general, &mut integration].map(|state| window_size(screen, state));
+            let sizes = SettingsSection::ALL.map(|(section, _)| {
+                let mut state = SettingsDialogState {
+                    open: true,
+                    section,
+                    ..SettingsDialogState::default()
+                };
+                window_size(screen, &mut state)
+            });
             for size in sizes {
                 assert!(size.x > 0.0 && size.x <= max.x, "{size:?} over {max:?}");
                 assert!(size.y <= max.y, "{size:?} over {max:?}");
                 // Content wider than the modal would stretch its frame past this.
                 let expected = MAX_WINDOW_W.min(screen.x - WINDOW_CLEARANCE);
                 assert!(size.x <= expected + 0.5, "overflow: {size:?}");
+                assert!((size.y - sizes[0].y).abs() < 0.5, "{sizes:?}");
             }
-            assert!((sizes[0].y - sizes[1].y).abs() < 0.5, "{sizes:?}");
         }
+    }
+
+    #[test]
+    fn integration_setup_opens_the_integration_section() {
+        let mut state = SettingsDialogState::default();
+        assert_eq!(state.section, SettingsSection::Appearance);
+        state.open_integration_setup();
+        assert!(state.open);
+        assert_eq!(state.section, SettingsSection::Integration);
     }
 
     #[test]
