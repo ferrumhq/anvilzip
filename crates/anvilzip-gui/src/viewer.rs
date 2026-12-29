@@ -25,7 +25,7 @@ const IMAGE_PREVIEW_MAX_EDGE: u32 = 2048;
 pub use classify::ExternalCategory;
 pub use classify::{
     HEX_DUMP_HEADER, MAX_HEX_DUMP_BYTES, MAX_INLINE_TEXT_BYTES, PROBE_BYTES, PreviewKind,
-    classify_preview_kind, decode_utf8_prefix, format_hex_dump_lines,
+    classify_preview_kind, decode_text_prefix, format_hex_dump_lines,
 };
 pub use external::{VIEWER_WATCH_FLAG, run_viewer_watch_stdio};
 use external::{launch_external_and_watch, shred_on_error};
@@ -269,7 +269,7 @@ pub(crate) fn load_preview_from_path(
     let payload = match kind {
         PreviewKind::Text => {
             let text_bytes = read_up_to(path, MAX_INLINE_TEXT_BYTES)?;
-            if let Some((content, truncated, _)) = decode_utf8_prefix(&text_bytes, total_bytes) {
+            if let Some((content, truncated, _)) = decode_text_prefix(&text_bytes, total_bytes) {
                 let line_count = count_lines(&content);
                 PreviewPayload::Text(TextPreview {
                     content,
