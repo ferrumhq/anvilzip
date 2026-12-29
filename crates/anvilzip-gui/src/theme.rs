@@ -93,6 +93,11 @@ pub mod size {
     pub const CONTROL_H: f32 = 30.0;
     /// Height for fields and buttons set into a bar or table row too low for `CONTROL_H`.
     pub const CONTROL_H_INLINE: f32 = 20.0;
+    /// Row and control height of the Settings groups, which show everything at once.
+    pub const ROW_COMPACT_H: f32 = 24.0;
+    pub const CONTROL_COMPACT_H: f32 = 22.0;
+    pub const CHECKBOX: f32 = 16.0;
+    pub const RADIUS_CHECKBOX: u8 = 3;
     pub const MENU_PAD: i8 = 4;
     pub const MENU_W: f32 = 240.0;
     pub const MENU_ROW_H: f32 = 28.0;
