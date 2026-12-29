@@ -50,17 +50,20 @@ Filename: "{app}\anvilzip.exe"; Parameters: "--remove-integration"; Flags: runhi
 
 [Code]
 const
-  FORMAT_COUNT = 9;
+  FORMAT_COUNT = 8;
+  EXTRA_COUNT = 17;
   MENU_COUNT = 7;
 
 var
   IsUpgrade: Boolean;
   IntegrationPage: TWizardPage;
   FinishPage: TWizardPage;
-  FormatIds: array[0..8] of String;
-  FormatLabels: array[0..8] of String;
-  FormatDefaults: array[0..8] of Boolean;
-  FormatChecks: array[0..8] of TNewCheckBox;
+  FormatIds: array[0..7] of String;
+  FormatLabels: array[0..7] of String;
+  FormatDefaults: array[0..7] of Boolean;
+  FormatChecks: array[0..7] of TNewCheckBox;
+  ExtraIds: array[0..16] of String;
+  ExtraSelected: array[0..16] of Boolean;
   MenuIds: array[0..6] of String;
   MenuLabels: array[0..6] of String;
   MenuSelected: array[0..6] of Boolean;
@@ -121,7 +124,31 @@ begin
   FormatIds[5] := 'tar_xz';     FormatLabels[5] := 'TAR.XZ / XZ';     FormatDefaults[5] := True;
   FormatIds[6] := 'tar_bz2';    FormatLabels[6] := 'TAR.BZ2 / BZ2';   FormatDefaults[6] := True;
   FormatIds[7] := 'tar';        FormatLabels[7] := 'TAR';             FormatDefaults[7] := True;
-  FormatIds[8] := 'containers'; FormatLabels[8] := 'JAR / APK / CBZ'; FormatDefaults[8] := False;
+end;
+
+procedure InitExtraFormatData;
+var
+  I: Integer;
+begin
+  ExtraIds[0] := 'jar';
+  ExtraIds[1] := 'war';
+  ExtraIds[2] := 'ear';
+  ExtraIds[3] := 'apk';
+  ExtraIds[4] := 'aab';
+  ExtraIds[5] := 'ipa';
+  ExtraIds[6] := 'xpi';
+  ExtraIds[7] := 'crx';
+  ExtraIds[8] := 'whl';
+  ExtraIds[9] := 'nupkg';
+  ExtraIds[10] := 'vsix';
+  ExtraIds[11] := 'cbz';
+  ExtraIds[12] := 'cb7';
+  ExtraIds[13] := 'cbr';
+  ExtraIds[14] := 'pk3';
+  ExtraIds[15] := 'pk4';
+  ExtraIds[16] := 'love';
+  for I := 0 to EXTRA_COUNT - 1 do
+    ExtraSelected[I] := False;
 end;
 
 procedure InitContextMenuData;
@@ -149,8 +176,15 @@ begin
       Break;
     end;
   end;
+  for I := 0 to EXTRA_COUNT - 1 do
+  begin
+    if not ExtraSelected[I] then
+      AllChecked := False;
+  end;
   for I := 0 to FORMAT_COUNT - 1 do
     FormatChecks[I].Checked := not AllChecked;
+  for I := 0 to EXTRA_COUNT - 1 do
+    ExtraSelected[I] := not AllChecked;
 end;
 
 procedure ContextMenuEnabledClick(Sender: TObject);
@@ -230,6 +264,79 @@ begin
   end;
 end;
 
+procedure ShowOtherFormatsDialog(Sender: TObject);
+var
+  Form: TSetupForm;
+  HintLabel: TNewStaticText;
+  DialogChecks: array[0..16] of TNewCheckBox;
+  OkButton, CancelButton: TNewButton;
+  ColW, I: Integer;
+begin
+#if VER >= 0x06060000
+  Form := CreateCustomForm(300, 232, False, False);
+#else
+  Form := CreateCustomForm;
+  Form.ClientWidth := ScaleX(300);
+  Form.ClientHeight := ScaleY(232);
+#endif
+  try
+    Form.Caption := 'Other formats';
+
+    HintLabel := TNewStaticText.Create(Form);
+    HintLabel.Parent := Form;
+    HintLabel.Caption := 'Select more file types to open with AnvilZip:';
+    HintLabel.Left := ScaleX(14);
+    HintLabel.Top := ScaleY(12);
+
+    ColW := (Form.ClientWidth - ScaleX(36)) div 3;
+    for I := 0 to EXTRA_COUNT - 1 do
+    begin
+      DialogChecks[I] := TNewCheckBox.Create(Form);
+      DialogChecks[I].Parent := Form;
+      DialogChecks[I].Caption := '.' + ExtraIds[I];
+      DialogChecks[I].Checked := ExtraSelected[I];
+      DialogChecks[I].Left := ScaleX(18) + (I mod 3) * ColW;
+      DialogChecks[I].Top := ScaleY(38 + (I div 3) * 24);
+      DialogChecks[I].Width := ColW;
+      DialogChecks[I].Height := ScaleY(19);
+    end;
+
+    OkButton := TNewButton.Create(Form);
+    OkButton.Parent := Form;
+    OkButton.Caption := 'OK';
+    OkButton.ModalResult := mrOk;
+    OkButton.Default := True;
+    OkButton.Width := ScaleX(75);
+    OkButton.Height := ScaleY(24);
+    OkButton.Top := Form.ClientHeight - ScaleY(36);
+    OkButton.Left := Form.ClientWidth - ScaleX(170);
+
+    CancelButton := TNewButton.Create(Form);
+    CancelButton.Parent := Form;
+    CancelButton.Caption := 'Cancel';
+    CancelButton.ModalResult := mrCancel;
+    CancelButton.Cancel := True;
+    CancelButton.Width := ScaleX(75);
+    CancelButton.Height := ScaleY(24);
+    CancelButton.Top := OkButton.Top;
+    CancelButton.Left := Form.ClientWidth - ScaleX(88);
+
+#if VER >= 0x06060000
+    Form.FlipAndCenterIfNeeded(True, WizardForm, False);
+#else
+    Form.FlipSizeAndCenterIfNeeded(True, WizardForm, False);
+#endif
+
+    if Form.ShowModal = mrOk then
+    begin
+      for I := 0 to EXTRA_COUNT - 1 do
+        ExtraSelected[I] := DialogChecks[I].Checked;
+    end;
+  finally
+    Form.Free;
+  end;
+end;
+
 function BuildApplyIntegrationParams: String;
 var
   I: Integer;
@@ -243,6 +350,15 @@ begin
       if FormatsCsv <> '' then
         FormatsCsv := FormatsCsv + ',';
       FormatsCsv := FormatsCsv + FormatIds[I];
+    end;
+  end;
+  for I := 0 to EXTRA_COUNT - 1 do
+  begin
+    if ExtraSelected[I] then
+    begin
+      if FormatsCsv <> '' then
+        FormatsCsv := FormatsCsv + ',';
+      FormatsCsv := FormatsCsv + ExtraIds[I];
     end;
   end;
   if FormatsCsv = '' then
@@ -278,7 +394,7 @@ procedure CreateIntegrationPage;
 var
   SurfaceW, SurfaceH, Gap, LeftW, RightLeft, RightW: Integer;
   InfoH, InfoTop, MainH, ColGap, ColW, ShellTop, I, Col, Row: Integer;
-  ToggleAllButton: TNewButton;
+  ToggleAllButton, OtherFormatsButton: TNewButton;
   InfoBevel: TBevel;
   InfoLabel: TNewStaticText;
 begin
@@ -309,21 +425,21 @@ begin
     FormatChecks[I].Caption := FormatLabels[I];
     FormatChecks[I].Checked := FormatDefaults[I];
     FormatChecks[I].Height := ScaleY(19);
-    if I < FORMAT_COUNT - 1 then
-    begin
-      Col := I mod 2;
-      Row := I div 2;
-      FormatChecks[I].Left := ScaleX(12) + Col * (ColW + ColGap);
-      FormatChecks[I].Top := ScaleY(24 + Row * 25);
-      FormatChecks[I].Width := ColW;
-    end
-    else
-    begin
-      FormatChecks[I].Left := ScaleX(12);
-      FormatChecks[I].Top := ScaleY(24 + 4 * 25);
-      FormatChecks[I].Width := LeftW - ScaleX(24);
-    end;
+    Col := I mod 2;
+    Row := I div 2;
+    FormatChecks[I].Left := ScaleX(12) + Col * (ColW + ColGap);
+    FormatChecks[I].Top := ScaleY(24 + Row * 25);
+    FormatChecks[I].Width := ColW;
   end;
+
+  OtherFormatsButton := TNewButton.Create(WizardForm);
+  OtherFormatsButton.Parent := IntegrationPage.Surface;
+  OtherFormatsButton.Caption := 'Other formats...';
+  OtherFormatsButton.Left := ScaleX(12);
+  OtherFormatsButton.Top := ScaleY(24 + 4 * 25);
+  OtherFormatsButton.Width := ScaleX(120);
+  OtherFormatsButton.Height := ScaleY(23);
+  OtherFormatsButton.OnClick := @ShowOtherFormatsDialog;
 
   ToggleAllButton := TNewButton.Create(WizardForm);
   ToggleAllButton.Parent := IntegrationPage.Surface;
@@ -581,6 +697,7 @@ end;
 procedure InitializeWizard;
 begin
   InitFormatData;
+  InitExtraFormatData;
   InitContextMenuData;
   ConfigureSelectDirPage;
   CreateIntegrationPage;
