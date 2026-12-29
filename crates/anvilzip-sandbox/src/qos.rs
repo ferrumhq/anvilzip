@@ -81,7 +81,8 @@ where
 
 /// Scans the immediate children of `dir` in a single OS batch pass, appending traversable
 /// non-reparse subdirectories to `subdirs_out` and returning `(regular_file_bytes,
-/// regular_file_count, subdir_count)`.
+/// regular_file_count, subdir_count)`. A directory on a Linux kernel filesystem such as `/proc`
+/// holds no data and counts as empty.
 ///
 /// # Errors
 ///
@@ -94,6 +95,11 @@ pub fn scan_dir_immediate(
     let mut bytes = 0u64;
     let mut files = 0u64;
     let mut dirs = 0u64;
+
+    #[cfg(target_os = "linux")]
+    if crate::volumes::is_kernel_filesystem(dir) {
+        return Ok((bytes, files, dirs));
+    }
 
     visit_dir_entries(dir, |entry| {
         match entry.kind {

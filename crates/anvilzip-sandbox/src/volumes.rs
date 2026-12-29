@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VolumeKind {
@@ -98,34 +98,79 @@ fn list_linux_volumes() -> Vec<SystemVolume> {
     }
 }
 
+/// Filesystems whose files the kernel generates, so their sizes are not data on a disk:
+/// `/proc/kcore` alone reports 128 TiB.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-const PSEUDO_FS_TYPES: &[&str] = &[
-    "proc",
-    "sysfs",
-    "tmpfs",
-    "devtmpfs",
-    "devpts",
-    "cgroup",
-    "cgroup2",
-    "overlay",
-    "squashfs",
-    "tracefs",
-    "debugfs",
-    "securityfs",
-    "pstore",
-    "mqueue",
-    "hugetlbfs",
-    "fusectl",
-    "autofs",
-    "nsfs",
-    "efivarfs",
-    "bpf",
-    "binfmt_misc",
-    "ramfs",
-    "rpc_pipefs",
-    "configfs",
-    "selinuxfs",
-];
+fn is_kernel_fs(fs_type: &str) -> bool {
+    matches!(
+        fs_type,
+        "proc"
+            | "sysfs"
+            | "devtmpfs"
+            | "devpts"
+            | "cgroup"
+            | "cgroup2"
+            | "tracefs"
+            | "debugfs"
+            | "securityfs"
+            | "pstore"
+            | "mqueue"
+            | "hugetlbfs"
+            | "fusectl"
+            | "autofs"
+            | "nsfs"
+            | "efivarfs"
+            | "bpf"
+            | "binfmt_misc"
+            | "rpc_pipefs"
+            | "configfs"
+            | "selinuxfs"
+    )
+}
+
+/// Mounts that are never listed as volumes.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn is_pseudo_fs(fs_type: &str) -> bool {
+    is_kernel_fs(fs_type) || matches!(fs_type, "tmpfs" | "ramfs" | "overlay" | "squashfs")
+}
+
+/// Each mount point of `/proc/mounts`, marked when it is a kernel filesystem.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_mount_kinds(raw: &str) -> Vec<(PathBuf, bool)> {
+    raw.lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace().skip(1);
+            let mount = PathBuf::from(unescape_mount_path(fields.next()?));
+            Some((mount, is_kernel_fs(fields.next()?)))
+        })
+        .collect()
+}
+
+/// The mount holding `path` is the one with the longest matching mount point; of two mounts on
+/// the same point, the later one covers the earlier.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn lies_on_kernel_fs(mounts: &[(PathBuf, bool)], path: &Path) -> bool {
+    mounts
+        .iter()
+        .filter(|(mount, _)| path.starts_with(mount))
+        .max_by_key(|(mount, _)| mount.as_os_str().len())
+        .is_some_and(|&(_, kernel)| kernel)
+}
+
+/// Whether `path` is on a kernel filesystem. The mount table is read once: kernel filesystems
+/// are mounted at boot.
+#[cfg(target_os = "linux")]
+pub(crate) fn is_kernel_filesystem(path: &Path) -> bool {
+    static MOUNTS: std::sync::OnceLock<Vec<(PathBuf, bool)>> = std::sync::OnceLock::new();
+    let mounts = MOUNTS.get_or_init(|| match std::fs::read_to_string("/proc/mounts") {
+        Ok(raw) => parse_mount_kinds(&raw),
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to read /proc/mounts");
+            Vec::new()
+        }
+    });
+    lies_on_kernel_fs(mounts, path)
+}
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn is_network_fs(fs_type: &str) -> bool {
@@ -148,7 +193,7 @@ pub(crate) fn parse_proc_mounts(raw: &str) -> Vec<SystemVolume> {
         let Some(fs_type) = fields.next() else {
             continue;
         };
-        if PSEUDO_FS_TYPES.contains(&fs_type) {
+        if is_pseudo_fs(fs_type) {
             continue;
         }
 
@@ -299,6 +344,27 @@ overlay /var/lib/docker/overlay2 overlay rw 0 0
                 },
             ]
         );
+    }
+
+    #[test]
+    fn only_paths_held_by_a_kernel_mount_are_marked() {
+        let mounts = parse_mount_kinds(
+            "/dev/sda1 / ext4 rw 0 0\n\
+             proc /proc proc rw 0 0\n\
+             udev /dev devtmpfs rw 0 0\n\
+             tmpfs /dev/shm tmpfs rw 0 0\n\
+             systemd-1 /mnt/auto autofs rw 0 0\n\
+             /dev/sdb1 /mnt/auto ext4 rw 0 0\n",
+        );
+        let kernel = |path: &str| lies_on_kernel_fs(&mounts, Path::new(path));
+
+        assert!(kernel("/proc"));
+        assert!(kernel("/proc/self/task"));
+        assert!(kernel("/dev/input"));
+        assert!(!kernel("/dev/shm/cache"));
+        assert!(!kernel("/procedures"));
+        assert!(!kernel("/home/user"));
+        assert!(!kernel("/mnt/auto/photos"));
     }
 
     #[test]
