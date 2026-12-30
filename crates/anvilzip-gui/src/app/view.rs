@@ -437,6 +437,7 @@ impl AnvilZipApp {
                 .map(|r| r.size)
                 .sum()
         };
+        let notice = self.updater.notice();
         let status_view = StatusView {
             total_items: self.visible_rows.len(),
             selected_count: self.selected.len(),
@@ -445,6 +446,7 @@ impl AnvilZipApp {
             loading_label: loading_label.as_deref(),
             background_job_label: bg_job_label.as_deref(),
             background_job_cancelling: bg_job_cancelling,
+            update: notice.as_ref(),
         };
         match show_status_bar(ui, theme, &status_view) {
             Some(StatusAction::CancelLoading) => self.cancel_pending_list(),
@@ -454,6 +456,7 @@ impl AnvilZipApp {
                 }
             }
             Some(StatusAction::CancelJob) => self.cancel_active_job(),
+            Some(StatusAction::Update) => self.start_update(ui.ctx()),
             None => {}
         }
     }
@@ -569,6 +572,7 @@ impl eframe::App for AnvilZipApp {
             self.show_standalone_surface(ui, &ctx, &theme);
             return;
         }
+        self.poll_updater(&ctx);
         self.poll_pending_list();
         self.poll_folder_size_jobs(&ctx);
         self.system_icons.sync_environment(&ctx, dark);

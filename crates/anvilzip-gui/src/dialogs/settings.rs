@@ -6,7 +6,7 @@ use super::settings_integration::{
     IntegrationTabState, render_footer_actions, render_integration_tab,
 };
 use super::settings_nav::{SettingsSection, section_list};
-use super::settings_security::render_security_group;
+use super::settings_security::{UpdatesView, render_security_group};
 use super::settings_tabs::{render_appearance, render_archives, render_files};
 use crate::settings::GuiSettings;
 use crate::theme::{Theme, size};
@@ -30,6 +30,7 @@ pub struct SettingsDialogState {
     pub open: bool,
     section: SettingsSection,
     integration: IntegrationTabState,
+    pub updates: UpdatesView,
 }
 
 impl Default for SettingsDialogState {
@@ -38,6 +39,7 @@ impl Default for SettingsDialogState {
             open: false,
             section: SettingsSection::Appearance,
             integration: IntegrationTabState::default(),
+            updates: UpdatesView::default(),
         }
     }
 }
@@ -130,7 +132,7 @@ fn render_section(
         SettingsSection::Appearance => render_appearance(ui, theme, settings, system_accent),
         SettingsSection::Files => render_files(ui, theme, settings),
         SettingsSection::Archives => render_archives(ui, theme, settings),
-        SettingsSection::Security => render_security_group(ui, theme, settings),
+        SettingsSection::Security => render_security_group(ui, theme, settings, &mut state.updates),
         SettingsSection::Integration => {
             render_integration_tab(ui, theme, &mut state.integration);
             false

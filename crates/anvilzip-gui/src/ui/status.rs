@@ -1,7 +1,8 @@
-use egui::{Align, Button, Frame, Layout, Margin, RichText, Stroke, Ui};
+use egui::{Align, Button, Frame, Label, Layout, Margin, RichText, Stroke, Ui};
 
 use crate::theme::{Theme, size};
 use crate::ui::throttled_spinner;
+use crate::update::Notice;
 
 pub struct StatusView<'a> {
     pub total_items: usize,
@@ -11,12 +12,14 @@ pub struct StatusView<'a> {
     pub loading_label: Option<&'a str>,
     pub background_job_label: Option<&'a str>,
     pub background_job_cancelling: bool,
+    pub update: Option<&'a Notice>,
 }
 
 pub enum StatusAction {
     CancelLoading,
     ShowJobProgress,
     CancelJob,
+    Update,
 }
 
 pub fn show_status_bar(ui: &mut Ui, theme: &Theme, view: &StatusView<'_>) -> Option<StatusAction> {
@@ -64,6 +67,18 @@ pub fn show_status_bar(ui: &mut Ui, theme: &Theme, view: &StatusView<'_>) -> Opt
                         }
                         ui.label(RichText::new(label).size(12.0).color(theme.text_2));
                         throttled_spinner(ui);
+                    });
+                } else if let Some(notice) = view.update {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if let Some(button) = notice.button
+                            && ui
+                                .add(Button::new(RichText::new(button).size(12.0)).small())
+                                .clicked()
+                        {
+                            action = Some(StatusAction::Update);
+                        }
+                        let text = RichText::new(&notice.text).size(12.0).color(theme.text_2);
+                        ui.add(Label::new(text).truncate());
                     });
                 }
             });

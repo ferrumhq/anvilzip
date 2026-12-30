@@ -109,6 +109,9 @@ pub struct GuiSettings {
     pub delete_archive_after_extract: bool,
     pub strict_extract_quotas: bool,
     pub allow_degraded_sandbox: bool,
+    /// `None` until the switch in `Settings` is touched; Setup's choice applies meanwhile.
+    pub check_updates: Option<bool>,
+    pub last_update_check: u64,
 }
 
 impl Default for GuiSettings {
@@ -133,6 +136,8 @@ impl Default for GuiSettings {
             delete_archive_after_extract: false,
             strict_extract_quotas: false,
             allow_degraded_sandbox: false,
+            check_updates: None,
+            last_update_check: 0,
         }
     }
 }
@@ -231,6 +236,8 @@ mod tests {
             delete_archive_after_extract: true,
             strict_extract_quotas: true,
             allow_degraded_sandbox: true,
+            check_updates: Some(false),
+            last_update_check: 42,
         };
         custom.save_to(&path).expect("save settings");
         assert_eq!(GuiSettings::load_from(&path), custom);
