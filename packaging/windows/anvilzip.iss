@@ -40,6 +40,10 @@ OutputBaseFilename=AnvilZip-Setup-x64
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Files]
+; Read by the first page. Listed first so solid compression can unpack them early.
+Source: "setup-notes.txt"; Flags: dontcopy
+Source: "..\..\LICENSE-MIT"; Flags: dontcopy
+Source: "..\..\LICENSE-APACHE"; Flags: dontcopy
 Source: "{#SourceDir}\anvilzip.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\anvilzip-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
@@ -55,6 +59,7 @@ const
   FORMAT_COLUMNS = 3;
   MENU_COUNT = 7;
   REPOSITORY_URL = 'https://github.com/ferrumhq/anvilzip';
+  DONATE_URL = 'https://spolzer.com/donate';
   // `AnvilZip` is the value name the integration engine writes under RegisteredApplications.
   DEFAULT_APPS_URI = 'ms-settings:defaultapps?registeredAppUser=AnvilZip';
 
@@ -601,27 +606,12 @@ begin
   WizardForm.NextButton.OnClick(WizardForm.NextButton);
 end;
 
-procedure WhatsNewClick(Sender: TObject);
+procedure DonateClick(Sender: TObject);
 begin
-  OpenTarget(REPOSITORY_URL + '/releases', '');
+  OpenTarget(DONATE_URL, '');
 end;
 
-procedure HelpClick(Sender: TObject);
-begin
-  OpenTarget(REPOSITORY_URL + '#readme', '');
-end;
-
-procedure LicenseClick(Sender: TObject);
-begin
-  OpenTarget(ExpandConstant('{sys}\notepad.exe'), ExpandConstant('"{app}\LICENSE-MIT"'));
-end;
-
-procedure OpenFolderClick(Sender: TObject);
-begin
-  OpenTarget(ExpandConstant('{app}'), '');
-end;
-
-procedure OpenGitHubClick(Sender: TObject);
+procedure SourceCodeClick(Sender: TObject);
 begin
   OpenTarget(REPOSITORY_URL, '');
 end;
@@ -671,7 +661,7 @@ begin
 
   ThanksH := ScaleY(44);
   ThanksTop := FinishPage.SurfaceHeight - ThanksH;
-  GridTop := ThanksTop - ScaleY(68);
+  GridTop := ThanksTop - ScaleY(36);
   DefaultsTop := GridTop - ScaleY(34);
   TextH := DefaultsTop - ScaleY(8);
 
@@ -688,12 +678,9 @@ begin
   DefaultAppsButton := AddFinishButton('Set defaults in Windows...', 1, DefaultsTop);
   DefaultAppsButton.OnClick := @DefaultAppsClick;
 
-  AddFinishButton('What''s new', 0, GridTop).OnClick := @WhatsNewClick;
-  AddFinishButton('Run AnvilZip', 1, GridTop).OnClick := @LaunchAppClick;
-  AddFinishButton('Help', 2, GridTop).OnClick := @HelpClick;
-  AddFinishButton('License', 0, GridTop + ScaleY(32)).OnClick := @LicenseClick;
-  AddFinishButton('Open folder', 1, GridTop + ScaleY(32)).OnClick := @OpenFolderClick;
-  AddFinishButton('GitHub', 2, GridTop + ScaleY(32)).OnClick := @OpenGitHubClick;
+  AddFinishButton('Donate', 0, GridTop).OnClick := @DonateClick;
+  AddFinishButton('Source code', 1, GridTop).OnClick := @SourceCodeClick;
+  AddFinishButton('Run AnvilZip', 2, GridTop).OnClick := @LaunchAppClick;
 
   AddFrame(ThanksTop, ThanksH);
   ThanksLabel := TNewStaticText.Create(WizardForm);
@@ -719,6 +706,22 @@ begin
     'AnvilZip is free and open source, licensed under MIT OR Apache-2.0.';
   FinishTextLabel.Caption := Text;
   DefaultAppsButton.Visible := PendingTypes <> '';
+end;
+
+function ReadTemporaryText(const FileName: String): String;
+var
+  Lines: TArrayOfString;
+  I: Integer;
+begin
+  Result := '';
+  ExtractTemporaryFile(FileName);
+  if not LoadStringsFromFile(ExpandConstant('{tmp}\') + FileName, Lines) then
+  begin
+    Log('Could not read ' + FileName);
+    Exit;
+  end;
+  for I := 0 to GetArrayLength(Lines) - 1 do
+    Result := Result + Lines[I] + #13#10;
 end;
 
 procedure ConfigureSelectDirPage;
@@ -749,18 +752,11 @@ begin
   LicenseMemo.ScrollBars := ssVertical;
   LicenseMemo.WordWrap := True;
   LicenseMemo.Anchors := [akLeft, akTop, akRight, akBottom];
-  LicenseMemo.Lines.Add('AnvilZip {#AppVersion} - Security-first sandboxed archive manager');
-  LicenseMemo.Lines.Add('');
-  LicenseMemo.Lines.Add(
-    'AnvilZip extracts and inspects archives inside an isolated OS sandbox with path-traversal protection, zip-bomb quotas, and Windows Mark-of-the-Web (Zone.Identifier) propagation.'
-  );
-  LicenseMemo.Lines.Add('');
-  LicenseMemo.Lines.Add('License: Dual-licensed under MIT OR Apache-2.0.');
-  LicenseMemo.Lines.Add(
-    'Full license texts (LICENSE-MIT and LICENSE-APACHE) are installed alongside the application.'
-  );
-  LicenseMemo.Lines.Add('');
-  LicenseMemo.Lines.Add('Source & documentation: https://github.com/ferrumhq/anvilzip');
+  // Assigning the whole text keeps the view at the first line.
+  LicenseMemo.Text :=
+    ReadTemporaryText('setup-notes.txt') + #13#10 +
+    ReadTemporaryText('LICENSE-MIT') + #13#10 +
+    ReadTemporaryText('LICENSE-APACHE');
 end;
 
 procedure InitializeWizard;
