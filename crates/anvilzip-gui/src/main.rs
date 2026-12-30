@@ -18,6 +18,7 @@ mod shell_coalesce;
 mod system_icons;
 mod theme;
 mod ui;
+mod update;
 mod viewer;
 
 use std::collections::BTreeSet;

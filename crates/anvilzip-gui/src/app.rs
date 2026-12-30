@@ -36,6 +36,7 @@ use crate::theme::{SystemThemeObserver, Theme};
 use crate::ui::table::InlineRenameState;
 use crate::ui::table_dnd::TableDragState;
 use crate::ui::table_marquee::TableMarqueeState;
+use crate::update::Updater;
 
 const FRAME_THEME_DELAY: u8 = 2;
 
@@ -92,6 +93,7 @@ pub struct AnvilZipApp {
     drag_staging: Vec<SecureTempDir>,
     toast: Option<Toast>,
     settings_dialog: SettingsDialogState,
+    updater: Updater,
     banner_error: Option<String>,
     last_window_title: String,
     /// Frames left until the title bar is given a changed theme.
@@ -163,6 +165,7 @@ impl AnvilZipApp {
             drag_staging: Vec::new(),
             toast: None,
             settings_dialog: SettingsDialogState::default(),
+            updater: Updater::default(),
             banner_error: None,
             last_window_title: initial_title,
             frame_theme_delay: None,
@@ -171,6 +174,7 @@ impl AnvilZipApp {
         app.resolve_theme(&cc.egui_ctx);
         app.apply_launch_action(launch, &fallback_dir, &cc.egui_ctx);
         app.sync_window_title(&cc.egui_ctx);
+        app.start_daily_update_check(&cc.egui_ctx);
         app
     }
 
@@ -979,6 +983,7 @@ mod inspect;
 mod modals;
 mod ops;
 mod shortcuts;
+mod updates;
 mod view;
 mod worker;
 

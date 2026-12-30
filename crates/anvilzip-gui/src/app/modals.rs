@@ -308,6 +308,9 @@ impl AnvilZipApp {
         let prev_hidden = self.settings.show_hidden_files;
         let prev_auto_sizes = self.settings.auto_folder_sizes;
         let sys_accent = self.theme_observer.current().accent;
+        if self.settings_dialog.open {
+            self.settings_dialog.updates.summary = self.updater.summary();
+        }
         if show_settings_dialog(
             ctx,
             theme,
@@ -323,6 +326,10 @@ impl AnvilZipApp {
             } else if !self.settings.auto_folder_sizes && prev_auto_sizes {
                 self.cancel_folder_size_jobs();
             }
+        }
+
+        if std::mem::take(&mut self.settings_dialog.updates.check_requested) {
+            self.updater.check(ctx, true);
         }
 
         if let Some(toast) = &self.toast
