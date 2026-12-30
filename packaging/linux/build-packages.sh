@@ -25,8 +25,10 @@ CLI_BIN="${RELEASE_DIR}/anvilzip-cli"
 ICON_FILE="${REPO_ROOT}/packaging/icons/anvilzip.png"
 LICENSE_MIT="${REPO_ROOT}/LICENSE-MIT"
 LICENSE_APACHE="${REPO_ROOT}/LICENSE-APACHE"
+# The release binaries read RAR, so every package carries the license of that code.
+LICENSE_UNRAR="${REPO_ROOT}/packaging/windows/license-unrar.txt"
 
-for required in "${GUI_BIN}" "${CLI_BIN}" "${ICON_FILE}" "${LICENSE_MIT}" "${LICENSE_APACHE}"; do
+for required in "${GUI_BIN}" "${CLI_BIN}" "${ICON_FILE}" "${LICENSE_MIT}" "${LICENSE_APACHE}" "${LICENSE_UNRAR}"; do
   if [[ ! -f "${required}" ]]; then
     echo "Missing required file: ${required}" >&2
     exit 1
@@ -55,6 +57,7 @@ install -m 0755 "${CLI_BIN}" "${PKG_ROOT}/bin/anvilzip-cli"
 install -m 0644 "${ICON_FILE}" "${PKG_ROOT}/share/icons/hicolor/256x256/apps/anvilzip.png"
 install -m 0644 "${LICENSE_MIT}" "${PKG_ROOT}/share/doc/anvilzip/LICENSE-MIT"
 install -m 0644 "${LICENSE_APACHE}" "${PKG_ROOT}/share/doc/anvilzip/LICENSE-APACHE"
+install -m 0644 "${LICENSE_UNRAR}" "${PKG_ROOT}/share/doc/anvilzip/LICENSE-UNRAR"
 DESKTOP_FILE="${WORK_DIR}/anvilzip.desktop"
 sed 's|^Exec=/usr/bin/anvilzip |Exec=anvilzip |' \
   "${EXPORT}/share/applications/anvilzip.desktop" > "${DESKTOP_FILE}"
@@ -144,6 +147,7 @@ if command -v appimagetool >/dev/null 2>&1; then
   install -m 0644 "${ICON_FILE}" "${APPDIR}/usr/share/icons/hicolor/256x256/apps/anvilzip.png"
   install -m 0644 "${LICENSE_MIT}" "${APPDIR}/usr/share/doc/anvilzip/LICENSE-MIT"
   install -m 0644 "${LICENSE_APACHE}" "${APPDIR}/usr/share/doc/anvilzip/LICENSE-APACHE"
+  install -m 0644 "${LICENSE_UNRAR}" "${APPDIR}/usr/share/doc/anvilzip/LICENSE-UNRAR"
   install -m 0644 "${DESKTOP_FILE}" "${APPDIR}/anvilzip.desktop"
   install -m 0644 "${ICON_FILE}" "${APPDIR}/anvilzip.png"
   ln -sf "anvilzip.png" "${APPDIR}/.DirIcon"
@@ -178,6 +182,7 @@ install -m 0644 "${DESKTOP_FILE}" "${TAR_STAGE}/anvilzip.desktop"
 install -m 0644 "${ICON_FILE}" "${TAR_STAGE}/anvilzip.png"
 install -m 0644 "${LICENSE_MIT}" "${TAR_STAGE}/LICENSE-MIT"
 install -m 0644 "${LICENSE_APACHE}" "${TAR_STAGE}/LICENSE-APACHE"
+install -m 0644 "${LICENSE_UNRAR}" "${TAR_STAGE}/LICENSE-UNRAR"
 
 TAR_OUT="${OUT_DIR}/${TAR_NAME}.tar.zst"
 rm -f "${TAR_OUT}"
