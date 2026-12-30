@@ -186,7 +186,7 @@ jobs:
       - name: Build the repositories with a throwaway key
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends apt-utils createrepo-c gnupg pacman-package-manager rpm
+          sudo apt-get install -y --no-install-recommends apt-utils createrepo-c gnupg libarchive-tools makepkg pacman-package-manager rpm
           export GNUPGHOME="$(mktemp -d)"
           gpg --batch --passphrase '' --quick-generate-key 'AnvilZip CI <ci@localhost>' rsa3072 sign 1d
           REPO_KEY_ID=ci@localhost bash packaging/linux/build-repos.sh dist repo http://127.0.0.1:8000
