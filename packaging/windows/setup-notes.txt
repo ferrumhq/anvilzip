@@ -47,4 +47,4 @@ SOURCE CODE
 https://github.com/ferrumhq/anvilzip
 
 LICENSE
-AnvilZip is licensed under MIT OR Apache-2.0; both texts follow. RAR reading uses the unrar-rs library under the terms of the UnRAR license, which does not allow using that code to create RAR archives.
+AnvilZip is licensed under MIT OR Apache-2.0. RAR reading uses the unrar-rs library, whose engine is bound by the UnRAR license restriction. All three texts follow in full: MIT, Apache-2.0 and unrar-rs with UnRAR.
