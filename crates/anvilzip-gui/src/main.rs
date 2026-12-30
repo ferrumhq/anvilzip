@@ -31,6 +31,17 @@ use tracing::warn;
 use crate::app::AnvilZipApp;
 use crate::launch::StartupMode;
 
+fn export_linux_files(prefix: &std::path::Path) -> ExitCode {
+    match anvilzip_sandbox::write_package_files(prefix, "/usr/bin/anvilzip") {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            warn!(error = %err, "failed to write the Linux integration files");
+            eprintln!("failed to write the Linux integration files: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().collect();
     let launch_action = match launch::parse_startup_mode(&args) {
@@ -107,6 +118,7 @@ fn main() -> ExitCode {
                 }
             };
         }
+        Ok(StartupMode::ExportLinuxFiles { prefix }) => return export_linux_files(&prefix),
         Ok(StartupMode::Cli) => return anvilzip_cli::run_from_args(args),
         Ok(StartupMode::Gui(action)) => action,
         Err(msg) => {

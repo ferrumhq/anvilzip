@@ -1,14 +1,12 @@
+use std::path::Path;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 
 use anvilzip_sandbox::{
     CONTEXT_MENU_ITEMS, IntegrationConfig, apply_integration, integration_supported,
-    query_integration_state, remove_all_integration,
+    menus_come_with_package, query_integration_state, remove_all_integration,
 };
-use egui::{
-    Align, Context, CornerRadius, Frame, Label, Layout, Margin, Response, RichText, Stroke,
-    TextWrapMode, Ui,
-};
+use egui::{Align, Context, Frame, Label, Layout, Margin, Response, RichText, TextWrapMode, Ui};
 use tracing::warn;
 
 use super::settings_group::{GROUP_GAP, group, row, two_columns};
@@ -20,6 +18,27 @@ use crate::ui::throttled_spinner;
 
 const MENU_INDENT: i8 = 22;
 pub(super) const APPLYING: &str = "Applying changes...";
+
+const APPLIED: &str = if cfg!(windows) {
+    "Applied to Windows Explorer"
+} else {
+    "Applied to your desktop"
+};
+const REMOVED: &str = if cfg!(windows) {
+    "Removed Windows integration"
+} else {
+    "Removed desktop integration"
+};
+const SETUP_HINT: &str = if cfg!(windows) {
+    "Choose file associations, shortcuts, and Explorer context menu items, then click Apply."
+} else {
+    "Choose the file types AnvilZip opens and the menu items, then click Apply."
+};
+const MENU_TOGGLE: &str = if cfg!(windows) {
+    "Integrate into context menu"
+} else {
+    "Add to file manager menus"
+};
 
 struct IntegrationApplyOutcome {
     applied_config: IntegrationConfig,
@@ -33,6 +52,7 @@ enum IntegrationOpState {
     Failed(String),
 }
 
+#[allow(clippy::struct_excessive_bools)]
 pub(super) struct IntegrationTabState {
     loaded: bool,
     setup_mode: bool,
@@ -41,6 +61,7 @@ pub(super) struct IntegrationTabState {
     op: IntegrationOpState,
     load_error: Option<String>,
     other_formats_open: bool,
+    packaged_menus: bool,
 }
 
 impl Default for IntegrationTabState {
@@ -53,6 +74,7 @@ impl Default for IntegrationTabState {
             op: IntegrationOpState::Idle,
             load_error: None,
             other_formats_open: false,
+            packaged_menus: false,
         }
     }
 }
@@ -87,6 +109,7 @@ impl IntegrationTabState {
             return;
         }
         match std::env::current_exe().and_then(|exe| {
+            self.packaged_menus = menus_come_with_package(&exe);
             query_integration_state(&exe).map_err(|err| std::io::Error::other(err.to_string()))
         }) {
             Ok(config) => {
@@ -94,7 +117,7 @@ impl IntegrationTabState {
                 self.draft = config;
             }
             Err(err) => {
-                warn!(error = %err, "failed to query Windows integration state");
+                warn!(error = %err, "failed to query system integration state");
                 self.load_error = Some(format!("Could not read current integration state: {err}"));
             }
         }
@@ -145,20 +168,15 @@ impl IntegrationTabState {
                             .map_err(|err| err.to_string())
                             .map(|()| IntegrationApplyOutcome {
                                 applied_config: IntegrationConfig::empty(),
-                                message: "Removed Windows integration".to_owned(),
+                                message: REMOVED.to_owned(),
                             })
                     } else {
                         apply_integration(&exe, &config)
+                            .and_then(|_report| applied_state(&exe, config))
                             .map_err(|err| err.to_string())
-                            .map(|_report| {
-                                let mut normalized = config;
-                                if normalized.context_menu_items.is_empty() {
-                                    normalized.context_menu_enabled = false;
-                                }
-                                IntegrationApplyOutcome {
-                                    applied_config: normalized,
-                                    message: "Applied to Windows Explorer".to_owned(),
-                                }
+                            .map(|applied_config| IntegrationApplyOutcome {
+                                applied_config,
+                                message: APPLIED.to_owned(),
                             })
                     }
                 });
@@ -171,9 +189,25 @@ impl IntegrationTabState {
     }
 }
 
+/// What the dialog shows after applying `config`. On Linux some choices have nowhere to be
+/// stored, so the state is read back.
+fn applied_state(
+    exe: &Path,
+    mut config: IntegrationConfig,
+) -> anvilzip_types::Result<IntegrationConfig> {
+    if cfg!(target_os = "linux") {
+        return query_integration_state(exe);
+    }
+    if config.context_menu_items.is_empty() {
+        config.context_menu_enabled = false;
+    }
+    Ok(config)
+}
+
 pub(super) fn render_integration_tab(ui: &mut Ui, theme: &Theme, state: &mut IntegrationTabState) {
     if !integration_supported() {
-        render_linux_notice(ui, theme);
+        let text = "Desktop integration is not available on this system.";
+        ui.label(RichText::new(text).color(theme.text_2));
         return;
     }
 
@@ -189,13 +223,7 @@ fn render_integration_body(
     applying: bool,
 ) {
     if state.setup_mode {
-        ui.label(
-            RichText::new(
-                "Choose file associations, shortcuts, and Explorer context menu items, then click Apply.",
-            )
-            .size(12.5)
-            .color(theme.text_2),
-        );
+        ui.label(RichText::new(SETUP_HINT).size(12.5).color(theme.text_2));
     }
 
     if let Some(err) = &state.load_error {
@@ -207,48 +235,27 @@ fn render_integration_body(
 
     let draft = &mut state.draft;
     let others_open = &mut state.other_formats_open;
+    let packaged_menus = state.packaged_menus;
     two_columns(ui, |left, right| {
         formats_group(left, theme, draft, others_open, applying);
-        left.add_space(GROUP_GAP);
-        shortcuts_group(left, theme, draft, applying);
-        shell_group(right, theme, draft, applying);
+        if cfg!(windows) {
+            left.add_space(GROUP_GAP);
+            shortcuts_group(left, theme, draft, applying);
+        }
+        if packaged_menus {
+            packaged_menus_group(right, theme);
+        } else {
+            shell_group(right, theme, draft, applying);
+        }
     });
 }
 
-fn render_linux_notice(ui: &mut Ui, theme: &Theme) {
-    ui.label(
-        RichText::new("Desktop & Shell Integration")
-            .strong()
-            .color(theme.text),
-    );
-    ui.add_space(8.0);
-    Frame::NONE
-        .fill(theme.panel)
-        .stroke(Stroke::new(1.0, theme.line))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::same(12))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal_top(|ui| {
-                ui.add(Icon::Info.image(16.0, theme.accent));
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new(
-                            "Interactive HKCU file associations and Windows Explorer context menu settings are available on Windows.",
-                        )
-                        .color(theme.text),
-                    );
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(
-                            "On Linux, desktop entries and MIME associations are managed by the system package (.deb / AppImage and anvilzip.desktop).",
-                        )
-                        .size(12.0)
-                        .color(theme.text_2),
-                    );
-                });
-            });
-        });
+fn packaged_menus_group(ui: &mut Ui, theme: &Theme) {
+    group(ui, theme, Some("Shell integration"), |ui| {
+        let note = "The package adds AnvilZip to the menus of your file manager. \
+                    To turn entries off, use the file manager's own settings.";
+        ui.add(Label::new(RichText::new(note).size(12.0).color(theme.text_2)).wrap());
+    });
 }
 
 fn shortcuts_group(ui: &mut Ui, theme: &Theme, draft: &mut IntegrationConfig, applying: bool) {
@@ -270,7 +277,7 @@ fn shell_group(ui: &mut Ui, theme: &Theme, draft: &mut IntegrationConfig, applyi
             theme,
             !applying,
             &mut draft.context_menu_enabled,
-            "Integrate into context menu",
+            MENU_TOGGLE,
         );
         let items_enabled = !applying && draft.context_menu_enabled;
         let indent = Margin {

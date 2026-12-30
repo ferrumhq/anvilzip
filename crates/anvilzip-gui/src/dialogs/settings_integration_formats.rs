@@ -1,6 +1,8 @@
 //! File associations: the common formats in a grid, the containers in a popup.
 
-use anvilzip_sandbox::{FORMAT_ASSOC_GROUPS, FormatAssocGroup, IntegrationConfig};
+use anvilzip_sandbox::{
+    FORMAT_ASSOC_GROUPS, FormatAssocGroup, IntegrationConfig, format_supported,
+};
 use egui::{Grid, Key, Label, Modifiers, Popup, PopupCloseBehavior, RichText, Ui};
 
 use super::settings_group::{group, row};
@@ -10,6 +12,18 @@ use crate::ui::controls::compact_button;
 
 const COLUMNS: usize = 3;
 const COLUMN_GAP: f32 = 6.0;
+const SCOPE_NOTE: &str = if cfg!(windows) {
+    "Applies per-user in HKCU without admin rights."
+} else {
+    "Sets your default applications. No admin rights needed."
+};
+
+/// The groups this system can associate, either the common ones or the containers.
+fn offered(extra: bool) -> impl Iterator<Item = &'static FormatAssocGroup> {
+    FORMAT_ASSOC_GROUPS
+        .iter()
+        .filter(move |format| format.extra == extra && format_supported(format))
+}
 
 pub(super) fn formats_group(
     ui: &mut Ui,
@@ -37,9 +51,7 @@ pub(super) fn formats_group(
             other_formats_button(ui, theme, draft, others_open, applying);
         });
 
-        let note = RichText::new("Applies per-user in HKCU without admin rights.")
-            .size(11.5)
-            .color(theme.text_2);
+        let note = RichText::new(SCOPE_NOTE).size(11.5).color(theme.text_2);
         ui.add(Label::new(note).wrap());
     });
 }
@@ -51,9 +63,8 @@ fn other_formats_button(
     open: &mut bool,
     applying: bool,
 ) {
-    let others = FORMAT_ASSOC_GROUPS.iter().filter(|format| format.extra);
-    let total = others.clone().count();
-    let selected = others
+    let total = offered(true).count();
+    let selected = offered(true)
         .filter(|format| draft.associated_formats.contains(format.id))
         .count();
     let label = format!("Other formats ({selected} of {total})...");
@@ -92,10 +103,7 @@ fn format_grid(
     extra: bool,
     applying: bool,
 ) {
-    let formats: Vec<&FormatAssocGroup> = FORMAT_ASSOC_GROUPS
-        .iter()
-        .filter(|format| format.extra == extra)
-        .collect();
+    let formats: Vec<&FormatAssocGroup> = offered(extra).collect();
     Grid::new(id)
         .num_columns(COLUMNS)
         .min_row_height(size::ROW_H)
