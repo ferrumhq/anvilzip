@@ -131,6 +131,8 @@ jobs:
 
           $portable = Join-Path $distDir "AnvilZip-Portable-x64.exe"
           Copy-Item (Join-Path $releaseDir "anvilzip.exe") $portable
+          # A single portable file cannot carry it, so the RAR license is released next to it.
+          Copy-Item "packaging\windows\license-unrar.txt" (Join-Path $distDir "LICENSE-UNRAR.txt")
 
           foreach ($artifact in @(
             (Join-Path $distDir "AnvilZip-Setup-x64.exe"),
