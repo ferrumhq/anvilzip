@@ -31,7 +31,11 @@ add_by_hand() {
       fingerprint=$(gpg --show-keys --with-colons /tmp/anvilzip.asc | awk -F: '/^fpr:/ {print $10; exit}')
       pacman-key --lsign-key "$fingerprint"
       printf '\n[anvilzip]\nSigLevel = Required\nServer = %s/arch/$arch\n' "$url" >> /etc/pacman.conf
-      pacman -Syu --noconfirm anvilzip
+      conf=$(mktemp)
+      printf '[options]\nArchitecture = auto\n[anvilzip]\nSigLevel = Required\nServer = %s/arch/$arch\n' "$url" > "$conf"
+      pacman --config "$conf" -Sy
+      rm "$conf"
+      pacman -S --needed --noconfirm anvilzip
       ;;
   esac
 }
@@ -72,6 +76,17 @@ case $manager in
     ;;
 esac
 
+core_and_extra() {
+  sha256sum /var/lib/pacman/sync/core.db /var/lib/pacman/sync/extra.db
+}
+
+# The Arch image ships without package lists, and a system in use has them.
+if [ "$manager" = pacman ]; then
+  pacman -Sy
+  lists=$(core_and_extra)
+  pacman -Q > /tmp/packages.before
+fi
+
 case $mode in
   manual) add_by_hand ;;
   script) add_with_script ;;
@@ -80,6 +95,17 @@ case $mode in
     exit 1
     ;;
 esac
+
+# Installing AnvilZip must not upgrade the system.
+if [ "$manager" = pacman ]; then
+  test "$(core_and_extra)" = "$lists"
+  pacman -Q > /tmp/packages.after
+  # Prints each package that was there before and is now gone or at another version.
+  if grep -Fxv -f /tmp/packages.after /tmp/packages.before; then
+    echo "installing AnvilZip changed packages that were already installed" >&2
+    exit 1
+  fi
+fi
 
 anvilzip --version
 anvilzip-cli --version
