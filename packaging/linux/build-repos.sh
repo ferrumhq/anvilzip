@@ -83,6 +83,11 @@ cat > "${OUT}/index.html" <<EOF
 <meta charset="utf-8">
 <title>AnvilZip packages</title>
 <h1>AnvilZip packages</h1>
+<p>Install with one command. Linux:</p>
+<pre>curl -fsSL ${URL}/install.sh | sh</pre>
+<p>Windows, in PowerShell:</p>
+<pre>irm ${URL}/install.ps1 | iex</pre>
+<p>Or add the repository by hand.</p>
 <p>Signing key fingerprint: <code>${FINGERPRINT}</code></p>
 <h2>Debian, Ubuntu, Mint</h2>
 <pre>sudo install -d /etc/apt/keyrings
