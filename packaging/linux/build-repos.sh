@@ -102,6 +102,10 @@ sudo dnf install anvilzip</pre>
 <pre>curl -fsSL ${URL}/anvilzip.asc | sudo pacman-key --add -
 sudo pacman-key --lsign-key ${FINGERPRINT}
 printf '\n[anvilzip]\nSigLevel = Required\nServer = ${URL}/arch/\$arch\n' | sudo tee -a /etc/pacman.conf
-sudo pacman -Syu anvilzip</pre>
+conf=\$(mktemp)
+printf '[options]\nArchitecture = auto\n[anvilzip]\nSigLevel = Required\nServer = ${URL}/arch/\$arch\n' > "\$conf"
+sudo pacman --config "\$conf" -Sy
+rm "\$conf"
+sudo pacman -S --needed anvilzip</pre>
 </html>
 EOF

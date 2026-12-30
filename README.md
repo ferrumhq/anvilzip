@@ -49,7 +49,11 @@ Arch and derivatives:
 curl -fsSL https://ferrumhq.github.io/anvilzip/anvilzip.asc | sudo pacman-key --add -
 sudo pacman-key --lsign-key F9F810C9FAEE6F699FF8FD9DE9DA7EE3A07072D2
 printf '\n[anvilzip]\nSigLevel = Required\nServer = https://ferrumhq.github.io/anvilzip/arch/$arch\n' | sudo tee -a /etc/pacman.conf
-sudo pacman -Syu anvilzip
+conf=$(mktemp)
+printf '[options]\nArchitecture = auto\n[anvilzip]\nSigLevel = Required\nServer = https://ferrumhq.github.io/anvilzip/arch/$arch\n' > "$conf"
+sudo pacman --config "$conf" -Sy
+rm "$conf"
+sudo pacman -S --needed anvilzip
 ```
 
 **Linux, from a release file:**
