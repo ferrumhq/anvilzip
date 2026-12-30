@@ -1,1 +1,7 @@
 * text=auto eol=lf
+
+# Binary files are stored byte for byte.
+*.bmp binary
+*.cab binary
+*.ico binary
+*.png binary
