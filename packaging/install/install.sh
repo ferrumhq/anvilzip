@@ -132,8 +132,14 @@ add_pacman() {
     printf '\n[anvilzip]\nSigLevel = Required\nServer = %s/arch/$arch\n' "$url" |
       $sudo tee -a /etc/pacman.conf >/dev/null
   fi
-  # A full upgrade with the install: Arch does not support partial upgrades.
-  $sudo pacman -Syu --needed $noconfirm anvilzip <"$input"
+  # Only the AnvilZip list is synced, through a configuration that names no other
+  # repository. The other lists stay as they were, so -S takes AnvilZip and what it
+  # lacks and leaves the installed packages alone.
+  own="$tmp/pacman.conf"
+  awk '/^[[:space:]]*\[/ { keep = /^[[:space:]]*\[(options|anvilzip)\]/ } keep' \
+    /etc/pacman.conf >"$own"
+  $sudo pacman --config "$own" -Sy </dev/null
+  $sudo pacman -S --needed $noconfirm anvilzip <"$input"
 }
 
 main
