@@ -38,7 +38,7 @@ WHAT IT DOES NOT PROTECT
 - It cannot protect against a compromised system or a person with administrator access to your computer.
 
 NETWORK AND DATA
-AnvilZip has no telemetry, no crash reports and no advertising. Once a day the desktop program asks GitHub whether a newer version exists. It connects nowhere else, the request carries nothing about you, and nothing is downloaded or installed until you press Update. You can turn the check off on the next page or later in Settings -> Security. The command line never uses the network. Your settings are stored on this computer. The "Donate" and "Source code" buttons at the end of Setup open a web page only when you press them.
+AnvilZip has no telemetry, no crash reports and no advertising. Once a day the desktop program asks GitHub whether a newer version exists. It connects nowhere else, the request carries nothing about you, and nothing is downloaded or installed until you press Update. You can turn the check off on the next page or later in Settings -> Security. The command line never uses the network. Your settings are stored on this computer. The "Source code" button at the end of Setup opens a web page only when you press it.
 
 NO WARRANTY
 AnvilZip is provided "as is", without warranty of any kind. Keep a copy of files you cannot afford to lose. The program is not code-signed, so Windows may show a SmartScreen warning.

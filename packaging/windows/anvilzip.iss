@@ -65,7 +65,6 @@ const
   FORMAT_COLUMNS = 3;
   MENU_COUNT = 7;
   REPOSITORY_URL = 'https://github.com/ferrumhq/anvilzip';
-  DONATE_URL = 'https://spolzer.com/donate';
   // `AnvilZip` is the value name the integration engine writes under RegisteredApplications.
   DEFAULT_APPS_URI = 'ms-settings:defaultapps?registeredAppUser=AnvilZip';
 
@@ -634,11 +633,6 @@ begin
   WizardForm.NextButton.OnClick(WizardForm.NextButton);
 end;
 
-procedure DonateClick(Sender: TObject);
-begin
-  OpenTarget(DONATE_URL, '');
-end;
-
 procedure SourceCodeClick(Sender: TObject);
 begin
   OpenTarget(REPOSITORY_URL, '');
@@ -680,6 +674,7 @@ procedure CreateFinishPage;
 var
   TextH, DefaultsTop, GridTop, ThanksTop, ThanksH: Integer;
   ThanksLabel: TNewStaticText;
+  SourceButton, RunButton: TNewButton;
 begin
   FinishPage := CreateCustomPage(
     IntegrationPage.ID,
@@ -706,9 +701,14 @@ begin
   DefaultAppsButton := AddFinishButton('Set defaults in Windows...', 1, DefaultsTop);
   DefaultAppsButton.OnClick := @DefaultAppsClick;
 
-  AddFinishButton('Donate', 0, GridTop).OnClick := @DonateClick;
-  AddFinishButton('Source code', 1, GridTop).OnClick := @SourceCodeClick;
-  AddFinishButton('Run AnvilZip', 2, GridTop).OnClick := @LaunchAppClick;
+  SourceButton := AddFinishButton('Source code', 0, GridTop);
+  SourceButton.OnClick := @SourceCodeClick;
+  RunButton := AddFinishButton('Run AnvilZip', 1, GridTop);
+  RunButton.OnClick := @LaunchAppClick;
+  { This row holds two buttons, so each takes half of the width instead of a third. }
+  SourceButton.Width := (FinishPage.SurfaceWidth - ScaleX(6)) div 2;
+  RunButton.Width := SourceButton.Width;
+  RunButton.Left := FinishPage.SurfaceWidth - RunButton.Width;
 
   AddFrame(ThanksTop, ThanksH);
   ThanksLabel := TNewStaticText.Create(WizardForm);
