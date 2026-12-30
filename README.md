@@ -116,12 +116,13 @@ The Linux packages add AnvilZip to the menus of Dolphin, Nemo and GNOME Files, a
   - `anvilzip --extract-here <archive>` — extracts directly into the archive's folder.
   - `anvilzip --extract-to <archive>` — opens the extraction dialog for the archive.
   - `anvilzip --add <paths...>` — opens the create-archive dialog pre-populated with `<paths...>`.
-- **CLI subcommands** (also available via the headless `anvilzip-cli` binary):
-  - `anvilzip pack <output> <inputs...>` — creates `.zip`, `.7z`, seekable `.tar.zst`, `.tar`, `.tar.gz`, `.tar.xz`, or `.tar.bz2` archives (`--password`, `--zip-crypto`, `--comment`). A password-protected tar archive must be named `*.tar.*.age`.
-  - `anvilzip unpack <archive> -o <dir>` — extracts an archive inside the OS sandbox.
-  - `anvilzip list <archive> [--json]` — lists archive entries inside the OS sandbox.
-  - `anvilzip extract-one <archive> <entry> -o <dir>` — extracts a single validated entry.
-  - `anvilzip verify-security [--json]` — runs live sandbox isolation self-tests.
+- **Command line** (`anvilzip`, or the console binary `anvilzip-cli`):
+  - `anvilzip add <archive> <inputs...>` (`a`) creates `.zip`, `.7z`, `.tar`, `.tar.zst`, `.tar.gz`, `.tar.xz` or `.tar.bz2`. An existing archive is replaced only with `-y`. A password-protected tar archive must be named `*.tar.*.age`.
+  - `anvilzip extract <archive> [entry...] -o <dir>` (`x`) extracts everything or the listed entries; a folder includes its contents. `-y` overwrites existing files.
+  - `anvilzip list <archive>` (`l`) shows the entries; `--json` prints them for scripts.
+  - `anvilzip test <archive>` (`t`) checks that every entry can be extracted.
+
+  `-p` takes a password, `-e` asks for it without showing it, and an encrypted archive is asked about when the command runs in a terminal. `-l` sets the level, `-t` the threads, `-q` silences output. Extraction limits and sandbox settings are under `Advanced` in `--help`. Exit codes: `0` success, `1` failure, `2` wrong arguments, `130` cancelled.
 
 ## Workspace Layout
 
@@ -132,7 +133,7 @@ The Linux packages add AnvilZip to the menus of Dolphin, Nemo and GNOME Files, a
 | `crates/anvilzip-entropy` | 16 KiB magic-byte and Shannon entropy classifier for adaptive `Store` vs `Compress` routing. |
 | `crates/anvilzip-formats` | Format engines for `.zip`, `.7z`, the tar family, single streams, read-only `.cab`, `.iso` and PE, and opt-in read-only `.rar` (`rar` feature), integrated with `anvilzip-guard` and `anvilzip-entropy`. |
 | `crates/anvilzip-sandbox` | Broker/Worker OS sandbox runtime (`--internal-sandbox-worker`), Windows `AppContainer`/`JobObject` and Linux `Landlock`/`seccomp-bpf` isolation, staged commits, and zeroizing `SecureTemp`. |
-| `crates/anvilzip-cli` | Shared CLI command library and headless `anvilzip-cli` binary (`pack`, `unpack`, `list`, `extract-one`, `verify-security`). |
+| `crates/anvilzip-cli` | Shared CLI command library and headless `anvilzip-cli` binary (`add`, `extract`, `list`, `test`). |
 | `crates/anvilzip-gui` | Unified `anvilzip` desktop application (`egui`/`eframe`) combining the GUI, shell-action flags, CLI dispatch, `--internal-sandbox-worker`, and `--internal-viewer-watch`. |
 
 ## Platform Support
