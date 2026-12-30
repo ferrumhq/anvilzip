@@ -170,43 +170,36 @@ jobs:
           path: dist/*
           retention-days: 7
 
-  install:
-    name: Install package (${{ matrix.image }})
+  repos:
+    name: Install from the package repositories
     needs: [package]
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     permissions:
       contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - image: debian:12
-            install: apt-get update && apt-get install -y ./dist/anvilzip_0.1.0-ci_amd64.deb
-            thunar: /usr/libexec
-          - image: fedora:latest
-            install: dnf install -y ./dist/anvilzip-0.1.0-ci-1.x86_64.rpm
-            thunar: /usr/libexec
-          - image: archlinux:latest
-            install: pacman -Syu --noconfirm && pacman -U --noconfirm ./dist/anvilzip-0.1.0-ci-1-x86_64.pkg.tar.zst
-            thunar: /usr/lib/xfce4
-    container: ${{ matrix.image }}
     steps:
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           name: package-ubuntu-latest
           path: dist
-      - name: Install with the distribution's package manager
-        run: ${{ matrix.install }}
-      - name: Smoke-test the installed package
+      - name: Build the repositories with a throwaway key
         run: |
-          anvilzip --version
-          anvilzip-cli --version
-          test -f /usr/share/applications/anvilzip.desktop
-          test -x /usr/share/kio/servicemenus/anvilzip-archives.desktop
-          test -f /usr/share/nemo/actions/anvilzip-extract_here.nemo_action
-          test -f /usr/share/nautilus-python/extensions/anvilzip.py
-          test -x ${{ matrix.thunar }}/thunar-archive-plugin/anvilzip.tap
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends apt-utils createrepo-c gnupg pacman-package-manager rpm
+          export GNUPGHOME="$(mktemp -d)"
+          gpg --batch --passphrase '' --quick-generate-key 'AnvilZip CI <ci@localhost>' rsa3072 sign 1d
+          REPO_KEY_ID=ci@localhost bash packaging/linux/build-repos.sh dist repo http://127.0.0.1:8000
+      - name: Install AnvilZip with apt, dnf and pacman
+        run: |
+          python3 -m http.server 8000 --bind 127.0.0.1 --directory repo > http.log 2>&1 &
+          sleep 2
+          install_in() {
+            docker run --rm --network host -v "$PWD/packaging/linux:/ci:ro" "$1" sh /ci/test-repo.sh "$2" http://127.0.0.1:8000
+          }
+          install_in debian:12 apt
+          install_in fedora:latest dnf
+          install_in archlinux:latest pacman
 
   audit:
     name: Security Audit
