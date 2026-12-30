@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -5,15 +6,15 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
-use anvilzip_sandbox::qos::{
-    enter_eco_background_qos, is_unfollowed_dir_entry, scan_dir_immediate,
-};
+use anvilzip_sandbox::qos::enter_eco_background_qos;
+use anvilzip_sandbox::size_scan::{SizeScan, resolve_scan_root};
 use egui::Context;
 use tracing::warn;
 
 const REPAINT_COALESCE_MS: u64 = 180;
 const FOLDER_SIZE_CACHE_CAPACITY: usize = 2048;
-const FOLDER_SIZE_WORKERS: usize = 2;
+const MIN_FOLDER_SIZE_WORKERS: usize = 2;
+const MAX_LINUX_FOLDER_SIZE_WORKERS: usize = 4;
 const MAX_AUTO_SCAN_WORKERS: usize = 1;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -105,6 +106,7 @@ struct FolderScanTask {
     root: PathBuf,
     epoch: u64,
     priority: bool,
+    scan: SizeScan,
     cancel: AtomicBool,
     bytes: AtomicU64,
     files: AtomicU64,
@@ -119,6 +121,7 @@ impl FolderScanTask {
             root,
             epoch,
             priority,
+            scan: SizeScan::default(),
             cancel: AtomicBool::new(false),
             bytes: AtomicU64::new(0),
             files: AtomicU64::new(0),
@@ -243,7 +246,7 @@ pub struct FolderSizeEngine {
 impl FolderSizeEngine {
     #[must_use]
     pub fn new(ctx: Context) -> Self {
-        let thread_count = FOLDER_SIZE_WORKERS;
+        let thread_count = worker_count();
         let shared = Arc::new(EngineShared {
             queue: Mutex::new(EngineQueue::default()),
             cvar: Condvar::new(),
@@ -351,6 +354,19 @@ impl Drop for FolderSizeEngine {
     }
 }
 
+/// Linux reads file metadata well in parallel, so a folder the user asked for gets more threads
+/// there. Automatic scans stay at [`MAX_AUTO_SCAN_WORKERS`].
+fn worker_count() -> usize {
+    if !cfg!(target_os = "linux") {
+        return MIN_FOLDER_SIZE_WORKERS;
+    }
+    thread::available_parallelism().map_or(MIN_FOLDER_SIZE_WORKERS, |cores| {
+        cores
+            .get()
+            .clamp(MIN_FOLDER_SIZE_WORKERS, MAX_LINUX_FOLDER_SIZE_WORKERS)
+    })
+}
+
 fn worker_loop(shared: &EngineShared) {
     enter_eco_background_qos();
     let mut local_subdirs: Vec<PathBuf> = Vec::new();
@@ -390,20 +406,20 @@ fn process_work_item(shared: &EngineShared, item: &WorkItem, local_subdirs: &mut
     }
 
     local_subdirs.clear();
-    let should_scan = if item.is_root {
-        match is_unfollowed_dir_entry(&item.dir) {
-            Ok(unfollowed) => !unfollowed,
+    let dir = if item.is_root {
+        match resolve_scan_root(&item.dir) {
+            Ok(dir) => dir.map(Cow::Owned),
             Err(err) => {
                 warn!(path = %item.dir.display(), error = %err, "failed to inspect directory metadata");
-                false
+                None
             }
         }
     } else {
-        true
+        Some(Cow::Borrowed(item.dir.as_path()))
     };
 
-    if should_scan {
-        match scan_dir_immediate(&item.dir, local_subdirs) {
+    if let Some(dir) = dir {
+        match item.task.scan.scan_dir(&dir, local_subdirs) {
             Ok((bytes, files, dirs)) => {
                 if bytes > 0 || files > 0 || dirs > 0 {
                     item.task.add(bytes, files, dirs);
@@ -411,7 +427,7 @@ fn process_work_item(shared: &EngineShared, item: &WorkItem, local_subdirs: &mut
                 }
             }
             Err(err) => {
-                warn!(path = %item.dir.display(), error = %err, "skipped unreadable directory during size scan");
+                warn!(path = %dir.display(), error = %err, "skipped unreadable directory during size scan");
             }
         }
     }
@@ -505,18 +521,18 @@ pub fn calculate_dir_size(root: &Path, cancel: &AtomicBool) -> Option<FolderSize
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
-    match is_unfollowed_dir_entry(root) {
-        Ok(true) | Err(_) => return Some(FolderSizeStats::default()),
-        Ok(false) => {}
-    }
+    let Ok(Some(root)) = resolve_scan_root(root) else {
+        return Some(FolderSizeStats::default());
+    };
 
-    let mut stack = vec![root.to_path_buf()];
+    let scan = SizeScan::default();
+    let mut stack = vec![root];
     let mut totals = FolderSizeStats::default();
     while let Some(dir) = stack.pop() {
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
-        if let Ok((bytes, files, dirs)) = scan_dir_immediate(&dir, &mut stack) {
+        if let Ok((bytes, files, dirs)) = scan.scan_dir(&dir, &mut stack) {
             totals.bytes = totals.bytes.saturating_add(bytes);
             totals.files = totals.files.saturating_add(files);
             totals.dirs = totals.dirs.saturating_add(dirs);
@@ -590,6 +606,27 @@ mod tests {
                 dirs: 0,
             }
         );
+    }
+
+    #[test]
+    fn a_symlinked_root_reports_the_size_of_its_target() {
+        let tmp = TempDir::new().expect("temp dir");
+        let target = tmp.path().join("usr_bin");
+        fs::create_dir(&target).expect("mkdir");
+        fs::write(target.join("tool"), vec![1u8; 700]).expect("write");
+
+        let link = tmp.path().join("bin");
+        #[cfg(unix)]
+        let link_res = std::os::unix::fs::symlink(&target, &link);
+        #[cfg(windows)]
+        let link_res = std::os::windows::fs::symlink_dir(&target, &link);
+        if link_res.is_err() {
+            return;
+        }
+
+        let cancel = AtomicBool::new(false);
+        let stats = calculate_dir_size(&link, &cancel).expect("completed");
+        assert_eq!((stats.bytes, stats.files), (700, 1));
     }
 
     #[test]

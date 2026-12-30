@@ -10,6 +10,7 @@ pub mod qos;
 pub mod reflink;
 pub mod secure_temp;
 mod shell_replace;
+pub mod size_scan;
 pub mod volumes;
 mod window_frame;
 pub mod worker;
@@ -31,7 +32,7 @@ pub use ipc::{
     WorkerRequest, WorkerResponse,
 };
 pub use secure_temp::{SecureTempDir, SecureTempFile, ViewerWatchOptions, spawn_stale_temp_sweep};
-pub use volumes::{SystemVolume, VolumeKind, list_system_volumes};
+pub use volumes::{SystemVolume, VolumeKind, list_system_volumes, volume_used_bytes};
 pub use window_frame::apply_own_caption_theme;
 pub use worker::run_worker_stdio;
 

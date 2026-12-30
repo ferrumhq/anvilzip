@@ -1,7 +1,7 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DirEntryKind {
@@ -17,6 +17,9 @@ pub(crate) struct RawDirEntry<'a> {
     pub kind: DirEntryKind,
     #[cfg_attr(not(windows), allow(dead_code))]
     pub size: u64,
+    /// Lets a caller ask for metadata relative to the directory being enumerated.
+    #[cfg(not(windows))]
+    pub source: &'a fs::DirEntry,
 }
 
 /// Lowers the current thread to OS efficiency-class background scheduling for long-running
@@ -77,66 +80,6 @@ where
     {
         unix_impl::visit_dir_entries(dir, visitor)
     }
-}
-
-/// Scans the immediate children of `dir` in a single OS batch pass, appending traversable
-/// non-reparse subdirectories to `subdirs_out` and returning `(regular_file_bytes,
-/// regular_file_count, subdir_count)`. A directory on a Linux kernel filesystem such as `/proc`
-/// holds no data and counts as empty.
-///
-/// # Errors
-///
-/// Returns an I/O error if opening or enumerating `dir` fails (other than empty-directory
-/// termination).
-pub fn scan_dir_immediate(
-    dir: &Path,
-    subdirs_out: &mut Vec<PathBuf>,
-) -> io::Result<(u64, u64, u64)> {
-    let mut bytes = 0u64;
-    let mut files = 0u64;
-    let mut dirs = 0u64;
-
-    #[cfg(target_os = "linux")]
-    if crate::volumes::is_kernel_filesystem(dir) {
-        return Ok((bytes, files, dirs));
-    }
-
-    visit_dir_entries(dir, |entry| {
-        match entry.kind {
-            DirEntryKind::Dir => {
-                subdirs_out.push(dir.join(entry.name));
-                dirs = dirs.saturating_add(1);
-            }
-            DirEntryKind::File => {
-                #[cfg(windows)]
-                {
-                    bytes = bytes.saturating_add(entry.size);
-                    files = files.saturating_add(1);
-                }
-                #[cfg(not(windows))]
-                {
-                    let path = dir.join(entry.name);
-                    match fs::symlink_metadata(&path) {
-                        Ok(meta) => {
-                            bytes = bytes.saturating_add(meta.len());
-                            files = files.saturating_add(1);
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                path = %path.display(),
-                                error = %err,
-                                "failed to read file metadata"
-                            );
-                        }
-                    }
-                }
-            }
-            DirEntryKind::ReparseOrSymlink | DirEntryKind::Other => {}
-        }
-        Ok(true)
-    })?;
-
-    Ok((bytes, files, dirs))
 }
 
 #[cfg(windows)]
@@ -398,6 +341,7 @@ mod unix_impl {
                 name: name.as_os_str(),
                 kind,
                 size: 0,
+                source: &entry,
             })?;
             if !keep_going {
                 return Ok(());
@@ -424,34 +368,6 @@ mod tests {
         let t2 = thread::spawn(enter_worker_qos);
         t1.join().expect("eco thread");
         t2.join().expect("worker thread");
-    }
-
-    #[test]
-    fn scans_empty_and_populated_directories() {
-        let tmp = TempDir::new().expect("temp dir");
-        let mut subdirs = Vec::new();
-        assert_eq!(
-            scan_dir_immediate(tmp.path(), &mut subdirs).expect("empty scan"),
-            (0, 0, 0)
-        );
-        assert_eq!(subdirs, Vec::<PathBuf>::new());
-
-        fs::write(tmp.path().join("a.bin"), vec![1u8; 128]).expect("write a");
-        fs::write(tmp.path().join("b.bin"), vec![2u8; 64]).expect("write b");
-        fs::create_dir(tmp.path().join("sub")).expect("mkdir sub");
-        fs::write(tmp.path().join("sub/c.bin"), vec![3u8; 512]).expect("write c");
-
-        let (bytes, files, dirs) = scan_dir_immediate(tmp.path(), &mut subdirs).expect("scan root");
-        assert_eq!((bytes, files, dirs), (192, 2, 1));
-        assert_eq!(subdirs, vec![tmp.path().join("sub")]);
-        assert!(!is_unfollowed_dir_entry(tmp.path()).expect("root check"));
-        assert!(is_unfollowed_dir_entry(&tmp.path().join("a.bin")).expect("file check"));
-
-        let mut nested = Vec::new();
-        let (nested_bytes, nested_files, nested_dir_count) =
-            scan_dir_immediate(&subdirs[0], &mut nested).expect("scan sub");
-        assert_eq!((nested_bytes, nested_files, nested_dir_count), (512, 1, 0));
-        assert_eq!(nested, Vec::<PathBuf>::new());
     }
 
     #[test]
@@ -515,8 +431,11 @@ mod tests {
         }
 
         assert!(is_unfollowed_dir_entry(&link).expect("symlink root check"));
+        assert!(!is_unfollowed_dir_entry(tmp.path()).expect("root check"));
         let mut subdirs: Vec<PathBuf> = Vec::new();
-        let stats = scan_dir_immediate(tmp.path(), &mut subdirs).expect("scan with symlink");
+        let stats = crate::size_scan::SizeScan::default()
+            .scan_dir(tmp.path(), &mut subdirs)
+            .expect("scan with symlink");
         assert_eq!(stats, (32, 1, 0));
         assert_eq!(subdirs, Vec::<PathBuf>::new());
     }
