@@ -91,7 +91,12 @@ jobs:
     steps:
       - name: Install Linux packaging and GUI dependencies
         if: runner.os == 'Linux'
-        run: apt-get update && apt-get install -y --no-install-recommends build-essential ca-certificates curl git pkg-config libxkbcommon-dev libwayland-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev zstd dpkg-dev
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential ca-certificates curl git pkg-config libxkbcommon-dev libwayland-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev zstd dpkg-dev
+          curl -fsSL --retry 3 https://github.com/goreleaser/nfpm/releases/download/v2.49.2/nfpm_2.49.2_Linux_x86_64.tar.gz -o /tmp/nfpm.tar.gz
+          echo "494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15  /tmp/nfpm.tar.gz" | sha256sum -c -
+          tar -C /usr/local/bin -xzf /tmp/nfpm.tar.gz nfpm
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -157,11 +162,51 @@ jobs:
           packaging/linux/build-packages.sh "0.1.0-ci" target/release dist
           dpkg-deb --info dist/anvilzip_0.1.0-ci_amd64.deb
           zstd -t dist/anvilzip-0.1.0-ci-linux-x64.tar.zst
+          test -s dist/anvilzip-0.1.0-ci-1.x86_64.rpm
+          test -s dist/anvilzip-0.1.0-ci-1-x86_64.pkg.tar.zst
       - uses: actions/upload-artifact@v7
         with:
           name: package-${{ matrix.os }}
           path: dist/*
           retention-days: 7
+
+  install:
+    name: Install package (${{ matrix.image }})
+    needs: [package]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: debian:12
+            install: apt-get update && apt-get install -y ./dist/anvilzip_0.1.0-ci_amd64.deb
+            thunar: /usr/libexec
+          - image: fedora:latest
+            install: dnf install -y ./dist/anvilzip-0.1.0-ci-1.x86_64.rpm
+            thunar: /usr/libexec
+          - image: archlinux:latest
+            install: pacman -Syu --noconfirm && pacman -U --noconfirm ./dist/anvilzip-0.1.0-ci-1-x86_64.pkg.tar.zst
+            thunar: /usr/lib/xfce4
+    container: ${{ matrix.image }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: package-ubuntu-latest
+          path: dist
+      - name: Install with the distribution's package manager
+        run: ${{ matrix.install }}
+      - name: Smoke-test the installed package
+        run: |
+          anvilzip --version
+          anvilzip-cli --version
+          test -f /usr/share/applications/anvilzip.desktop
+          test -x /usr/share/kio/servicemenus/anvilzip-archives.desktop
+          test -f /usr/share/nemo/actions/anvilzip-extract_here.nemo_action
+          test -f /usr/share/nautilus-python/extensions/anvilzip.py
+          test -x ${{ matrix.thunar }}/thunar-archive-plugin/anvilzip.tap
 
   audit:
     name: Security Audit

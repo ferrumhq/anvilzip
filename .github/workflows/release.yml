@@ -174,6 +174,9 @@ jobs:
           curl -fsSL --retry 3 https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64 -o "${runtime}"
           echo "${APPIMAGE_RUNTIME_SHA256}  ${runtime}" | sha256sum -c -
           echo "APPIMAGE_RUNTIME_FILE=${runtime}" >> "${GITHUB_ENV}"
+          curl -fsSL --retry 3 https://github.com/goreleaser/nfpm/releases/download/v2.49.2/nfpm_2.49.2_Linux_x86_64.tar.gz -o /tmp/nfpm.tar.gz
+          echo "494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15  /tmp/nfpm.tar.gz" | sha256sum -c -
+          tar -C /usr/local/bin -xzf /tmp/nfpm.tar.gz nfpm
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
@@ -193,6 +196,8 @@ jobs:
           chmod +x packaging/linux/build-packages.sh
           packaging/linux/build-packages.sh "${version}" target/release dist
           dpkg-deb --info "dist/anvilzip_${version}_amd64.deb"
+          test -s "dist/anvilzip-${version}-1.x86_64.rpm"
+          test -s "dist/anvilzip-${version}-1-x86_64.pkg.tar.zst"
           test -s "dist/AnvilZip-${version}-x86_64.AppImage"
           test -x "dist/AnvilZip-${version}-x86_64.AppImage"
           zstd -t "dist/anvilzip-${version}-linux-x64.tar.zst"
