@@ -44,10 +44,12 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Source: "setup-notes.txt"; Flags: dontcopy
 Source: "..\..\LICENSE-MIT"; Flags: dontcopy
 Source: "..\..\LICENSE-APACHE"; Flags: dontcopy
+Source: "license-unrar.txt"; Flags: dontcopy
 Source: "{#SourceDir}\anvilzip.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\anvilzip-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "license-unrar.txt"; DestDir: "{app}"; DestName: "LICENSE-UNRAR"; Flags: ignoreversion
 
 [UninstallRun]
 Filename: "{app}\anvilzip.exe"; Parameters: "--remove-integration"; Flags: runhidden; RunOnceId: "RemoveAnvilZipIntegration"
@@ -756,7 +758,8 @@ begin
   LicenseMemo.Text :=
     ReadTemporaryText('setup-notes.txt') + #13#10 +
     ReadTemporaryText('LICENSE-MIT') + #13#10 +
-    ReadTemporaryText('LICENSE-APACHE');
+    ReadTemporaryText('LICENSE-APACHE') + #13#10 +
+    ReadTemporaryText('license-unrar.txt');
 end;
 
 procedure InitializeWizard;
