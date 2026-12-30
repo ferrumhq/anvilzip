@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ferrumhq/anvilzip/releases"><img alt="Release" src="https://img.shields.io/github/v/release/ferrumhq/anvilzip?include_prereleases&style=flat-square&color=ff6a00"></a>
+  <a href="https://github.com/ferrumhq/anvilzip/releases"><img alt="Release" src="https://img.shields.io/github/v/release/ferrumhq/anvilzip?style=flat-square&color=ff6a00"></a>
   <a href="https://github.com/ferrumhq/anvilzip/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/ferrumhq/anvilzip/ci.yml?branch=main&style=flat-square&label=CI"></a>
   <img alt="Platforms: Windows and Linux" src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-2b2f36?style=flat-square">
   <img alt="Written in Rust" src="https://img.shields.io/badge/built%20with-Rust-2b2f36?style=flat-square&logo=rust">
@@ -73,7 +73,7 @@ curl -fsSL https://ferrumhq.github.io/anvilzip/install.sh | sh
 Both scripts verify what they download. Every file is also on the [releases page](https://github.com/ferrumhq/anvilzip/releases).
 
 > [!NOTE]
-> AnvilZip is in beta. The binaries are not code-signed, so Windows shows a SmartScreen warning. Compare downloads with `SHA256SUMS.txt`.
+> The binaries are not code-signed, so Windows shows a SmartScreen warning. Compare downloads with `SHA256SUMS.txt`.
 
 <details>
 <summary><b>Debian, Ubuntu, Mint: add the repository by hand</b></summary>
