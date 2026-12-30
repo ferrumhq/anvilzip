@@ -13,6 +13,11 @@ param(
     [int]$Threads = [Environment]::ProcessorCount,
     # Multiplies the size of every data set; 1 needs about 8 GiB of free space.
     [double]$Scale = 1.0,
+    [ValidateSet('small-text', 'big-text', 'big-random', 'mixed')]
+    [string[]]$Sets = @('small-text', 'big-text', 'big-random', 'mixed'),
+    # Tar is only ever stored, whatever is chosen here.
+    [ValidateSet('fastest', 'normal')]
+    [string[]]$Levels = @('fastest', 'normal'),
     [switch]$SkipSpeed,
     [switch]$SkipSecurity
 )
@@ -274,7 +279,7 @@ function Measure-Case($Set, $Operation, $Format, $Level, $Programs, $Source, $Ex
 
 function Invoke-SpeedRuns {
     $results = @()
-    foreach ($set in 'small-text', 'big-text', 'big-random', 'mixed') {
+    foreach ($set in $Sets) {
         Write-Host "== $set"
         New-DataSet $set
         $bytes = Get-FolderBytes (Join-Path $Data $set)
@@ -282,8 +287,8 @@ function Invoke-SpeedRuns {
         foreach ($format in 'zip', '7z', 'tar', 'tar.gz') {
             $programs = @('AnvilZip', '7-Zip')
             if ($format -eq 'zip') { $programs += 'WinRAR' }
-            $levels = if ($format -eq 'tar') { @('store') } else { @('fastest', 'normal') }
-            foreach ($level in $levels) {
+            $formatLevels = if ($format -eq 'tar') { @('store') } else { $Levels }
+            foreach ($level in $formatLevels) {
                 Write-Host "   pack $format $level"
                 $results += Measure-Case $set 'pack' $format $level $programs $null $bytes
                 $results | ConvertTo-Json | Set-Content (Join-Path $OutDir 'speed.json') -Encoding UTF8
