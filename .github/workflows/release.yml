@@ -273,6 +273,23 @@ jobs:
           bash packaging/install/render.sh repo "${REPO_URL}" "${GITHUB_REF_NAME}" "${REPO_KEY_ID}" \
             "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/${setup}" \
             "$(sha256sum "windows/${setup}" | cut -d' ' -f1)"
+      - name: Sign the update manifest
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          test -n "${UPDATE_SIGNING_KEY}"
+          key="$(mktemp)"
+          trap 'rm -f "${key}"' EXIT
+          printf '%s\n' "${UPDATE_SIGNING_KEY}" | tr -d '\r' > "${key}"
+          # Every installed copy would reject a manifest signed with a key it does not know.
+          public="$(openssl pkey -in "${key}" -pubout -outform DER | tail -c 32 | od -An -v -tu1 | xargs | tr ' ' ',')"
+          in_app="$(tr -d ' \r\n' < crates/anvilzip-gui/src/update.rs | sed -n 's/.*constPUBLIC_KEY:\[u8;32\]=\[\([0-9,]*\)\];.*/\1/p' | sed 's/,$//')"
+          test "${public}" = "${in_app}"
+          setup=AnvilZip-Setup-x64.exe
+          printf '{"version":"%s","url":"%s","sha256":"%s"}\n' "${GITHUB_REF_NAME#v}" \
+            "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/${setup}" \
+            "$(sha256sum "windows/${setup}" | cut -d' ' -f1)" > repo/update.json
+          openssl pkeyutl -sign -rawin -inkey "${key}" -in repo/update.json -out repo/update.json.sig
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: repo
