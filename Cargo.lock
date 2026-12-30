@@ -298,7 +298,7 @@ dependencies = [
 
 [[package]]
 name = "anvilzip-cli"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anvilzip-formats",
  "anvilzip-guard",
@@ -317,7 +317,7 @@ dependencies = [
 
 [[package]]
 name = "anvilzip-entropy"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anvilzip-types",
  "tempfile",
@@ -325,7 +325,7 @@ dependencies = [
 
 [[package]]
 name = "anvilzip-formats"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "age",
  "anvilzip-entropy",
@@ -348,7 +348,7 @@ dependencies = [
 
 [[package]]
 name = "anvilzip-guard"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anvilzip-types",
  "serde",
@@ -358,7 +358,7 @@ dependencies = [
 
 [[package]]
 name = "anvilzip-gui"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anvilzip-cli",
  "anvilzip-formats",
@@ -391,7 +391,7 @@ dependencies = [
 
 [[package]]
 name = "anvilzip-sandbox"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anvilzip-formats",
  "anvilzip-guard",
@@ -410,7 +410,7 @@ dependencies = [
 
 [[package]]
 name = "anvilzip-types"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "thiserror 2.0.27",
