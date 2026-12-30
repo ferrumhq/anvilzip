@@ -22,12 +22,11 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
 GUI_BIN="${RELEASE_DIR}/anvilzip"
 CLI_BIN="${RELEASE_DIR}/anvilzip-cli"
-DESKTOP_FILE="${SCRIPT_DIR}/anvilzip.desktop"
 ICON_FILE="${REPO_ROOT}/packaging/icons/anvilzip.png"
 LICENSE_MIT="${REPO_ROOT}/LICENSE-MIT"
 LICENSE_APACHE="${REPO_ROOT}/LICENSE-APACHE"
 
-for required in "${GUI_BIN}" "${CLI_BIN}" "${DESKTOP_FILE}" "${ICON_FILE}" "${LICENSE_MIT}" "${LICENSE_APACHE}"; do
+for required in "${GUI_BIN}" "${CLI_BIN}" "${ICON_FILE}" "${LICENSE_MIT}" "${LICENSE_APACHE}"; do
   if [[ ! -f "${required}" ]]; then
     echo "Missing required file: ${required}" >&2
     exit 1
@@ -37,45 +36,99 @@ done
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "${WORK_DIR}"' EXIT
 
-# 1. Debian package (.deb)
-DEB_ROOT="${WORK_DIR}/deb"
-install -d "${DEB_ROOT}/DEBIAN" \
-  "${DEB_ROOT}/usr/bin" \
-  "${DEB_ROOT}/usr/share/applications" \
-  "${DEB_ROOT}/usr/share/icons/hicolor/256x256/apps" \
-  "${DEB_ROOT}/usr/share/doc/anvilzip"
+if ! command -v nfpm >/dev/null 2>&1; then
+  echo "nfpm is required to build the .deb, .rpm and Arch packages" >&2
+  exit 1
+fi
 
-install -m 0755 "${GUI_BIN}" "${DEB_ROOT}/usr/bin/anvilzip"
-install -m 0755 "${CLI_BIN}" "${DEB_ROOT}/usr/bin/anvilzip-cli"
-install -m 0644 "${DESKTOP_FILE}" "${DEB_ROOT}/usr/share/applications/anvilzip.desktop"
-install -m 0644 "${ICON_FILE}" "${DEB_ROOT}/usr/share/icons/hicolor/256x256/apps/anvilzip.png"
-install -m 0644 "${LICENSE_MIT}" "${DEB_ROOT}/usr/share/doc/anvilzip/LICENSE-MIT"
-install -m 0644 "${LICENSE_APACHE}" "${DEB_ROOT}/usr/share/doc/anvilzip/LICENSE-APACHE"
+# 1. System packages. The program writes its own desktop entry and file manager menus, so they
+# match what its Settings expect.
+EXPORT="${WORK_DIR}/export"
+"${GUI_BIN}" --export-linux-integration "${EXPORT}"
+PKG_ROOT="${WORK_DIR}/root/usr"
+install -d "${PKG_ROOT}/bin" \
+  "${PKG_ROOT}/share/icons/hicolor/256x256/apps" \
+  "${PKG_ROOT}/share/doc/anvilzip"
+cp -a "${EXPORT}/share/." "${PKG_ROOT}/share/"
+install -m 0755 "${GUI_BIN}" "${PKG_ROOT}/bin/anvilzip"
+install -m 0755 "${CLI_BIN}" "${PKG_ROOT}/bin/anvilzip-cli"
+install -m 0644 "${ICON_FILE}" "${PKG_ROOT}/share/icons/hicolor/256x256/apps/anvilzip.png"
+install -m 0644 "${LICENSE_MIT}" "${PKG_ROOT}/share/doc/anvilzip/LICENSE-MIT"
+install -m 0644 "${LICENSE_APACHE}" "${PKG_ROOT}/share/doc/anvilzip/LICENSE-APACHE"
+DESKTOP_FILE="${WORK_DIR}/anvilzip.desktop"
+sed 's|^Exec=/usr/bin/anvilzip |Exec=anvilzip |' \
+  "${EXPORT}/share/applications/anvilzip.desktop" > "${DESKTOP_FILE}"
 
-INSTALLED_SIZE_KB="$(du -sk "${DEB_ROOT}/usr" | awk '{print $1}')"
-# The newest glibc symbol the binaries use: apt then refuses an older system instead of
-# installing programs that cannot start there.
+# The newest glibc symbol the binaries use: the package managers then refuse an older system
+# instead of installing programs that cannot start there.
 GLIBC_MIN="$(objdump -T "${GUI_BIN}" "${CLI_BIN}" | grep -o 'GLIBC_[0-9][0-9.]*' | sort -uV | tail -n 1)"
 GLIBC_MIN="${GLIBC_MIN#GLIBC_}"
-cat > "${DEB_ROOT}/DEBIAN/control" <<EOF
-Package: anvilzip
-Version: ${VERSION}
-Section: utils
-Priority: optional
-Architecture: amd64
-Installed-Size: ${INSTALLED_SIZE_KB}
-Maintainer: FerrumHQ <noreply@github.com>
-Depends: libc6 (>= ${GLIBC_MIN}), libgcc-s1, libxkbcommon0, libwayland-client0, libxcb1, libxcb-render0, libxcb-shape0, libxcb-xfixes0
-Description: Security-first archive manager written in Rust
- Sandboxed archive manager supporting ZIP, 7Z, seekable TAR.ZST,
- TAR.GZ, TAR.XZ, and read-only RAR archives.
+
+# Usage: build_package <packager> <output> <version lines> <thunar directory> <dependency lines>
+# Thunar's archive plugin looks for its wrapper in a directory that differs between systems.
+build_package() {
+  cat > "${WORK_DIR}/nfpm-$1.yaml" <<EOF
+name: anvilzip
+arch: amd64
+platform: linux
+$3
+section: utils
+priority: optional
+maintainer: "FerrumHQ <noreply@github.com>"
+homepage: https://github.com/ferrumhq/anvilzip
+license: MIT OR Apache-2.0
+description: |-
+  Security-first archive manager written in Rust
+  Sandboxed archive manager for ZIP, 7Z, TAR.ZST, TAR.GZ, TAR.XZ and, read-only, RAR.
+contents:
+  - src: "${PKG_ROOT}/"
+    dst: /usr
+    type: tree
+  - src: "${EXPORT}/libexec/thunar-archive-plugin/anvilzip.tap"
+    dst: $4/thunar-archive-plugin/anvilzip.tap
+$5
 EOF
+  nfpm package --config "${WORK_DIR}/nfpm-$1.yaml" --packager "$1" --target "$2"
+}
 
-chmod 0644 "${DEB_ROOT}/DEBIAN/control"
+build_package deb "${OUT_DIR}/anvilzip_${VERSION}_amd64.deb" \
+  "version: \"${VERSION}\"" /usr/libexec \
+  "depends:
+  - libc6 (>= ${GLIBC_MIN})
+  - libgcc-s1
+  - libxkbcommon0
+  - libwayland-client0
+  - libxcb1
+  - libxcb-render0
+  - libxcb-shape0
+  - libxcb-xfixes0
+recommends:
+  - python3-nautilus"
 
-DEB_OUT="${OUT_DIR}/anvilzip_${VERSION}_amd64.deb"
-rm -f "${DEB_OUT}"
-dpkg-deb --root-owner-group --build "${DEB_ROOT}" "${DEB_OUT}"
+build_package rpm "${OUT_DIR}/anvilzip-${VERSION}-1.x86_64.rpm" \
+  "version: \"${VERSION}\"" /usr/libexec \
+  "depends:
+  - glibc >= ${GLIBC_MIN}
+  - libgcc
+  - libxkbcommon
+  - libwayland-client
+  - libxcb
+recommends:
+  - nautilus-python"
+
+# nfpm leaves a pre-release suffix out of an Arch `pkgver`, so the whole version is passed as
+# one: `0.1.0beta.3` sorts before `0.1.0`.
+build_package archlinux "${OUT_DIR}/anvilzip-${VERSION}-1-x86_64.pkg.tar.zst" \
+  "version: \"${VERSION/-/}\"
+version_schema: none" /usr/lib/xfce4 \
+  "depends:
+  - glibc>=${GLIBC_MIN}
+  - gcc-libs
+  - libxkbcommon
+  - wayland
+  - libxcb
+suggests:
+  - 'python-nautilus: AnvilZip menu in GNOME Files'"
 
 # 2. AppImage (when appimagetool is available)
 if command -v appimagetool >/dev/null 2>&1; then

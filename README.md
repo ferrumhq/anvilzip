@@ -46,7 +46,11 @@ AnvilZip is an early pre-release (beta): expect bugs and changes between version
 ## Installation & Usage
 
 - **Windows:** Install via `AnvilZip-Setup-x64.exe` (includes per-format archive associations, a cascading Explorer `AnvilZip` context menu on all files and folders, and optional `PATH` registration for `anvilzip` and `anvilzip-cli`) or run the standalone portable `AnvilZip-Portable-x64.exe`.
-- **Linux:** Install the `.deb` package (`anvilzip_<version>_amd64.deb`), run the `AppImage` (`AnvilZip-<version>-x86_64.AppImage`), or unpack the portable `anvilzip-<version>-linux-x64.tar.zst` tarball. The Linux packages need glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Linux Mint 21, or later).
+- **Linux:** Install the package for your distribution, run the `AppImage` (`AnvilZip-<version>-x86_64.AppImage`), or unpack the portable `anvilzip-<version>-linux-x64.tar.zst` tarball. The Linux builds need glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Linux Mint 21, or later).
+  - Debian, Ubuntu, Mint: `sudo apt install ./anvilzip_<version>_amd64.deb`
+  - Fedora: `sudo dnf install ./anvilzip-<version>-1.x86_64.rpm`
+  - Arch and derivatives: `sudo pacman -U anvilzip-<version>-1-x86_64.pkg.tar.zst`
+  - The packages add AnvilZip to the menus of Dolphin, Nemo and GNOME Files, and to Thunar's archive plugin. GNOME Files needs `python3-nautilus` (Debian), `nautilus-python` (Fedora) or `python-nautilus` (Arch, install it yourself). Choose the file types AnvilZip opens in `Settings` > `Integration`; there the portable builds also add their menus.
 
 ### Single-Binary Entry Points (`anvilzip`)
 
