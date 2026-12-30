@@ -28,6 +28,7 @@ serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 zeroize.workspace = true
+rpassword = "8"
 
 [dev-dependencies]
 zip.workspace = true

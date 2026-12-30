@@ -40,27 +40,22 @@ fn version_and_help_succeed_headless() {
     let help_stdout = String::from_utf8_lossy(&help.stdout);
     for expected in [
         "anvilzip",
-        "pack",
-        "unpack",
+        "add",
+        "extract",
         "list",
-        "extract-one",
-        "verify-security",
-        "--open <PATH>...",
-        "--extract-here",
-        "--extract-to-subdir",
-        "--extract-each",
-        "--extract-to",
-        "--add",
-        "--quick-zip",
-        "--test",
-        "--args-file",
-        "--setup-integration",
-        "--apply-integration",
-        "--remove-integration",
+        "test",
+        "Examples:",
+        "Exit codes:",
     ] {
         assert!(
             help_stdout.contains(expected),
             "missing `{expected}` in --help output:\n{help_stdout}"
+        );
+    }
+    for internal in ["verify-security", "--extract-here", "--apply-integration"] {
+        assert!(
+            !help_stdout.contains(internal),
+            "`{internal}` must stay out of --help:\n{help_stdout}"
         );
     }
 }
@@ -76,7 +71,7 @@ fn unified_binary_pack_list_unpack_roundtrip() {
     let archive = dir.path().join("bundle.zip");
     let archive_s = archive.to_str().unwrap();
 
-    let pack_out = anvilzip(&["pack", archive_s, src.to_str().unwrap(), "--quiet"]);
+    let pack_out = anvilzip(&["add", archive_s, src.to_str().unwrap(), "--quiet"]);
     assert_ok(&pack_out, "unified pack");
     assert!(archive.is_file());
 
@@ -91,7 +86,13 @@ fn unified_binary_pack_list_unpack_roundtrip() {
     );
 
     let dest = dir.path().join("extracted");
-    let unpack_out = anvilzip(&["unpack", archive_s, "-o", dest.to_str().unwrap(), "--quiet"]);
+    let unpack_out = anvilzip(&[
+        "extract",
+        archive_s,
+        "-o",
+        dest.to_str().unwrap(),
+        "--quiet",
+    ]);
     assert_ok(&unpack_out, "unified unpack");
     assert_eq!(
         fs::read(dest.join("nested/hello.txt")).unwrap(),
@@ -344,7 +345,7 @@ fn unified_binary_auto_detects_extensionless_sfx_and_pe() {
     let zip_path = dir.path().join("seed.zip");
     assert_ok(
         &anvilzip(&[
-            "pack",
+            "add",
             zip_path.to_str().unwrap(),
             src.to_str().unwrap(),
             "--quiet",
@@ -370,7 +371,7 @@ fn unified_binary_auto_detects_extensionless_sfx_and_pe() {
     let sfx_out = dir.path().join("sfx_extracted");
     assert_ok(
         &anvilzip(&[
-            "unpack",
+            "extract",
             sfx.to_str().unwrap(),
             "-o",
             sfx_out.to_str().unwrap(),

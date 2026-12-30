@@ -8,20 +8,34 @@ use anvilzip_formats::pack::{
     validate_pack_options,
 };
 use anvilzip_types::{AnvilZipError, ArchiveFormat, Result, strip_archive_suffix};
-use zeroize::Zeroizing;
 
-use crate::cli::{PackArgs, detect_format, invalid_input};
+use crate::args::usage_error as invalid_input;
+use crate::cli::AddArgs;
+use crate::password;
 use crate::progress::{format_bytes, install_atomic_cancel, make_pack_bar};
 
-pub fn run(args: &PackArgs) -> Result<()> {
-    let format = detect_format(&args.output)?;
-    if !format.supports_creation() {
-        return Err(AnvilZipError::UnsupportedFormat(format!(
-            "creating `.{format}` archives is not supported (use .zip, .7z, .tar, .tar.zst, .tar.gz, .tar.xz, or .tar.bz2)"
+pub fn run(args: &AddArgs) -> Result<()> {
+    let format = ArchiveFormat::from_path(&args.archive)
+        .filter(|format| format.supports_creation())
+        .ok_or_else(|| {
+            invalid_input(format!(
+                "cannot create `{}`: use .zip, .7z, .tar, .tar.zst, .tar.gz, .tar.xz or .tar.bz2",
+                args.archive.display()
+            ))
+        })?;
+    let encrypted = args.password.password.is_some() || args.password.ask_password;
+    check_envelope_name(args, format, encrypted)?;
+    if args.zip_crypto && !encrypted {
+        return Err(invalid_input("--zip-crypto needs -p or -e"));
+    }
+    if !args.overwrite && args.archive.symlink_metadata().is_ok() {
+        return Err(invalid_input(format!(
+            "`{}` already exists; pass -y to replace it",
+            args.archive.display()
         )));
     }
-    check_envelope_name(args, format)?;
-    let opts = build_pack_options(args, format)?;
+    let mut opts = build_pack_options(args, format)?;
+    opts.password = password::requested_for_new(&args.password)?;
     validate_pack_options(&opts)?;
 
     if format == ArchiveFormat::Zip && args.zip_zstd {
@@ -30,7 +44,7 @@ pub fn run(args: &PackArgs) -> Result<()> {
         );
     }
 
-    if format == ArchiveFormat::Zip && args.password.is_some() {
+    if format == ArchiveFormat::Zip && encrypted {
         eprintln!(
             "warning: {}",
             if args.zip_crypto {
@@ -45,7 +59,7 @@ pub fn run(args: &PackArgs) -> Result<()> {
     install_atomic_cancel(&cancel_flag);
 
     let mut bar = None;
-    let res = pack_inputs_to_file(&args.inputs, &args.output, &opts, &cancel_flag, |p| {
+    let res = pack_inputs_to_file(&args.inputs, &args.archive, &opts, &cancel_flag, |p| {
         let pb = bar.get_or_insert_with(|| make_pack_bar(p.total_input_bytes, args.quiet));
         if let Some(pb) = pb {
             let pos = if p.total_input_bytes > 0 {
@@ -62,15 +76,15 @@ pub fn run(args: &PackArgs) -> Result<()> {
     let outcome = res?;
 
     if !args.quiet {
-        print_pack_summary(&args.output, outcome.report, outcome.archive_bytes);
+        print_pack_summary(&args.archive, outcome.report, outcome.archive_bytes);
     }
     Ok(())
 }
 
 /// Requires `.age` on the name of a password-protected tar archive, and only there.
-fn check_envelope_name(args: &PackArgs, format: ArchiveFormat) -> Result<()> {
+fn check_envelope_name(args: &AddArgs, format: ArchiveFormat, encrypted: bool) -> Result<()> {
     let sealed_name = args
-        .output
+        .archive
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("age"));
     let tar_family = matches!(
@@ -81,18 +95,18 @@ fn check_envelope_name(args: &PackArgs, format: ArchiveFormat) -> Result<()> {
             | ArchiveFormat::TarXz
             | ArchiveFormat::TarBz2
     );
-    if !tar_family || args.password.is_some() == sealed_name {
+    if !tar_family || encrypted == sealed_name {
         return Ok(());
     }
 
     let name = args
-        .output
+        .archive
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or_default();
-    Err(invalid_input(&if sealed_name {
+    Err(invalid_input(if sealed_name {
         format!(
-            "`{name}` names a password-protected archive: add --password, or name it `{}`",
+            "`{name}` names a password-protected archive: add -p or -e, or name it `{}`",
             name.get(..name.len().saturating_sub(4)).unwrap_or(name)
         )
     } else {
@@ -104,7 +118,7 @@ fn check_envelope_name(args: &PackArgs, format: ArchiveFormat) -> Result<()> {
     }))
 }
 
-fn build_pack_options(args: &PackArgs, format: ArchiveFormat) -> Result<PackOptions> {
+fn build_pack_options(args: &AddArgs, format: ArchiveFormat) -> Result<PackOptions> {
     if args.zip_zstd && format != ArchiveFormat::Zip {
         return Err(invalid_input("--zip-zstd is only valid for .zip archives"));
     }
@@ -129,7 +143,7 @@ fn build_pack_options(args: &PackArgs, format: ArchiveFormat) -> Result<PackOpti
                 | ArchiveFormat::TarXz
                 | ArchiveFormat::TarBz2
         ) {
-            return Err(invalid_input(&format!(
+            return Err(invalid_input(format!(
                 "--store is not supported for .{format} archives"
             )));
         }
@@ -174,10 +188,7 @@ fn build_pack_options(args: &PackArgs, format: ArchiveFormat) -> Result<PackOpti
         method,
         threads: args.threads,
         include_root: args.include_root,
-        password: args
-            .password
-            .as_deref()
-            .map(|pw| Zeroizing::new(pw.to_owned())),
+        password: None,
         zip_encryption: if args.zip_crypto {
             ZipEncryption::ZipCrypto
         } else {

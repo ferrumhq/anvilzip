@@ -505,10 +505,14 @@ mod tests {
     #[test]
     fn cli_subcommands_and_meta_flags_route_to_cli() {
         for arg in [
-            "pack",
-            "unpack",
+            "add",
+            "a",
+            "extract",
+            "x",
             "list",
-            "extract-one",
+            "l",
+            "test",
+            "t",
             "verify-security",
             "help",
             "-h",
@@ -742,7 +746,7 @@ mod tests {
             "--apply-integration\0--defaults\0".to_owned(),
             "--remove-integration\0".to_owned(),
             "--args-file\0nested.args\0".to_owned(),
-            "pack\0out.zip\0in.txt\0".to_owned(),
+            "add\0out.zip\0in.txt\0".to_owned(),
             "plain_path.zip\0".to_owned(),
             String::new(),
         ] {

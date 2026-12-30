@@ -59,7 +59,7 @@ fn pack_list_extract_one_and_unpack_roundtrip_all_formats() {
         let archive_s = archive.to_str().unwrap();
         let src_s = src.to_str().unwrap();
 
-        let pack_out = anvilzip(&["pack", archive_s, src_s, "--quiet"]);
+        let pack_out = anvilzip(&["add", archive_s, src_s, "--quiet"]);
         assert_ok(&pack_out, &format!("pack {ext}"));
         assert!(archive.is_file(), "{ext}: output archive missing");
 
@@ -80,7 +80,7 @@ fn pack_list_extract_one_and_unpack_roundtrip_all_formats() {
 
         let out_one = dir.path().join(format!("one_{ext}"));
         let ext_one = anvilzip(&[
-            "extract-one",
+            "extract",
             archive_s,
             "docs/readme.txt",
             "-o",
@@ -96,7 +96,7 @@ fn pack_list_extract_one_and_unpack_roundtrip_all_formats() {
 
         let out_all = dir.path().join(format!("all_{ext}"));
         let unpack_out = anvilzip(&[
-            "unpack",
+            "extract",
             archive_s,
             "-o",
             out_all.to_str().unwrap(),
@@ -124,7 +124,7 @@ fn pack_flags_include_root_store_zip_zstd_and_validation() {
     // --include-root preserves top-level folder prefix.
     let inc_zip = dir.path().join("with_root.zip");
     let out = anvilzip(&[
-        "pack",
+        "add",
         inc_zip.to_str().unwrap(),
         src_s,
         "--include-root",
@@ -144,7 +144,7 @@ fn pack_flags_include_root_store_zip_zstd_and_validation() {
     for ext in ["zip", "7z"] {
         let store_arc = dir.path().join(format!("stored.{ext}"));
         let res = anvilzip(&[
-            "pack",
+            "add",
             store_arc.to_str().unwrap(),
             src_s,
             "--store",
@@ -165,7 +165,7 @@ fn pack_flags_include_root_store_zip_zstd_and_validation() {
     // --zip-zstd uses method 93 and prints Explorer incompatibility warning on stderr.
     let zstd_zip = dir.path().join("zstd.zip");
     let zstd_out = anvilzip(&[
-        "pack",
+        "add",
         zstd_zip.to_str().unwrap(),
         src_s,
         "--zip-zstd",
@@ -188,12 +188,12 @@ fn pack_flags_include_root_store_zip_zstd_and_validation() {
 
     // Invalid flag combinations fail cleanly without leaving output files.
     let bad_tzst = dir.path().join("bad.tar.zst");
-    let bad_store = anvilzip(&["pack", bad_tzst.to_str().unwrap(), src_s, "--store"]);
+    let bad_store = anvilzip(&["add", bad_tzst.to_str().unwrap(), src_s, "--store"]);
     assert!(!bad_store.status.success());
     assert!(!bad_tzst.exists());
 
     let bad_tar_lvl = dir.path().join("bad_lvl.tar");
-    let bad_lvl = anvilzip(&["pack", bad_tar_lvl.to_str().unwrap(), src_s, "--level", "3"]);
+    let bad_lvl = anvilzip(&["add", bad_tar_lvl.to_str().unwrap(), src_s, "--level", "3"]);
     assert!(!bad_lvl.status.success());
     assert!(!bad_tar_lvl.exists());
 }
@@ -207,12 +207,12 @@ fn pack_zip_password_flags() {
     let src_s = src.to_str().unwrap();
 
     let bad_tar_pw = dir.path().join("bad_pw.tar.gz");
-    let bad_pw = anvilzip(&["pack", bad_tar_pw.to_str().unwrap(), src_s, "-p", "pw"]);
+    let bad_pw = anvilzip(&["add", bad_tar_pw.to_str().unwrap(), src_s, "-p", "pw"]);
     assert!(!bad_pw.status.success());
     assert!(!bad_tar_pw.exists());
 
     let bare_crypto = dir.path().join("bare.zip");
-    let no_password = anvilzip(&["pack", bare_crypto.to_str().unwrap(), src_s, "--zip-crypto"]);
+    let no_password = anvilzip(&["add", bare_crypto.to_str().unwrap(), src_s, "--zip-crypto"]);
     assert!(!no_password.status.success());
     assert!(!bare_crypto.exists());
 
@@ -225,14 +225,14 @@ fn pack_zip_password_flags() {
         ),
     ] {
         let zip = dir.path().join(name);
-        let mut args = vec!["pack", zip.to_str().unwrap(), src_s];
+        let mut args = vec!["add", zip.to_str().unwrap(), src_s];
         args.extend_from_slice(flags);
         let packed = anvilzip(&args);
         assert_ok(&packed, name);
         assert!(String::from_utf8_lossy(&packed.stderr).contains(warning));
         let out = dir.path().join(format!("{name}.out"));
         let zip_s = zip.to_str().unwrap();
-        let unpacked = anvilzip(&["unpack", zip_s, "-o", out.to_str().unwrap(), "-p", "pw"]);
+        let unpacked = anvilzip(&["extract", zip_s, "-o", out.to_str().unwrap(), "-p", "pw"]);
         assert_ok(&unpacked, name);
     }
 }
@@ -249,7 +249,7 @@ fn encrypted_7z_password_flow() {
     let enc_7z_s = enc_7z.to_str().unwrap();
     assert_ok(
         &anvilzip(&[
-            "pack",
+            "add",
             enc_7z_s,
             src.to_str().unwrap(),
             "-p",
@@ -283,7 +283,7 @@ fn encrypted_7z_password_flow() {
     let out_7z_one = dir.path().join("out_7z_one");
     assert_ok(
         &anvilzip(&[
-            "extract-one",
+            "extract",
             enc_7z_s,
             "vault/note.txt",
             "-o",
@@ -302,7 +302,7 @@ fn encrypted_7z_password_flow() {
     let out_7z_all = dir.path().join("out_7z_all");
     assert_ok(
         &anvilzip(&[
-            "unpack",
+            "extract",
             enc_7z_s,
             "-o",
             out_7z_all.to_str().unwrap(),
@@ -340,7 +340,7 @@ fn encrypted_zip_password_flow() {
     assert!(zip_entries[0].encrypted);
 
     let zip_no_pw = anvilzip(&[
-        "unpack",
+        "extract",
         enc_zip_s,
         "-o",
         dir.path().join("zip_fail_none").to_str().unwrap(),
@@ -353,7 +353,7 @@ fn encrypted_zip_password_flow() {
     );
 
     let zip_bad_pw = anvilzip(&[
-        "unpack",
+        "extract",
         enc_zip_s,
         "-o",
         dir.path().join("zip_fail_bad").to_str().unwrap(),
@@ -370,7 +370,7 @@ fn encrypted_zip_password_flow() {
     let zip_ok_one = dir.path().join("zip_ok_one");
     assert_ok(
         &anvilzip(&[
-            "extract-one",
+            "extract",
             enc_zip_s,
             "vault/note.txt",
             "-o",
@@ -389,7 +389,7 @@ fn encrypted_zip_password_flow() {
     let zip_ok_all = dir.path().join("zip_ok_all");
     assert_ok(
         &anvilzip(&[
-            "unpack",
+            "extract",
             enc_zip_s,
             "-o",
             zip_ok_all.to_str().unwrap(),
@@ -428,7 +428,7 @@ fn allow_degraded_sandbox_flag_accepted_by_list_unpack_and_extract_one() {
     let archive_s = archive.to_str().unwrap();
 
     assert_ok(
-        &anvilzip(&["pack", archive_s, src.to_str().unwrap(), "--quiet"]),
+        &anvilzip(&["add", archive_s, src.to_str().unwrap(), "--quiet"]),
         "pack sample.zip",
     );
 
@@ -440,7 +440,7 @@ fn allow_degraded_sandbox_flag_accepted_by_list_unpack_and_extract_one() {
     let out_one = dir.path().join("out_one");
     assert_ok(
         &anvilzip(&[
-            "extract-one",
+            "extract",
             archive_s,
             "docs/readme.txt",
             "-o",
@@ -455,7 +455,7 @@ fn allow_degraded_sandbox_flag_accepted_by_list_unpack_and_extract_one() {
     let out_all = dir.path().join("out_all");
     assert_ok(
         &anvilzip(&[
-            "unpack",
+            "extract",
             archive_s,
             "-o",
             out_all.to_str().unwrap(),
@@ -482,7 +482,7 @@ fn pack_conflict_fixtures(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf
     let zip_v2 = dir.join("v2.zip");
     assert_ok(
         &anvilzip(&[
-            "pack",
+            "add",
             zip_v1.to_str().unwrap(),
             src_v1.to_str().unwrap(),
             "--quiet",
@@ -491,7 +491,7 @@ fn pack_conflict_fixtures(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf
     );
     assert_ok(
         &anvilzip(&[
-            "pack",
+            "add",
             zip_v2.to_str().unwrap(),
             src_v2.to_str().unwrap(),
             "--quiet",
@@ -510,12 +510,12 @@ fn unpack_conflict_policy_flags_fail_skip_and_overwrite() {
     let zip_v2_s = zip_v2.to_str().unwrap();
 
     assert_ok(
-        &anvilzip(&["unpack", zip_v1.to_str().unwrap(), "-o", dest_s, "--quiet"]),
+        &anvilzip(&["extract", zip_v1.to_str().unwrap(), "-o", dest_s, "--quiet"]),
         "initial unpack v1",
     );
 
     // Default policy (fail) aborts without modifying existing files or committing partial files.
-    let fail_out = anvilzip(&["unpack", zip_v2_s, "-o", dest_s, "--quiet"]);
+    let fail_out = anvilzip(&["extract", zip_v2_s, "-o", dest_s, "--quiet"]);
     assert!(!fail_out.status.success());
     let fail_stderr = String::from_utf8_lossy(&fail_out.stderr);
     assert!(
@@ -531,7 +531,7 @@ fn unpack_conflict_policy_flags_fail_skip_and_overwrite() {
     // --on-conflict skip preserves existing files and extracts new ones.
     assert_ok(
         &anvilzip(&[
-            "unpack",
+            "extract",
             zip_v2_s,
             "-o",
             dest_s,
@@ -549,7 +549,7 @@ fn unpack_conflict_policy_flags_fail_skip_and_overwrite() {
 
     // --overwrite and --on-conflict overwrite replace existing files.
     assert_ok(
-        &anvilzip(&["unpack", zip_v2_s, "-o", dest_s, "--overwrite", "--quiet"]),
+        &anvilzip(&["extract", zip_v2_s, "-o", dest_s, "--overwrite", "--quiet"]),
         "unpack --overwrite",
     );
     assert_eq!(
@@ -560,7 +560,7 @@ fn unpack_conflict_policy_flags_fail_skip_and_overwrite() {
     fs::write(dest.join("sub/shared.txt"), b"custom").unwrap();
     assert_ok(
         &anvilzip(&[
-            "unpack",
+            "extract",
             zip_v2_s,
             "-o",
             dest_s,
@@ -577,7 +577,7 @@ fn unpack_conflict_policy_flags_fail_skip_and_overwrite() {
 
     // --overwrite conflicts with --on-conflict.
     let bad_combo = anvilzip(&[
-        "unpack",
+        "extract",
         zip_v2_s,
         "-o",
         dest_s,
@@ -597,12 +597,12 @@ fn extract_one_conflict_policy_flags() {
     let zip_v2_s = zip_v2.to_str().unwrap();
 
     assert_ok(
-        &anvilzip(&["unpack", zip_v1.to_str().unwrap(), "-o", dest_s, "--quiet"]),
+        &anvilzip(&["extract", zip_v1.to_str().unwrap(), "-o", dest_s, "--quiet"]),
         "initial unpack v1",
     );
 
     let one_fail = anvilzip(&[
-        "extract-one",
+        "extract",
         zip_v2_s,
         "sub/shared.txt",
         "-o",
@@ -617,7 +617,7 @@ fn extract_one_conflict_policy_flags() {
 
     assert_ok(
         &anvilzip(&[
-            "extract-one",
+            "extract",
             zip_v2_s,
             "sub/shared.txt",
             "-o",
@@ -635,7 +635,7 @@ fn extract_one_conflict_policy_flags() {
 
     assert_ok(
         &anvilzip(&[
-            "extract-one",
+            "extract",
             zip_v2_s,
             "sub/shared.txt",
             "-o",
@@ -677,7 +677,7 @@ fn unpack_strict_and_zero_disable_quota_flags() {
     let default_out = dir.path().join("default_ok");
     assert_ok(
         &anvilzip(&[
-            "unpack",
+            "extract",
             ratio_zip_s,
             "-o",
             default_out.to_str().unwrap(),
@@ -689,7 +689,7 @@ fn unpack_strict_and_zero_disable_quota_flags() {
 
     let strict_out = dir.path().join("strict_fail");
     let strict_res = anvilzip(&[
-        "unpack",
+        "extract",
         ratio_zip_s,
         "-o",
         strict_out.to_str().unwrap(),
@@ -708,7 +708,7 @@ fn unpack_strict_and_zero_disable_quota_flags() {
     let override_out = dir.path().join("strict_override");
     assert_ok(
         &anvilzip(&[
-            "unpack",
+            "extract",
             ratio_zip_s,
             "-o",
             override_out.to_str().unwrap(),
@@ -732,7 +732,7 @@ fn unpack_strict_and_zero_disable_quota_flags() {
     // Huge --min-free-mib fails with DiskSpaceReserve.
     let reserve_out = dir.path().join("reserve_fail");
     let reserve_res = anvilzip(&[
-        "unpack",
+        "extract",
         ratio_zip_s,
         "-o",
         reserve_out.to_str().unwrap(),
@@ -791,7 +791,7 @@ fn auto_detect_handles_extensionless_archive_sfx_exe_and_pe_binary() {
     let zip_path = dir.path().join("seed.zip");
     assert_ok(
         &anvilzip(&[
-            "pack",
+            "add",
             zip_path.to_str().unwrap(),
             src.to_str().unwrap(),
             "--quiet",
@@ -811,7 +811,7 @@ fn auto_detect_handles_extensionless_archive_sfx_exe_and_pe_binary() {
     let no_ext_one = dir.path().join("no_ext_one");
     assert_ok(
         &anvilzip(&[
-            "extract-one",
+            "extract",
             no_ext_s,
             "docs/readme.txt",
             "-o",
@@ -828,7 +828,7 @@ fn auto_detect_handles_extensionless_archive_sfx_exe_and_pe_binary() {
     let no_ext_all = dir.path().join("no_ext_all");
     assert_ok(
         &anvilzip(&[
-            "unpack",
+            "extract",
             no_ext_s,
             "-o",
             no_ext_all.to_str().unwrap(),
@@ -858,7 +858,7 @@ fn auto_detect_handles_extensionless_archive_sfx_exe_and_pe_binary() {
 
     let sfx_out = dir.path().join("sfx_out");
     assert_ok(
-        &anvilzip(&["unpack", sfx_s, "-o", sfx_out.to_str().unwrap(), "--quiet"]),
+        &anvilzip(&["extract", sfx_s, "-o", sfx_out.to_str().unwrap(), "--quiet"]),
         "unpack SFX exe",
     );
     assert_eq!(
@@ -881,7 +881,7 @@ fn auto_detect_handles_extensionless_archive_sfx_exe_and_pe_binary() {
 
     let pe_out = dir.path().join("pe_out");
     assert_ok(
-        &anvilzip(&["unpack", pe_s, "-o", pe_out.to_str().unwrap(), "--quiet"]),
+        &anvilzip(&["extract", pe_s, "-o", pe_out.to_str().unwrap(), "--quiet"]),
         "unpack PE binary",
     );
     let extracted_text = fs::read(pe_out.join(".text")).unwrap();
@@ -943,7 +943,7 @@ fn cli_handles_single_stream_gz_renamed_tar_gz_and_bzip2_zip() {
 
     let out_sql = dir.path().join("out_sql");
     let unpack_sql = anvilzip(&[
-        "unpack",
+        "extract",
         sql_gz.to_str().unwrap(),
         "-o",
         out_sql.to_str().unwrap(),
@@ -958,7 +958,7 @@ fn cli_handles_single_stream_gz_renamed_tar_gz_and_bzip2_zip() {
     fs::write(src.join("inside.txt"), b"from renamed tar.gz").unwrap();
     let raw_tar = dir.path().join("raw.tar");
     let pack_tar = anvilzip(&[
-        "pack",
+        "add",
         raw_tar.to_str().unwrap(),
         src.to_str().unwrap(),
         "--quiet",
@@ -983,7 +983,7 @@ fn cli_handles_single_stream_gz_renamed_tar_gz_and_bzip2_zip() {
 
     let out_renamed = dir.path().join("out_renamed");
     let unpack_renamed = anvilzip(&[
-        "unpack",
+        "extract",
         renamed_gz.to_str().unwrap(),
         "-o",
         out_renamed.to_str().unwrap(),
@@ -1012,7 +1012,7 @@ fn cli_handles_single_stream_gz_renamed_tar_gz_and_bzip2_zip() {
 
     let out_bz = dir.path().join("out_bz_zip");
     let unpack_bz = anvilzip(&[
-        "unpack",
+        "extract",
         bz_zip.to_str().unwrap(),
         "-o",
         out_bz.to_str().unwrap(),
@@ -1037,7 +1037,7 @@ fn encrypted_tar_password_flow() {
         let archive = dir.path().join(name);
         let archive_s = archive.to_str().unwrap();
         assert_ok(
-            &anvilzip(&["pack", archive_s, src_s, "-p", "tar-secret", "--quiet"]),
+            &anvilzip(&["add", archive_s, src_s, "-p", "tar-secret", "--quiet"]),
             "pack encrypted tar",
         );
 
@@ -1060,7 +1060,7 @@ fn encrypted_tar_password_flow() {
         let all = dir.path().join(format!("{name}.all"));
         assert_ok(
             &anvilzip(&[
-                "unpack",
+                "extract",
                 archive_s,
                 "-o",
                 all.to_str().unwrap(),
@@ -1073,7 +1073,7 @@ fn encrypted_tar_password_flow() {
         let one = dir.path().join(format!("{name}.one"));
         assert_ok(
             &anvilzip(&[
-                "extract-one",
+                "extract",
                 archive_s,
                 "vault/note.txt",
                 "-o",
@@ -1106,7 +1106,7 @@ fn encrypted_tar_requires_the_age_name() {
         ("sealed.tar.zst.age", None, "sealed.tar.zst`"),
     ] {
         let archive = dir.path().join(name);
-        let mut args = vec!["pack", archive.to_str().unwrap(), src_s];
+        let mut args = vec!["add", archive.to_str().unwrap(), src_s];
         if let Some(password) = password {
             args.extend(["-p", password]);
         }

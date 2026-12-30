@@ -1,10 +1,13 @@
 #![forbid(unsafe_code)]
 
+mod args;
 mod cli;
+mod cmd_add;
 mod cmd_extract;
 mod cmd_list;
-mod cmd_pack;
 mod cmd_verify;
+mod help;
+mod password;
 mod progress;
 
 use std::ffi::{OsStr, OsString};
@@ -12,15 +15,20 @@ use std::io;
 use std::process::ExitCode;
 
 use anvilzip_types::{AnvilZipError, Result};
-use clap::Parser;
+use clap::FromArgMatches;
 
+use crate::args::UsageError;
 use crate::cli::{Cli, Commands};
 
 pub const CLI_SUBCOMMANDS: &[&str] = &[
-    "pack",
-    "unpack",
+    "add",
+    "a",
+    "extract",
+    "x",
     "list",
-    "extract-one",
+    "l",
+    "test",
+    "t",
     "verify-security",
     "help",
 ];
@@ -37,11 +45,15 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
-    match Cli::try_parse_from(args) {
+    let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    let parsed = help::command(args.first().map(OsString::as_os_str))
+        .try_get_matches_from(args)
+        .and_then(|matches| Cli::from_arg_matches(&matches));
+    match parsed {
         Ok(cli) => match dispatch(cli) {
             Ok(code) => code,
             Err(err) => {
-                eprintln!("error: {}", format_error(&err));
+                eprintln!("error: {}", format_error(&err).replace(['\r', '\n'], " "));
                 exit_code_for_error(&err)
             }
         },
@@ -73,37 +85,26 @@ pub fn run_from_env() -> ExitCode {
 
 fn dispatch(cli: Cli) -> Result<ExitCode> {
     match cli.command {
-        Commands::Pack(args) => {
-            cmd_pack::run(&args)?;
-            Ok(ExitCode::SUCCESS)
-        }
-        Commands::Unpack(args) => {
-            cmd_extract::run_unpack(&args)?;
-            Ok(ExitCode::SUCCESS)
-        }
-        Commands::List(args) => {
-            cmd_list::run(&args)?;
-            Ok(ExitCode::SUCCESS)
-        }
-        Commands::ExtractOne(args) => {
-            cmd_extract::run_extract_one(&args)?;
-            Ok(ExitCode::SUCCESS)
-        }
-        Commands::VerifySecurity(args) => cmd_verify::run(&args),
+        Commands::Add(args) => cmd_add::run(&args)?,
+        Commands::Extract(args) => cmd_extract::run_extract(&args)?,
+        Commands::List(args) => cmd_list::run(&args)?,
+        Commands::Test(args) => cmd_extract::run_test(&args)?,
+        Commands::VerifySecurity(args) => return cmd_verify::run(&args),
     }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn format_error(err: &AnvilZipError) -> String {
     match err {
         AnvilZipError::PasswordRequired => {
-            "archive is encrypted and requires a password (pass `-p` / `--password`)".to_owned()
+            "the archive requires a password: pass -p PASSWORD or -e".to_owned()
         }
-        AnvilZipError::InvalidPassword => "incorrect password for encrypted archive".to_owned(),
-        AnvilZipError::SandboxUnavailable { reason } => format!(
-            "OS sandbox unavailable: {reason} (pass `--allow-degraded-sandbox` to run without full OS sandbox enforcement, or run `anvilzip verify-security` for diagnostics)"
-        ),
+        AnvilZipError::InvalidPassword => "incorrect password".to_owned(),
+        AnvilZipError::SandboxUnavailable { reason } => {
+            format!("OS sandbox unavailable: {reason} (--allow-degraded-sandbox runs without it)")
+        }
         AnvilZipError::Io(io_err) if io_err.kind() == io::ErrorKind::Interrupted => {
-            "operation cancelled".to_owned()
+            "cancelled".to_owned()
         }
         other => other.to_string(),
     }
@@ -113,6 +114,9 @@ fn exit_code_for_error(err: &AnvilZipError) -> ExitCode {
     match err {
         AnvilZipError::Io(io_err) if io_err.kind() == io::ErrorKind::Interrupted => {
             ExitCode::from(130)
+        }
+        AnvilZipError::Io(io_err) if matches!(io_err.get_ref(), Some(e) if e.is::<UsageError>()) => {
+            ExitCode::from(2)
         }
         _ => ExitCode::FAILURE,
     }
