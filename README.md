@@ -2,6 +2,63 @@
 
 AnvilZip is an open-source, security-first archive manager written in Rust for Windows and Linux, supporting standards-compatible `.zip`, `.7z`, seekable `.tar.zst`, `.tar`, `.tar.gz`/`.tar.xz`/`.tar.bz2`, single-file `.gz`/`.bz2`/`.xz`/`.zst` streams, read-only `.cab` and `.iso`, opt-in read-only `.rar`, and sandboxed content auto-detection for ZIP-based packages, SFX executables, and PE images.
 
+## Install
+
+Windows 10 and 11 (x64), in PowerShell:
+
+```powershell
+irm https://ferrumhq.github.io/anvilzip/install.ps1 | iex
+```
+
+Linux (x86_64, glibc 2.35 or newer), with apt, dnf or pacman:
+
+```sh
+curl -fsSL https://ferrumhq.github.io/anvilzip/install.sh | sh
+```
+
+On Windows the script downloads the release installer, checks its SHA-256 and installs AnvilZip for your account; on Linux it checks the signing key, adds the signed package repository and installs the package.
+
+### Manual installation
+
+Every file is on the [releases page](https://github.com/ferrumhq/anvilzip/releases).
+
+**Windows:** run `AnvilZip-Setup-x64.exe` (per-format archive associations, a cascading Explorer `AnvilZip` context menu on all files and folders, and optional `PATH` registration for `anvilzip` and `anvilzip-cli`), or the portable `AnvilZip-Portable-x64.exe`.
+
+**Linux, from the package repository** (signing key fingerprint `F9F810C9FAEE6F699FF8FD9DE9DA7EE3A07072D2`):
+
+Debian, Ubuntu, Mint:
+
+```sh
+sudo install -d /etc/apt/keyrings
+curl -fsSL https://ferrumhq.github.io/anvilzip/anvilzip.asc | sudo tee /etc/apt/keyrings/anvilzip.asc > /dev/null
+echo "deb [signed-by=/etc/apt/keyrings/anvilzip.asc] https://ferrumhq.github.io/anvilzip/apt stable main" | sudo tee /etc/apt/sources.list.d/anvilzip.list
+sudo apt update
+sudo apt install anvilzip
+```
+
+Fedora:
+
+```sh
+sudo curl -fsSL https://ferrumhq.github.io/anvilzip/anvilzip.repo -o /etc/yum.repos.d/anvilzip.repo
+sudo dnf install anvilzip
+```
+
+Arch and derivatives:
+
+```sh
+curl -fsSL https://ferrumhq.github.io/anvilzip/anvilzip.asc | sudo pacman-key --add -
+sudo pacman-key --lsign-key F9F810C9FAEE6F699FF8FD9DE9DA7EE3A07072D2
+printf '\n[anvilzip]\nSigLevel = Required\nServer = https://ferrumhq.github.io/anvilzip/arch/$arch\n' | sudo tee -a /etc/pacman.conf
+sudo pacman -Syu anvilzip
+```
+
+**Linux, from a release file:**
+
+- Debian, Ubuntu, Mint: `sudo apt install ./anvilzip_<version>_amd64.deb`
+- Fedora: `sudo dnf install ./anvilzip-<version>-1.x86_64.rpm`
+- Arch and derivatives: `sudo pacman -U anvilzip-<version>-1-x86_64.pkg.tar.zst`
+- Without installing: run `AnvilZip-<version>-x86_64.AppImage`, or unpack `anvilzip-<version>-linux-x64.tar.zst`.
+
 ## Status
 
 AnvilZip is an early pre-release (beta): expect bugs and changes between versions. The binaries are not signed, so Windows shows a SmartScreen warning when you run them. Compare each download with `SHA256SUMS.txt` from the release page.
@@ -43,14 +100,9 @@ AnvilZip is an early pre-release (beta): expect bugs and changes between version
 - Each time such a file is listed, tested or extracted, deriving the key takes about a second and 256 MiB of memory. Files that need more than 512 MiB are refused.
 - Only tar archives are opened from `.age` files, and password-protected `.zip` and tar archives cannot be edited yet.
 
-## Installation & Usage
+## Usage
 
-- **Windows:** Install via `AnvilZip-Setup-x64.exe` (includes per-format archive associations, a cascading Explorer `AnvilZip` context menu on all files and folders, and optional `PATH` registration for `anvilzip` and `anvilzip-cli`) or run the standalone portable `AnvilZip-Portable-x64.exe`.
-- **Linux:** Install the package for your distribution, run the `AppImage` (`AnvilZip-<version>-x86_64.AppImage`), or unpack the portable `anvilzip-<version>-linux-x64.tar.zst` tarball. The Linux builds need glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Linux Mint 21, or later).
-  - Debian, Ubuntu, Mint: `sudo apt install ./anvilzip_<version>_amd64.deb`
-  - Fedora: `sudo dnf install ./anvilzip-<version>-1.x86_64.rpm`
-  - Arch and derivatives: `sudo pacman -U anvilzip-<version>-1-x86_64.pkg.tar.zst`
-  - The packages add AnvilZip to the menus of Dolphin, Nemo and GNOME Files, and to Thunar's archive plugin. GNOME Files needs `python3-nautilus` (Debian), `nautilus-python` (Fedora) or `python-nautilus` (Arch, install it yourself). Choose the file types AnvilZip opens in `Settings` > `Integration`; there the portable builds also add their menus.
+The Linux packages add AnvilZip to the menus of Dolphin, Nemo and GNOME Files, and to Thunar's archive plugin. GNOME Files needs `python3-nautilus` (Debian), `nautilus-python` (Fedora) or `python-nautilus` (Arch, install it yourself). Choose the file types AnvilZip opens in `Settings` > `Integration`; there the portable builds also add their menus.
 
 ### Single-Binary Entry Points (`anvilzip`)
 
