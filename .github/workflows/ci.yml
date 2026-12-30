@@ -153,6 +153,53 @@ jobs:
               throw "Windows package artifact is empty: $artifact"
             }
           }
+      - name: Render install.ps1 for the installer built here
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          # Only install.ps1 is used here; the repository values are placeholders.
+          render() {
+            bash packaging/install/render.sh "$1" http://127.0.0.1:8000 v0.1.0-ci "$(printf '%040d' 0)" \
+              http://127.0.0.1:8000/AnvilZip-Setup-x64.exe "$2"
+          }
+          render pages "$(sha256sum dist/AnvilZip-Setup-x64.exe | cut -d' ' -f1)"
+          render pages/wrong "$(printf '%064d' 0)"
+      - name: Install AnvilZip with install.ps1
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installed = Join-Path $env:LOCALAPPDATA 'Programs\AnvilZip\anvilzip.exe'
+          $server = Start-Process python -PassThru -ArgumentList '-m', 'http.server', '8000', '--bind', '127.0.0.1', '--directory', 'dist'
+          try {
+            Start-Sleep -Seconds 3
+
+            $refused = $false
+            try { Get-Content -Raw pages\wrong\install.ps1 | Invoke-Expression }
+            catch {
+              if ("$_" -notmatch 'does not match the SHA-256') { throw }
+              $refused = $true
+            }
+            if (-not $refused) { throw 'install.ps1 accepted an installer with the wrong SHA-256' }
+            if (Test-Path $installed) { throw 'AnvilZip was installed despite the wrong SHA-256' }
+
+            # The script must not leave its preferences behind in the caller's session.
+            $ProgressPreference = 'Continue'
+            Get-Content -Raw pages\install.ps1 | Invoke-Expression
+            if ($ProgressPreference -ne 'Continue' -or $ErrorActionPreference -ne 'Stop') {
+              throw 'install.ps1 changed the preferences of the session'
+            }
+            if (-not (Test-Path $installed)) { throw "$installed is missing after install.ps1" }
+            $version = (& $installed --version | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0 -or -not $version) { throw "installed anvilzip.exe --version failed (exit=$LASTEXITCODE)" }
+            Write-Host "installed: $version"
+
+            # Over an existing installation.
+            Get-Content -Raw pages\install.ps1 | Invoke-Expression
+          }
+          finally {
+            Stop-Process -Id $server.Id
+          }
       - name: Smoke-test Linux binaries and build packages
         if: runner.os == 'Linux'
         run: |
@@ -190,16 +237,27 @@ jobs:
           export GNUPGHOME="$(mktemp -d)"
           gpg --batch --passphrase '' --quick-generate-key 'AnvilZip CI <ci@localhost>' rsa3072 sign 1d
           REPO_KEY_ID=ci@localhost bash packaging/linux/build-repos.sh dist repo http://127.0.0.1:8000
-      - name: Install AnvilZip with apt, dnf and pacman
+          fingerprint="$(gpg --with-colons --fingerprint ci@localhost | awk -F: '/^fpr:/ {print $10; exit}')"
+          # Only install.sh is used here; the Windows values are placeholders.
+          render() {
+            bash packaging/install/render.sh "$1" http://127.0.0.1:8000 v0.1.0-ci "$2" \
+              http://127.0.0.1:8000/AnvilZip-Setup-x64.exe "$(printf '%064d' 0)"
+          }
+          render repo "${fingerprint}"
+          render repo/wrong "$(printf '%040d' 0)"
+      - name: Install AnvilZip with apt, dnf and pacman, by hand and with install.sh
         run: |
           python3 -m http.server 8000 --bind 127.0.0.1 --directory repo > http.log 2>&1 &
           sleep 2
           install_in() {
-            docker run --rm --network host -v "$PWD/packaging/linux:/ci:ro" "$1" sh /ci/test-repo.sh "$2" http://127.0.0.1:8000
+            docker run --rm --network host -v "$PWD/packaging/linux:/ci:ro" -v "$PWD/repo:/pages:ro" \
+              "$1" sh /ci/test-repo.sh "$2" http://127.0.0.1:8000 "$3"
           }
-          install_in debian:12 apt
-          install_in fedora:latest dnf
-          install_in archlinux:latest pacman
+          for mode in manual script; do
+            install_in debian:12 apt "${mode}"
+            install_in fedora:latest dnf "${mode}"
+            install_in archlinux:latest pacman "${mode}"
+          done
 
   audit:
     name: Security Audit
