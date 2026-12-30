@@ -51,12 +51,22 @@ pub(crate) fn list_tar_stream<R: Read>(
     Ok(entries)
 }
 
+/// A tar entry has no compressed size of its own, so its ratio is taken against the whole
+/// archive. The bytes read so far stand in only when that size is unknown: before the first
+/// large entry they are a few headers, which makes ordinary data look like a bomb.
+fn ratio_base(archive_bytes: Option<u64>, compressed_read: &Cell<u64>) -> u64 {
+    archive_bytes
+        .unwrap_or_else(|| compressed_read.get())
+        .max(1)
+}
+
 pub(crate) fn extract_tar_stream<R: Read>(
     stream: R,
     compressed_read: &Cell<u64>,
     method: CompressionMethod,
     guard: &mut GuardContext,
 ) -> Result<ExtractReport> {
+    let archive_bytes = guard.archive_bytes();
     let threads = default_worker_threads();
     if threads <= 1 {
         let mut archive = tar::Archive::new(stream);
@@ -64,7 +74,7 @@ pub(crate) fn extract_tar_stream<R: Read>(
 
         for entry_res in archive.entries()? {
             let mut entry = entry_res?;
-            let compressed_hint = compressed_read.get().max(1);
+            let compressed_hint = ratio_base(archive_bytes, compressed_read);
             let meta = tar_entry_metadata(&entry, compressed_hint, method)?;
             extract_tar_entry_with_meta(&mut entry, &meta, guard, &mut report)?;
         }
@@ -82,7 +92,7 @@ pub(crate) fn extract_tar_stream<R: Read>(
         DiskWriterPool::run(session, &slab_pool, threads, |writer_handle| {
             for entry_res in archive.entries()? {
                 let mut entry = entry_res?;
-                let compressed_hint = compressed_read.get().max(1);
+                let compressed_hint = ratio_base(archive_bytes, compressed_read);
                 let meta = tar_entry_metadata(&entry, compressed_hint, method)?;
 
                 if !seen_paths.insert(meta.path.clone()) {
@@ -159,7 +169,7 @@ pub(crate) fn extract_many_from_tar_stream<R: Read>(
             });
         }
 
-        let compressed_hint = compressed_read.get().max(1);
+        let compressed_hint = ratio_base(archive_bytes, compressed_read);
         let meta = tar_entry_metadata(&entry, compressed_hint, method)?;
         if remaining.remove(&meta.path) {
             if matches!(meta.kind, EntryKind::File)

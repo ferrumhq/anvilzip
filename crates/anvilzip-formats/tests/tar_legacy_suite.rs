@@ -7,7 +7,7 @@ use anvilzip_formats::pack::{
     validate_pack_options,
 };
 use anvilzip_formats::single_stream::{self, StreamCodec};
-use anvilzip_formats::{tar_bz2, tar_gz, tar_raw, tar_xz, zip as az_zip};
+use anvilzip_formats::{tar_bz2, tar_gz, tar_raw, tar_xz, tar_zst, zip as az_zip};
 use anvilzip_guard::{ExtractionPolicy, GuardContext};
 use anvilzip_types::{AnvilZipError, CompressionMethod, QuotaKind, SafeRelativePath};
 use bzip2::Compression as BzCompression;
@@ -850,4 +850,55 @@ fn cancelled_compressed_tar_leaves_no_file() -> Result<(), Box<dyn std::error::E
     let leftovers = fs::read_dir(temp.path())?.count();
     assert_eq!(leftovers, 1, "only the input file may remain");
     Ok(())
+}
+
+#[test]
+fn a_large_first_entry_is_not_mistaken_for_a_bomb() {
+    type Extract = fn(
+        &std::path::Path,
+        &std::path::Path,
+        ExtractionPolicy,
+    ) -> anvilzip_types::Result<anvilzip_formats::ExtractReport>;
+    // Noise does not compress, so the honest ratio of each of these archives is about 1.
+    let mut state = 0x9E37_79B9_u32;
+    let noise: Vec<u8> = std::iter::repeat_with(|| {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state.to_le_bytes()[0]
+    })
+    .take(4 * 1024 * 1024)
+    .collect();
+    let tar = build_tar_bytes(&[("big.bin", &noise)]).unwrap();
+    let policy = ExtractionPolicy {
+        max_compression_ratio: Some(20),
+        ratio_check_min_bytes: 64 * 1024,
+        ..ExtractionPolicy::default()
+    };
+    let target = SafeRelativePath::parse("big.bin").unwrap();
+
+    let cases: [(&str, Vec<u8>, Extract); 5] = [
+        ("tar", tar.clone(), tar_raw::extract_file),
+        ("tar.gz", encode_gz(&tar).unwrap(), tar_gz::extract_file),
+        ("tar.xz", encode_xz(&tar).unwrap(), tar_xz::extract_file),
+        ("tar.bz2", encode_bz2(&tar).unwrap(), tar_bz2::extract_file),
+        // No seek table, as other programs write it.
+        ("tar.zst", encode_zst(&tar).unwrap(), tar_zst::extract_file),
+    ];
+    for (name, bytes, extract) in cases {
+        let dir = TempDir::new().unwrap();
+        let archive = dir.path().join(name);
+        fs::write(&archive, bytes).unwrap();
+        let out = dir.path().join("out");
+        let result = extract(&archive, &out, policy.clone());
+        assert!(result.is_ok(), "{name}: {result:?}");
+        assert_eq!(fs::read(out.join("big.bin")).unwrap(), noise, "{name}");
+    }
+
+    let dir = TempDir::new().unwrap();
+    let archive = dir.path().join("one.tar");
+    fs::write(&archive, &tar).unwrap();
+    let out = dir.path().join("out");
+    let written = tar_raw::extract_one_from_file(&archive, &target, &out, policy).unwrap();
+    assert_eq!(written, noise.len() as u64);
 }
