@@ -25,6 +25,10 @@ pub enum StartupMode {
         output: PathBuf,
     },
     RemoveIntegration,
+    /// Writes the files a Linux package installs; used by the packaging script.
+    ExportLinuxFiles {
+        prefix: PathBuf,
+    },
     Cli,
     Gui(GuiLaunchAction),
 }
@@ -141,6 +145,10 @@ pub fn parse_startup_mode(args: &[OsString]) -> std::result::Result<StartupMode,
         }
         if flag == "--remove-integration" {
             return parse_no_args(flag, &args[2..]).map(|()| StartupMode::RemoveIntegration);
+        }
+        if flag == "--export-linux-integration" {
+            return parse_single_path_arg(flag, &args[2..])
+                .map(|prefix| StartupMode::ExportLinuxFiles { prefix });
         }
         if flag == "--setup-integration" {
             return parse_no_args(flag, &args[2..])
@@ -788,7 +796,11 @@ mod tests {
         ]))
         .expect("valid full explicit apply-integration");
         let mut expected = IntegrationConfig::empty();
-        expected.select_all_formats();
+        // Every listed id is taken as given, whether or not this system can associate it.
+        expected.associated_formats = FORMAT_ASSOC_GROUPS
+            .iter()
+            .map(|group| group.id.to_owned())
+            .collect();
         expected.desktop_shortcut = true;
         expected.start_menu_shortcut = true;
         expected.add_to_path = true;

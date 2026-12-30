@@ -4,8 +4,13 @@ use std::path::Path;
 
 use anvilzip_types::{AnvilZipError, Result};
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod linux;
+mod linux_files;
 #[cfg(windows)]
 mod windows;
+
+pub use linux_files::{LinuxFile, mime_types, package_files};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FormatAssocGroup {
@@ -283,6 +288,7 @@ impl IntegrationConfig {
     pub fn select_all_formats(&mut self) {
         self.associated_formats = FORMAT_ASSOC_GROUPS
             .iter()
+            .filter(|g| format_supported(g))
             .map(|g| g.id.to_owned())
             .collect();
     }
@@ -310,7 +316,52 @@ pub struct IntegrationApplyReport {
 
 #[must_use]
 pub const fn integration_supported() -> bool {
-    cfg!(windows)
+    cfg!(any(windows, target_os = "linux"))
+}
+
+/// Whether this system has a way to make `AnvilZip` the default for `group`. Linux does it by
+/// MIME type, which not every extension has.
+#[must_use]
+pub fn format_supported(group: &FormatAssocGroup) -> bool {
+    !cfg!(target_os = "linux") || !mime_types(group.id).is_empty()
+}
+
+/// Whether the file manager menus belong to an installed package, so they are not a per-user
+/// setting of this program.
+#[must_use]
+#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+pub fn menus_come_with_package(exe_path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        match linux::Session::from_env(exe_path) {
+            Ok(session) => session.packaged,
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to inspect the Linux session");
+                false
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Writes what a Linux package installs besides the programs and the icon below `prefix`, for
+/// programs installed at `exec`.
+///
+/// # Errors
+///
+/// Returns an error if a file cannot be written.
+pub fn write_package_files(prefix: &Path, exec: &str) -> Result<()> {
+    for file in package_files(exec) {
+        linux::write_replacing(
+            &prefix.join(&file.relative_path),
+            file.contents.as_bytes(),
+            file.executable,
+        )?;
+    }
+    Ok(())
 }
 
 /// Containers that can be opened and extracted but are never offered as default associations.
@@ -339,13 +390,17 @@ pub fn archive_applies_to_aqs() -> String {
 /// # Errors
 ///
 /// Returns an error if `exe_path` is invalid or reading OS integration state fails.
-#[cfg_attr(not(windows), allow(unused_variables))]
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(unused_variables))]
 pub fn query_integration_state(exe_path: &Path) -> Result<IntegrationConfig> {
     #[cfg(windows)]
     {
         windows::query_integration_state(exe_path)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::Session::from_env(exe_path)?.query()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         Ok(IntegrationConfig::empty())
     }
@@ -357,7 +412,7 @@ pub fn query_integration_state(exe_path: &Path) -> Result<IntegrationConfig> {
 ///
 /// Returns an error if `exe_path` fails validation, OS integration is unsupported on this platform,
 /// or updating registry keys / shortcuts / `PATH` fails.
-#[cfg_attr(not(windows), allow(unused_variables))]
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(unused_variables))]
 pub fn apply_integration(
     exe_path: &Path,
     config: &IntegrationConfig,
@@ -366,11 +421,15 @@ pub fn apply_integration(
     {
         windows::apply_integration(exe_path, config)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::Session::from_env(exe_path)?.apply(config)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         Err(AnvilZipError::Io(io::Error::new(
             io::ErrorKind::Unsupported,
-            "per-user HKCU Windows integration is only supported on Windows",
+            "system integration is not supported on this platform",
         )))
     }
 }
@@ -381,17 +440,21 @@ pub fn apply_integration(
 ///
 /// Returns an error if `exe_path` fails validation, OS integration is unsupported on this platform,
 /// or cleanup fails.
-#[cfg_attr(not(windows), allow(unused_variables))]
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(unused_variables))]
 pub fn remove_all_integration(exe_path: &Path) -> Result<()> {
     #[cfg(windows)]
     {
         windows::remove_all_integration(exe_path)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::Session::from_env(exe_path)?.remove_all()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         Err(AnvilZipError::Io(io::Error::new(
             io::ErrorKind::Unsupported,
-            "per-user HKCU Windows integration is only supported on Windows",
+            "system integration is not supported on this platform",
         )))
     }
 }
@@ -581,7 +644,8 @@ mod tests {
         assert!(!cfg.context_menu_items.contains("test"));
 
         cfg.select_all_formats();
-        assert_eq!(cfg.associated_formats.len(), FORMAT_ASSOC_GROUPS.len());
+        let supported = FORMAT_ASSOC_GROUPS.iter().filter(|g| format_supported(g));
+        assert_eq!(cfg.associated_formats.len(), supported.count());
         cfg.clear_all_formats();
         assert!(cfg.associated_formats.is_empty());
     }
