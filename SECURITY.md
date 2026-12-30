@@ -1,70 +1,73 @@
 # Security Policy
 
-## Threat Model
+AnvilZip treats every archive as untrusted. If you find a way around that, we want to know.
 
-AnvilZip treats every input archive as untrusted by default. Security is enforced through
-defense-in-depth layers:
+<p align="center">
+  <a href="https://github.com/ferrumhq/anvilzip/security/advisories/new"><img height="42" alt="Report a vulnerability privately" src="https://img.shields.io/badge/Report%20a%20vulnerability-private-ff6a00?style=for-the-badge&logo=github&labelColor=1c1f26"></a>
+</p>
 
-1. **Memory-safe container parsing and UI (`#![forbid(unsafe_code)]`)** across `anvilzip-types`,
-   `anvilzip-guard`, `anvilzip-entropy`, `anvilzip-formats`, `anvilzip-cli`, and `anvilzip-gui`.
-   No untrusted media/document container parsers or untrusted raster/SVG decoders run in the
-   host GUI process.
-   Viewer previews of raster images (PNG, JPEG, GIF, WebP, BMP, ICO) are decoded by the sandboxed
-   worker, which returns size-bounded RGBA pixels.
-   Archive comments are read by the worker, size-limited, and displayed as plain text with control
-   and bidirectional formatting characters removed.
-2. **Deterministic path and extraction guards (`anvilzip-guard`)** against directory traversal,
-   symlink/hardlink escapes, NTFS Alternate Data Streams, reserved Windows device names,
-   Unicode extension spoofing, zip bombs, disk exhaustion, and Mark-of-the-Web (MoTW)
-   propagation bypasses.
-3. **OS process sandboxing (`anvilzip-sandbox`)** re-invoking the current `anvilzip` binary
-   with `--internal-sandbox-worker` (never searching adjacent paths) so untrusted archive
-   parsing and decompression run inside an isolated worker:
-   - **Windows:** Zero-capability `AppContainer`, explicit handle allowlist, `JobObject` limits,
-     staged commits against reparse-point races, and `/DELAYLOAD` GUI/COM/WinRT DLLs so UI
-     libraries are never loaded inside the worker.
-   - **Linux:** `Landlock` filesystem confinement, `seccomp-bpf` syscall filtering,
-     `PR_SET_NO_NEW_PRIVS`, and `RLIMIT_AS` bounds.
-4. **Secret and temporary-file hygiene:** Archive passwords are held in `Zeroizing<String>`
-   with `[REDACTED]` debug formatting and zeroized IPC buffers. Files extracted for external
-   viewing are guarded by a detached `--internal-viewer-watch` helper that overwrites and
-   deletes temporary files once the external viewer exits.
-5. **Password-protected archives:** Decryption and parsing happen only inside the worker.
+## Reporting a vulnerability
 
-   | Format | Encryption |
-   | --- | --- |
-   | `.zip` | AES-256 (WinZip AE), or legacy ZipCrypto on request |
-   | `.7z` | AES-256 |
-   | `.tar`, `.tar.zst`, `.tar.gz`, `.tar.xz`, `.tar.bz2` | `age` v1 passphrase envelope (scrypt + ChaCha20-Poly1305), `*.tar.*.age` |
+**Do not open a public issue.** Use the button above, or "Report a vulnerability" in the repository's Security tab. Include:
 
-   For `.tar.*.age` the decrypted tar stream is never written to disk as an intermediate file.
-   Every chunk is authenticated, a truncated file is refused before extraction starts, and a
-   failed check leaves nothing in the destination folder. These files also open with `age` or
-   `rage`. File names are hidden, the archive size is not. Each open spends about a second and
-   256 MiB on key derivation, and files that require more than 512 MiB are refused.
+- what happens and which part of AnvilZip is affected;
+- steps to reproduce, ideally with a proof-of-concept archive;
+- your system and the AnvilZip version.
 
-## Security Boundaries
+Please keep the details private until a fixed release is out.
 
-- Sandboxing confines archive parsing and decompression, not third-party applications chosen
-  by the user to open an extracted file.
-- Legacy ZipCrypto (opt-in when creating a `.zip`) is breakable and does not protect secrets.
-  Both ZIP ciphers leave file names and sizes readable.
-- Protecting against compromised host OS kernels, privileged local attackers, or physical
-  memory inspection is outside the threat model.
+## Supported versions
 
-## Supported Versions
+| Version | Security fixes |
+| --- | :---: |
+| Latest release | ✅ |
+| Older releases | ❌ |
 
-Security fixes are applied to the latest release on the `main` branch.
+## What counts
 
-## Reporting a Vulnerability
+| In scope | Out of scope |
+| --- | --- |
+| Escaping the sandbox, or network access from the worker | What another program does with a file you open from an archive |
+| Writing outside the destination folder, or overwriting a file without permission | A compromised system, administrator access or memory inspection |
+| Extracted files losing the Windows download mark | Malware that is extracted correctly: AnvilZip is not an antivirus |
+| A crafted archive that gets past the size limits or crashes the app | The weakness of legacy ZipCrypto |
+| An update that installs something unsigned or older | SmartScreen warnings: the binaries are not code-signed |
+| Passwords or decrypted data left on disk | |
 
-Please do **not** report security vulnerabilities through public GitHub issues.
+## How AnvilZip is hardened
 
-Use GitHub's **Private Vulnerability Reporting** ("Report a vulnerability" in the repository's
-Security tab) to submit a confidential report. Include:
+<p align="center">
+  <img src=".github/readme/how-it-works.png" width="100%" alt="An archive is read and unpacked by a worker inside an operating system sandbox with no network. Only files that pass the path, link and size checks reach your folder.">
+</p>
 
-- A description of the vulnerability and affected component.
-- Minimal reproduction steps or a proof-of-concept archive/test case.
-- The platform and AnvilZip version tested.
+| Layer | What it does |
+| --- | --- |
+| **Sandboxed worker** | AnvilZip starts its own executable again to parse and unpack; it never looks for another one next to it. **Windows:** `AppContainer` without capabilities, an explicit handle list, `JobObject` limits, no GUI libraries loaded. **Linux:** `Landlock`, `seccomp-bpf`, `PR_SET_NO_NEW_PRIVS`, `RLIMIT_AS`. |
+| **Fail closed** | If the sandbox cannot start, the archive is not opened unless you allow a weaker mode in `Settings` > `Security`. |
+| **Path guards** | Blocks traversal, symbolic and hard links, alternate data streams, reserved Windows names and disguised extensions. Extraction is staged, then moved into place. |
+| **Resource limits** | Counts the bytes really written and stops on size, ratio, entry count or low disk space. |
+| **Download mark** | On Windows, Mark-of-the-Web is copied to extracted files. |
+| **Memory safety** | Every crate except `anvilzip-sandbox`, which calls the operating system, forbids `unsafe`. |
+| **Previews** | The window does not parse media or document files. Images are decoded by the worker; archive comments are shown as plain text. |
+| **Secrets** | Passwords are wiped from memory after use and hidden in debug output. Files opened from an archive are overwritten and deleted when the viewer closes. |
+| **Updates** | Windows only. The manifest is signed (ed25519), only a newer version is accepted, and the installer runs only if its SHA-256 matches. |
 
-We aim to acknowledge reports within 48 hours and coordinate a fix before public disclosure.
+## Password protection
+
+| Format | Encryption | File names |
+| --- | --- | --- |
+| `.zip` | AES-256, or legacy ZipCrypto on request | Readable |
+| `.7z` | AES-256 | Hidden |
+| `.tar`, `.tar.zst`, `.tar.gz`, `.tar.xz`, `.tar.bz2` | [`age`](https://age-encryption.org) (scrypt + ChaCha20-Poly1305), `*.tar.*.age` | Hidden |
+
+Decryption happens only inside the worker.
+
+<details>
+<summary><b>How encrypted tar archives behave</b></summary>
+
+- The decrypted tar stream is never written to disk as an intermediate file.
+- Every chunk is authenticated, a truncated file is refused before extraction starts, and a failed check leaves nothing in the destination folder.
+- The files also open with `age` or `rage`. The size of the archive stays visible.
+- Each open spends about a second and 256 MiB on key derivation. Files that need more than 512 MiB are refused.
+
+</details>
