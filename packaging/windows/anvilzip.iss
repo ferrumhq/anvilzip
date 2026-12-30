@@ -51,6 +51,10 @@ Source: "..\..\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "license-unrar.txt"; DestDir: "{app}"; DestName: "LICENSE-UNRAR"; Flags: ignoreversion
 
+[UninstallDelete]
+; Written by Setup when the update checkbox is cleared.
+Type: files; Name: "{app}\no-update-check"
+
 [UninstallRun]
 Filename: "{app}\anvilzip.exe"; Parameters: "--remove-integration"; Flags: runhidden; RunOnceId: "RemoveAnvilZipIntegration"
 
@@ -79,6 +83,7 @@ var
   StartMenuCheck: TNewCheckBox;
   AddToPathCheck: TNewCheckBox;
   ContextMenuCheck: TNewCheckBox;
+  UpdateCheck: TNewCheckBox;
   ContextMenuItemsButton: TNewButton;
   FinishTextLabel: TNewStaticText;
   DefaultAppsButton: TNewButton;
@@ -512,7 +517,7 @@ begin
   ToggleAllButton.Height := ScaleY(24);
   ToggleAllButton.OnClick := @ToggleAllFormatsClick;
 
-  CreateGroupFrame(IntegrationPage.Surface, 'Interface', RightLeft, 0, RightW, ScaleY(104));
+  CreateGroupFrame(IntegrationPage.Surface, 'Interface', RightLeft, 0, RightW, ScaleY(129));
 
   DesktopCheck := TNewCheckBox.Create(WizardForm);
   DesktopCheck.Parent := IntegrationPage.Surface;
@@ -541,7 +546,16 @@ begin
   AddToPathCheck.Width := RightW - ScaleX(24);
   AddToPathCheck.Height := ScaleY(19);
 
-  ShellTop := ScaleY(112);
+  UpdateCheck := TNewCheckBox.Create(WizardForm);
+  UpdateCheck.Parent := IntegrationPage.Surface;
+  UpdateCheck.Caption := 'Check for updates once a day';
+  UpdateCheck.Checked := True;
+  UpdateCheck.Left := RightLeft + ScaleX(12);
+  UpdateCheck.Top := ScaleY(99);
+  UpdateCheck.Width := RightW - ScaleX(24);
+  UpdateCheck.Height := ScaleY(19);
+
+  ShellTop := ScaleY(137);
   CreateGroupFrame(
     IntegrationPage.Surface,
     'Shell integration',
@@ -592,6 +606,18 @@ begin
     'Setup asks before changing anything. "Interface" adds shortcuts, "Shell integration" adds ' +
     'commands to the Explorer context menu. All of this can be changed later in ' +
     'Settings -> Integration.';
+end;
+
+// The program checks for updates unless this file sits beside it. Settings can override it.
+procedure SaveUpdateChoice;
+var
+  Marker: String;
+begin
+  Marker := ExpandConstant('{app}\no-update-check');
+  if UpdateCheck.Checked then
+    DeleteFile(Marker)
+  else if not SaveStringToFile(Marker, '', False) then
+    Log('Could not write ' + Marker);
 end;
 
 procedure OpenTarget(const Target, Params: String);
@@ -829,6 +855,7 @@ begin
   Result := True;
   if CurPageID = IntegrationPage.ID then
   begin
+    SaveUpdateChoice;
     KeepOtherApps := AskToKeepOtherApps;
     if RunAnvilZip(BuildApplyIntegrationParams(KeepOtherApps), ResultCode) then
       PendingTypes := ListPendingTypes(KeepOtherApps)
