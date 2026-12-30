@@ -1,0 +1,50 @@
+ANVILZIP - PLEASE READ BEFORE INSTALLING
+
+WHAT IT IS
+AnvilZip is a free, open source archive manager for Windows and Linux. It opens, creates and extracts archives, with a window and a command line.
+
+WHAT SETUP CHANGES
+Everything is installed for your Windows account only. Administrator rights are not needed.
+
+- Folder: the program, the license texts and the uninstaller go to the folder above. AnvilZip appears in the list of installed apps.
+- File types: on the next page you choose which archive types AnvilZip opens. If another app is set up for one of them, Setup asks before replacing it. Windows may keep your own choice of default app until you change it yourself.
+- Explorer: optional AnvilZip commands in the context menu of files and folders.
+- PATH: optional, to run anvilzip and anvilzip-cli from any terminal.
+- Shortcuts: Start menu and Desktop, both optional.
+
+HOW TO UNDO
+Change any of these later in Settings -> Integration. Uninstalling AnvilZip removes the program, its menu commands, shortcuts and PATH entry, and gives file types back to the apps that had them before. Your settings file stays in %APPDATA%\anvilzip.
+
+FORMATS
+Creates: ZIP, 7Z, TAR, TAR.ZST, TAR.GZ, TAR.XZ, TAR.BZ2.
+Only opens: RAR, CAB, ISO (ISO 9660 and Joliet; UDF images are not supported), single compressed files (.gz, .bz2, .xz, .zst), ZIP-based packages such as .jar, .apk and .whl, self-extracting archives and the contents of .exe and .dll files.
+
+PASSWORDS AND ENCRYPTION
+- ZIP: AES-256. Windows Explorer cannot open such files. The old ZipCrypto method is available on request; it is weak and does not protect secrets. File names in a ZIP stay readable.
+- 7Z: AES-256, file names are hidden.
+- TAR family: the archive is wrapped in the "age" format (scrypt and ChaCha20-Poly1305) and named *.tar.*.age. File names are hidden.
+A forgotten password cannot be recovered.
+
+WHAT THE SANDBOX PROTECTS
+Archives are read and unpacked by a separate AnvilZip process in a Windows AppContainer that has no network access. While extracting, AnvilZip:
+- blocks paths that lead outside the destination folder, links, reserved Windows names, alternate data streams and misleading characters in names;
+- stops on an abnormal compression ratio, on too many entries or when the disk would run out of space;
+- keeps the Windows "downloaded from the Internet" mark on extracted files.
+If the sandbox cannot start, AnvilZip does not open the archive unless you allow a weaker mode in Settings -> Security.
+
+WHAT IT DOES NOT PROTECT
+- AnvilZip is not an antivirus. It does not tell whether a file is harmful.
+- Programs that you use to open extracted files are not sandboxed by AnvilZip.
+- It cannot protect against a compromised system or a person with administrator access to your computer.
+
+NETWORK AND DATA
+AnvilZip has no telemetry, no crash reports, no advertising and does not check for updates. Your settings are stored on this computer. The "Donate" and "Source code" buttons at the end of Setup open a web page only when you press them.
+
+NO WARRANTY
+AnvilZip is provided "as is", without warranty of any kind. Keep a copy of files you cannot afford to lose. The program is not code-signed, so Windows may show a SmartScreen warning.
+
+SOURCE CODE
+https://github.com/ferrumhq/anvilzip
+
+LICENSE
+AnvilZip is licensed under MIT OR Apache-2.0; both texts follow. RAR reading uses the unrar-rs library under the terms of the UnRAR license, which does not allow using that code to create RAR archives.
