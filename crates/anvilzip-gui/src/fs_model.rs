@@ -4,7 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use anvilzip_sandbox::{SystemVolume, VolumeKind};
+use anvilzip_sandbox::{SystemVolume, VolumeKind, volume_used_bytes};
 use anvilzip_types::{
     ArchiveFormat, CompressionMethod, EntryKind, EntryMetadata, SafeRelativePath, sanitize_comment,
 };
@@ -639,6 +639,9 @@ pub fn build_computer_rows(volumes: &[SystemVolume]) -> Vec<BrowserRow> {
                 archive_entry_path: None,
             });
             type_text.clone_into(&mut row.type_text);
+            if let Some(used) = volume_used_bytes(vol) {
+                row.set_size(used);
+            }
             row
         })
         .collect()

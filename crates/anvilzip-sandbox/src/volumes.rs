@@ -174,7 +174,81 @@ pub(crate) fn is_kernel_filesystem(path: &Path) -> bool {
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn is_network_fs(fs_type: &str) -> bool {
-    matches!(fs_type, "cifs" | "smb3" | "nfs" | "nfs4" | "fuse.sshfs")
+    matches!(
+        fs_type,
+        "cifs" | "smb3" | "nfs" | "nfs4" | "fuse.sshfs" | "fuse.rclone" | "fuse.gvfsd-fuse"
+    )
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_network_mount_points(raw: &str) -> HashSet<PathBuf> {
+    raw.lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace().skip(1);
+            let mount = fields.next()?;
+            is_network_fs(fields.next()?).then(|| PathBuf::from(unescape_mount_path(mount)))
+        })
+        .collect()
+}
+
+/// Where network filesystems are mounted now. Unlike kernel filesystems they come and go, so
+/// the mount table is read on every call.
+#[cfg(target_os = "linux")]
+pub(crate) fn network_mount_points() -> HashSet<PathBuf> {
+    match std::fs::read_to_string("/proc/mounts") {
+        Ok(raw) => parse_network_mount_points(&raw),
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to read /proc/mounts");
+            HashSet::new()
+        }
+    }
+}
+
+/// Bytes in use on a mounted Linux volume, as `df` counts them. `None` for a network volume,
+/// whose server may not answer, and on other systems.
+#[must_use]
+pub fn volume_used_bytes(volume: &SystemVolume) -> Option<u64> {
+    if volume.kind == VolumeKind::Network {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_used_bytes(&volume.path)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_used_bytes(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = match std::ffi::CString::new(path.as_os_str().as_bytes()) {
+        Ok(c_path) => c_path,
+        Err(err) => {
+            tracing::warn!(path = %path.display(), error = %err, "invalid mount path");
+            return None;
+        }
+    };
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `c_path` is NUL-terminated and `stat` points to writable memory of the right type.
+    if unsafe { libc::statvfs(c_path.as_ptr(), stat.as_mut_ptr()) } != 0 {
+        tracing::warn!(
+            path = %path.display(),
+            error = %std::io::Error::last_os_error(),
+            "statvfs failed"
+        );
+        return None;
+    }
+    // SAFETY: statvfs returned 0, so it filled the whole structure.
+    let stat = unsafe { stat.assume_init() };
+    Some(
+        stat.f_blocks
+            .saturating_sub(stat.f_bfree)
+            .saturating_mul(stat.f_frsize),
+    )
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -290,6 +364,23 @@ fn unescape_mount_path(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_network_mount_points_only() {
+        let sample = "\
+/dev/sda1 / ext4 rw 0 0
+//nas/share /mnt/nas\\040share cifs rw 0 0
+gvfsd-fuse /run/user/1000/gvfs fuse.gvfsd-fuse rw 0 0
+proc /proc proc rw 0 0
+";
+        assert_eq!(
+            parse_network_mount_points(sample),
+            HashSet::from([
+                PathBuf::from("/mnt/nas share"),
+                PathBuf::from("/run/user/1000/gvfs"),
+            ])
+        );
+    }
 
     #[test]
     fn parses_proc_mounts_with_unescaping_filtering_and_dedup() {
